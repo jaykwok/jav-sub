@@ -1,384 +1,338 @@
-import { $, showToast, readErrorDetail } from './util.js';
-import { addLog } from './log.js';
-import { loadFormMemory, saveFormMemory, applyFormMemory } from './formMemory.js';
-import { setModelComboboxOptions, installModelCombobox } from './modelCombobox.js';
-import { refreshModelRequirements } from './modelRequirements.js';
-import {
-  updateProxyFieldsState,
-  applyProxySettingsToForm,
-  readProxySettingsFromForm,
-  shouldIncludeProxyOnSubmit,
-  installProxySettings,
-} from './proxySettings.js';
+// Sidebar proxy settings, translation backend settings, model readiness, and local UI memory.
 
-export { refreshModelRequirements } from './modelRequirements.js';
-export { updateProxyFieldsState } from './proxySettings.js';
+import { byId, createModelCombobox, showToast } from './dom.js';
+import { requestJson } from './api.js';
 
-export function subtitleModeLabel(mode, targetLang) {
-  if (mode === 'ja_only') return '仅日文（不翻译）';
-  const language = String(targetLang || '简体中文').trim() || '简体中文';
-  if (mode === 'bilingual') return `双语（日文 + ${language}）`;
-  return language;
-}
-
-export function updateSubtitleModeLabels() {
-  const modeSel = $('r-mode');
-  if (!modeSel) return;
-  const targetLang = $('api-target-lang')?.value || '简体中文';
-  for (const option of modeSel.options) {
-    option.textContent = subtitleModeLabel(option.value, targetLang);
-  }
-}
-
-export function updateSkipTransState() {
-  const skip = $('r-mode')?.value === 'ja_only';
-  const panel = $('panel-translation');
-  if (panel) panel.classList.toggle('disabled', skip);
-}
+const UI_MEMORY_KEY = 'jav_sub.ui_prefs.v2';
 
 export function formatGlossaryForTextarea(raw) {
-  const text = String(raw || '').replace(/\r\n?/g, '\n').trim();
+  const text = String(raw || '').trim();
   if (!text) return '';
-  if (text.includes('\n')) {
-    return text.split('\n').map(line => line.trim()).filter(Boolean).join('\n');
-  }
-  // Legacy single-line comma-separated glossary: split only where a comma starts
-  // a new `source-target` pair so commas inside a translation target stay intact.
+  if (text.includes('\n')) return text;
   return text
-    .split(/,\s*(?=[^,\n]+(?:\s*(?:->|→|-)\s*[^,\n]+))/)
-    .map(entry => entry.trim())
+    .split(/[,，;；]+/)
+    .map((s) => s.trim())
     .filter(Boolean)
     .join('\n');
 }
 
-function parseGlossaryLine(line) {
-  const trimmed = String(line || '').trim();
-  if (!trimmed) return { empty: true, normalized: '', convertedArrow: false, invalid: false };
-  let separator = null;
-  let sepIdx = -1;
-  for (const candidate of ['→', '->', '-']) {
-    const idx = trimmed.indexOf(candidate);
-    if (idx >= 0 && (sepIdx < 0 || idx < sepIdx)) {
-      sepIdx = idx;
-      separator = candidate;
-    }
+export function syncSegmentedModeUi(modeValue) {
+  const seg = byId('mode-segmented');
+  if (!seg || typeof seg.querySelectorAll !== 'function') return;
+  for (const btn of seg.querySelectorAll('.seg-btn')) {
+    const active = btn.dataset.mode === modeValue;
+    btn.classList.toggle('is-active', active);
+    btn.setAttribute('aria-selected', active ? 'true' : 'false');
   }
-  if (!separator || sepIdx <= 0) {
-    return { empty: false, normalized: '', convertedArrow: false, invalid: true };
-  }
-  const source = trimmed.slice(0, sepIdx).trim();
-  const target = trimmed.slice(sepIdx + separator.length).trim();
-  if (!source || !target) {
-    return { empty: false, normalized: '', convertedArrow: false, invalid: true };
-  }
-  // Normalize fullwidth/ASCII commas inside target to Chinese dunhao only if
-  // needed? No: store newline-separated so user wording survives round-trips.
-  return {
-    empty: false,
-    normalized: `${source}-${target}`,
-    convertedArrow: separator !== '-',
-    invalid: false,
-  };
 }
 
-export function inspectGlossaryText(raw) {
-  const lines = String(raw || '').replace(/\r\n?/g, '\n').split('\n');
-  const entries = [];
-  const invalidLines = [];
-  let convertedArrows = 0;
-  for (const line of lines) {
-    const parsed = parseGlossaryLine(line);
-    if (parsed.empty) continue;
-    if (parsed.invalid) {
-      invalidLines.push(line.trim());
-    } else {
-      if (parsed.convertedArrow) convertedArrows += 1;
-      entries.push(parsed.normalized);
-    }
+export function syncSubtitleModeLabels(targetLang) {
+  const modeSelect = byId('r-mode');
+  if (!modeSelect) return;
+  const lang = (targetLang || '简体中文').trim() || '简体中文';
+  const optZh = modeSelect.querySelector('option[value="zh"]');
+  const optBi = modeSelect.querySelector('option[value="bilingual"]');
+  if (optZh) optZh.textContent = lang;
+  if (optBi) optBi.textContent = `双语（日文 + ${lang}）`;
+  const seg = byId('mode-segmented');
+  if (seg && typeof seg.querySelector === 'function') {
+    const segZh = seg.querySelector('[data-mode="zh"]');
+    if (segZh) segZh.textContent = lang;
   }
-  return {
-    serialized: entries.join('\n'),
-    invalidLines,
-    convertedArrows,
-  };
 }
 
-export async function loadConfig() {
+export function loadFormPreferences() {
   try {
-    const r = await fetch('/api/config');
-    if (!r.ok) {
-      addLog(`加载默认配置失败（HTTP ${r.status}）：${await readErrorDetail(r)}`, 'stage-error');
+    const raw = localStorage.getItem(UI_MEMORY_KEY);
+    if (!raw) return;
+    const prefs = JSON.parse(raw);
+    const modeEl = byId('r-mode');
+    const outDirEl = byId('f-output-dir');
+    if (modeEl && ['zh', 'bilingual', 'ja_only'].includes(prefs.mode)) {
+      modeEl.value = prefs.mode;
+      syncSegmentedModeUi(prefs.mode);
+    }
+    if (outDirEl && typeof prefs.outputDir === 'string') {
+      outDirEl.value = prefs.outputDir;
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
+export function saveFormPreferences() {
+  try {
+    const modeEl = byId('r-mode');
+    const outDirEl = byId('f-output-dir');
+    localStorage.setItem(
+      UI_MEMORY_KEY,
+      JSON.stringify({
+        mode: modeEl ? modeEl.value : 'zh',
+        outputDir: outDirEl ? outDirEl.value.trim() : '',
+      })
+    );
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
+export async function refreshModelRequirements(probeCuda = false) {
+  const panel = byId('panel-model-requirements');
+  const notice = byId('model-requirements-notice');
+  if (!panel || !notice) return;
+  try {
+    const { data } = await requestJson(`/api/model-requirements?probe_cuda=${probeCuda ? 'true' : 'false'}`);
+    const missing = (data.items || []).filter((it) => !it.ready);
+    const cudaWarn = (data.cuda && data.cuda.warning) || '';
+    if (!missing.length && !cudaWarn) {
+      panel.hidden = true;
       return;
     }
-    const cfg = await r.json();
-
-    const modeSel = $('r-mode');
-    if (modeSel) {
-      const modes = [...(cfg.subtitle_modes || ['zh', 'bilingual'])];
-      if (!modes.includes('ja_only')) modes.push('ja_only');
-      modeSel.innerHTML = '';
-      for (const m of modes) {
-        const opt = document.createElement('option');
-        opt.value = m;
-        opt.textContent = subtitleModeLabel(m, $('api-target-lang')?.value);
-        modeSel.appendChild(opt);
-      }
-      if (cfg.defaults?.skip_translation) {
-        modeSel.value = 'ja_only';
-      } else if (cfg.defaults?.subtitle_mode && modes.includes(cfg.defaults.subtitle_mode)) {
-        modeSel.value = cfg.defaults.subtitle_mode;
-      }
+    panel.hidden = false;
+    notice.textContent = '';
+    if (cudaWarn) {
+      const warnDiv = document.createElement('div');
+      warnDiv.className = 'readiness-warn';
+      warnDiv.textContent = cudaWarn;
+      notice.appendChild(warnDiv);
     }
-
-    const d = cfg.defaults ?? {};
-    const workersEl = $('t-translation-max-workers');
-    if (d.translation_max_workers != null && workersEl) workersEl.value = d.translation_max_workers;
-    applyFormMemory();
-    updateSubtitleModeLabels();
-    updateSkipTransState();
-    refreshModelRequirements();
-  } catch (error) {
-    addLog(`加载默认配置出错：${error?.message || String(error)}`, 'stage-error');
+    if (missing.length) {
+      const infoDiv = document.createElement('div');
+      const labels = missing.map((m) => `${m.label} (${m.size_hint})`).join('、');
+      infoDiv.textContent = data.auto_download
+        ? `首次运行相应阶段时将自动下载：${labels}`
+        : `缺少本地组件（已关闭自动下载）：${labels}`;
+      notice.appendChild(infoDiv);
+    }
+  } catch {
+    // Non-blocking readiness check
   }
 }
 
-export async function loadSettings({ previewsOnly = false } = {}) {
-  try {
-    const r = await fetch('/api/settings');
-    if (!r.ok) {
-      addLog(`加载翻译设置失败（HTTP ${r.status}）：${await readErrorDetail(r)}`, 'stage-error');
-      return;
-    }
-    const s = await r.json();
+export function initSettingsController() {
+  const backendSel = byId('translation-backend');
+  const openaiBox = byId('openai-backend-fields');
+  const llamaBox = byId('llamacpp-backend-fields');
+  const apiKeyInput = byId('api-key');
+  const btnShowKey = byId('btn-show-key');
+  const apiKeyPreview = byId('api-key-preview');
+  const baseUrlInput = byId('api-base-url');
+  const modelInput = byId('api-model');
+  const modelList = byId('api-model-list');
+  const modelPreview = byId('api-model-preview');
+  const btnFetchModels = byId('btn-fetch-models');
+  const effortSel = byId('api-reasoning-effort');
+  const workersInput = byId('t-translation-max-workers');
+  const targetLangSel = byId('api-target-lang');
+  const glossaryInput = byId('api-glossary');
+  const btnSave = byId('btn-save-translation');
 
-    $('api-key-preview').textContent = s.api_key_preview
-      ? '当前：' + s.api_key_preview
-      : '当前：未设置';
-    $('api-model-preview').textContent = s.model ? '当前：' + s.model : '当前：未设置';
-    if (previewsOnly) return;
+  const proxyEnabled = byId('proxy-enabled');
+  const proxyProto = byId('proxy-protocol');
+  const proxyHost = byId('proxy-host');
+  const proxyPort = byId('proxy-port');
+  const proxyTag = byId('proxy-status-tag');
+  const btnProxyTest = byId('btn-proxy-test');
+  const proxyResult = byId('proxy-test-result');
 
-    const backendSel = $('translation-backend');
-    if (backendSel && s.translation_backend) {
-      backendSel.value = s.translation_backend;
-      backendSel.dispatchEvent(new Event('change'));
-    }
+  const combobox = createModelCombobox(modelInput, modelList);
+  let dirtyFields = new Set();
+  let testingProxy = false;
 
-    if (s.base_url) $('api-base-url').value = s.base_url;
-    if (s.model) {
-      setModelComboboxOptions([s.model], { selected: s.model });
-    }
-
-    applyProxySettingsToForm(s);
-
-    const effort = $('api-reasoning-effort');
-    if (effort) effort.value = s.llm_reasoning_effort || 'low';
-    const targetLang = $('api-target-lang');
-    if (targetLang) targetLang.value = s.target_lang || '简体中文';
-    updateSubtitleModeLabels();
-    const glossary = $('api-glossary');
-    if (glossary) {
-      glossary.value = formatGlossaryForTextarea(s.translation_glossary);
-    }
-
-    const isConfigured = s.translation_backend === 'llamacpp'
-      || !!(s.base_url && s.model && s.api_key_preview && !s.api_key_preview.includes('未设置'));
-    const saved = loadFormMemory();
-    if (!Object.hasOwn(saved.details, 'panel-translation')) {
-      const pt = $('panel-translation');
-      if (pt) pt.open = !isConfigured;
-    }
-  } catch (error) {
-    addLog(`加载翻译设置出错：${error?.message || String(error)}`, 'stage-error');
+  function syncBackendVisibility() {
+    const isApi = backendSel.value === 'openai';
+    openaiBox.hidden = !isApi;
+    llamaBox.hidden = isApi;
   }
-}
 
-// JobSpec is `extra="forbid"`, so the job body may carry only fields it
-// declares. Backend choice belongs to the settings API.
-export function readJobTranslationSpecFromForm() {
-  return {
-    llm_reasoning_effort: $('api-reasoning-effort')?.value || 'low',
-    target_lang:          $('api-target-lang')?.value || '简体中文',
-    translation_glossary: inspectGlossaryText($('api-glossary')?.value || '').serialized,
-  };
-}
-
-export function readTranslationSettingsFromForm() {
-  const backend = $('translation-backend')?.value || 'llamacpp';
-  return {
-    translation_backend: backend,
-    ...readJobTranslationSpecFromForm(),
-  };
-}
-
-function buildSettingsBodyFromForm({ includeConnection = false, includeProxy = false, includeTranslation = true } = {}) {
-  const body = includeTranslation ? readTranslationSettingsFromForm() : {};
-  if (includeConnection) {
-    const apiKey = $('api-key').value.trim();
-    const baseUrl = $('api-base-url').value.trim();
-    const model = $('api-model').value.trim();
-    if (apiKey) body.api_key = apiKey;
-    if (baseUrl) body.base_url = baseUrl;
-    if (model) body.model = model;
+  function updateProxyUiState() {
+    const on = Boolean(proxyEnabled.checked);
+    const hasEndpoint = Boolean(proxyHost.value.trim() && proxyPort.value.trim());
+    proxyTag.dataset.on = on && hasEndpoint ? 'on' : 'off';
+    proxyTag.textContent = on && hasEndpoint ? `${proxyProto.value}://${proxyHost.value.trim()}:${proxyPort.value.trim()}` : '未启用';
+    proxyProto.disabled = testingProxy;
+    proxyHost.disabled = testingProxy;
+    proxyPort.disabled = testingProxy;
+    proxyEnabled.disabled = testingProxy;
+    btnProxyTest.disabled = testingProxy || !hasEndpoint;
   }
-  if (includeProxy) {
-    Object.assign(body, readProxySettingsFromForm());
+
+  function clearProxyTestFeedback() {
+    proxyResult.textContent = '';
+    proxyResult.className = 'test-feedback';
   }
-  return body;
-}
 
-function clearApiKeyInputIfSaved(body) {
-  if (!body.api_key) return;
-  if ($('api-key').value.trim() !== body.api_key) return;
-  $('api-key').value = '';
-  $('api-key').type = 'password';
-  $('btn-show-key').textContent = '👁';
-}
+  for (const el of [backendSel, apiKeyInput, baseUrlInput, modelInput, effortSel, workersInput, targetLangSel, glossaryInput]) {
+    el.addEventListener('input', () => dirtyFields.add(el.id));
+    el.addEventListener('change', () => dirtyFields.add(el.id));
+  }
 
-let _settingsSaveQueue = Promise.resolve();
+  backendSel.addEventListener('change', syncBackendVisibility);
+  targetLangSel.addEventListener('change', () => syncSubtitleModeLabels(targetLangSel.value));
 
-export function saveSettingsBody(body) {
-  const serialized = JSON.stringify(body);
-  const saved = _settingsSaveQueue.then(async () => {
-    const r = await fetch('/api/settings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: serialized,
+  btnShowKey.addEventListener('click', () => {
+    apiKeyInput.type = apiKeyInput.type === 'password' ? 'text' : 'password';
+  });
+
+  for (const el of [proxyProto, proxyHost, proxyPort]) {
+    el.addEventListener('input', () => {
+      clearProxyTestFeedback();
+      updateProxyUiState();
     });
-    if (!r.ok) throw new Error(await readErrorDetail(r));
-    const data = typeof r.json === 'function' ? await r.json().catch(() => ({ ok: true })) : { ok: true };
-    clearApiKeyInputIfSaved(body);
-    return data;
-  });
-  _settingsSaveQueue = saved.catch(() => {});
-  return saved;
-}
+  }
 
-export async function syncSettingsFromFormForSubmit() {
-  const body = buildSettingsBodyFromForm({
-    includeConnection: true,
-    includeProxy: shouldIncludeProxyOnSubmit(),
-  });
-  await saveSettingsBody(body);
-  saveFormMemory();
-}
-
-export function installSettingsPanel() {
-  installModelCombobox();
-  installProxySettings({ saveSettingsBody });
-
-  $('btn-show-key').addEventListener('click', () => {
-    const inp = $('api-key');
-    const show = inp.type === 'password';
-    inp.type = show ? 'text' : 'password';
-    $('btn-show-key').textContent = show ? '🙈' : '👁';
-  });
-
-  $('btn-fetch-models').addEventListener('click', async () => {
-    const baseUrl     = $('api-base-url').value.trim();
-    const apiKeyInput = $('api-key').value.trim();
-    const keyPreview  = $('api-key-preview').textContent || '';
-    const hasStoredKey = keyPreview && !keyPreview.includes('未设置');
-
-    if (!baseUrl) {
-      alert('请先填写 API Base URL');
+  proxyEnabled.addEventListener('change', async () => {
+    clearProxyTestFeedback();
+    if (proxyEnabled.checked && (!proxyHost.value.trim() || !proxyPort.value.trim())) {
+      proxyEnabled.checked = false;
+      updateProxyUiState();
+      showToast('请先填写代理主机与端口后再开启代理开关', 'warn');
       return;
     }
-    if (!apiKeyInput && !hasStoredKey) {
-      alert('请先填写 API Key');
-      return;
-    }
-
-    const btn = $('btn-fetch-models');
-    btn.textContent = '获取中…';
-    btn.disabled = true;
     try {
-      try {
-        await saveSettingsBody(buildSettingsBodyFromForm({ includeConnection: true }));
-      } catch (e) {
-        alert('保存 API 设置失败：' + e.message);
-        return;
-      }
-      if (apiKeyInput) {
-        await loadSettings({ previewsOnly: true });
-      }
-
-      const r = await fetch('/api/models');
-      if (r.status === 400) {
-        alert('配置不完整：' + await readErrorDetail(r));
-        return;
-      }
-      if (r.status === 401 || r.status === 403) {
-        alert('API Key 无效或无权限，请检查 Key 是否正确');
-        return;
-      }
-      if (!r.ok) {
-        alert('获取失败（' + r.status + '），请检查 Base URL：\n' + await readErrorDetail(r));
-        return;
-      }
-      const { models } = await r.json();
-      if ($('api-base-url').value.trim() !== baseUrl ||
-          ($('api-key').value.trim() && $('api-key').value.trim() !== apiKeyInput)) {
-        showToast('API 设置已变化，请重新获取模型');
-        return;
-      }
-      if (!models.length) {
-        alert('API 未返回任何模型，请确认 Base URL 和 Key 填写正确');
-        return;
-      }
-      setModelComboboxOptions(models);
-      const wrap = $('api-model-wrap');
-      if (wrap) wrap.removeAttribute('title');
-    } catch (e) {
-      alert('获取模型出错，请检查网络或 Base URL：\n' + e.message);
-    } finally {
-      btn.textContent = '获取';
-      btn.disabled = false;
+      const payload = proxyEnabled.checked
+        ? {
+            PROXY_ENABLED: true,
+            PROXY_PROTOCOL: proxyProto.value,
+            PROXY_HOST: proxyHost.value.trim(),
+            PROXY_PORT: proxyPort.value.trim(),
+          }
+        : { PROXY_ENABLED: false };
+      await requestJson('/api/settings', { method: 'POST', body: payload });
+      updateProxyUiState();
+      showToast(proxyEnabled.checked ? '网络代理已启用' : '网络代理已关闭', 'ok');
+    } catch (err) {
+      proxyEnabled.checked = !proxyEnabled.checked;
+      updateProxyUiState();
+      showToast(err.message, 'error');
     }
   });
 
-  const updateTranslationBackendFields = () => {
-    const backend = $('translation-backend')?.value || 'llamacpp';
-    const openaiFields = $('openai-backend-fields');
-    const llamacppFields = $('llamacpp-backend-fields');
-    if (openaiFields) openaiFields.style.display = backend === 'openai' ? '' : 'none';
-    if (llamacppFields) llamacppFields.style.display = backend === 'llamacpp' ? '' : 'none';
+  btnProxyTest.addEventListener('click', async () => {
+    testingProxy = true;
+    clearProxyTestFeedback();
+    proxyResult.textContent = '正在测试...';
+    updateProxyUiState();
+    try {
+      const { data } = await requestJson('/api/proxy/test', {
+        method: 'POST',
+        body: {
+          protocol: proxyProto.value,
+          host: proxyHost.value.trim(),
+          port: proxyPort.value.trim(),
+        },
+      });
+      proxyEnabled.checked = true;
+      proxyResult.textContent = data.message;
+      proxyResult.className = `test-feedback ${data.ok ? 'ok' : 'err'}`;
+    } catch (err) {
+      proxyResult.textContent = err.message;
+      proxyResult.className = 'test-feedback err';
+    } finally {
+      testingProxy = false;
+      updateProxyUiState();
+    }
+  });
+
+  btnFetchModels.addEventListener('click', async () => {
+    btnFetchModels.disabled = true;
+    try {
+      if (apiKeyInput.value.trim() || dirtyFields.has('api-base-url')) {
+        await saveTranslationSettings(false);
+      }
+      const q = encodeURIComponent(baseUrlInput.value.trim());
+      const { data } = await requestJson(`/api/models?base_url=${q}`, { noCoalesce: true });
+      const models = data.models || [];
+      combobox.setOptions(models);
+      modelInput.disabled = false;
+      modelInput.focus();
+      showToast(`已获取 ${models.length} 个可用模型`, 'ok');
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      btnFetchModels.disabled = false;
+    }
+  });
+
+  async function saveTranslationSettings(notify = true) {
+    const workers = Math.max(1, Math.min(64, Number(workersInput.value || 4)));
+    const payload = {
+      TRANSLATION_BACKEND: backendSel.value,
+      OPENAI_COMPATIBILITY_BASE_URL: baseUrlInput.value.trim(),
+      LLM_MODEL_NAME: modelInput.value.trim(),
+      LLM_REASONING_EFFORT: effortSel.value,
+      TRANSLATION_MAX_WORKERS: workers,
+      TARGET_LANG: targetLangSel.value,
+      TRANSLATION_GLOSSARY: glossaryInput.value.trim(),
+    };
+    if (apiKeyInput.value.trim()) {
+      payload.API_KEY = apiKeyInput.value.trim();
+    }
+    const { data } = await requestJson('/api/settings', { method: 'POST', body: payload });
+    dirtyFields.clear();
+    apiKeyInput.value = '';
+    applyLoadedSettings(data);
+    await refreshModelRequirements(false);
+    if (notify) showToast('翻译设置已保存', 'ok');
+  }
+
+  btnSave.addEventListener('click', async () => {
+    btnSave.disabled = true;
+    try {
+      await saveTranslationSettings(true);
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      btnSave.disabled = false;
+    }
+  });
+
+  function applyLoadedSettings(data) {
+    if (!dirtyFields.has('translation-backend')) {
+      backendSel.value = data.translation_backend || 'llamacpp';
+      syncBackendVisibility();
+    }
+    apiKeyPreview.textContent = data.has_api_key ? `当前已保存密钥：${data.api_key_preview}` : '尚未保存密钥';
+    if (!dirtyFields.has('api-base-url')) {
+      baseUrlInput.value = data.base_url || 'https://openrouter.ai/api/v1';
+    }
+    if (!dirtyFields.has('api-model')) {
+      modelInput.value = data.model || '';
+      modelInput.disabled = !data.has_api_key && !data.model;
+    }
+    modelPreview.textContent = data.model ? `当前模型：${data.model}` : '';
+    if (!dirtyFields.has('api-reasoning-effort')) {
+      effortSel.value = data.reasoning_effort || 'low';
+    }
+    if (!dirtyFields.has('t-translation-max-workers')) {
+      workersInput.value = String(data.max_workers || 4);
+    }
+    if (!dirtyFields.has('api-target-lang')) {
+      targetLangSel.value = data.target_lang || '简体中文';
+      syncSubtitleModeLabels(targetLangSel.value);
+    }
+    if (!dirtyFields.has('api-glossary')) {
+      glossaryInput.value = formatGlossaryForTextarea(data.glossary || '');
+    }
+
+    if (!testingProxy) {
+      proxyProto.value = data.proxy_protocol || 'http';
+      if (data.proxy_host) proxyHost.value = data.proxy_host;
+      if (data.proxy_port) proxyPort.value = data.proxy_port;
+      proxyEnabled.checked = Boolean(data.proxy_enabled);
+      updateProxyUiState();
+    }
+  }
+
+  return {
+    async loadInitial() {
+      loadFormPreferences();
+      const { data } = await requestJson('/api/settings');
+      applyLoadedSettings(data);
+      void refreshModelRequirements(true);
+    },
+    getMaxWorkers() {
+      return Math.max(1, Math.min(64, Number(workersInput.value || 4)));
+    },
   };
-  $('translation-backend')?.addEventListener('change', updateTranslationBackendFields);
-  updateTranslationBackendFields();
-
-  $('api-target-lang')?.addEventListener('change', updateSubtitleModeLabels);
-  $('r-mode')?.addEventListener('change', updateSkipTransState);
-  updateSkipTransState();
-
-  $('btn-save-translation')?.addEventListener('click', async () => {
-    const btn = $('btn-save-translation');
-    if (!btn || btn.disabled) return;
-    const prevText = btn.textContent;
-    btn.disabled = true;
-    btn.textContent = '保存中…';
-    try {
-      const glossaryEl = $('api-glossary');
-      const glossaryCheck = inspectGlossaryText(glossaryEl?.value || '');
-      if (glossaryCheck.convertedArrows > 0 && glossaryEl) {
-        glossaryEl.value = glossaryCheck.serialized;
-      }
-      const result = await saveSettingsBody(buildSettingsBodyFromForm({ includeConnection: true }));
-      saveFormMemory();
-      await loadSettings({ previewsOnly: true });
-      if (glossaryCheck.invalidLines.length > 0) {
-        showToast(
-          `翻译设置已保存到 config/config.json（已忽略 ${glossaryCheck.invalidLines.length} 行格式无效的术语，请使用“日文-译文”）`,
-        );
-      } else if (result?.llama_runtime_prefetch === 'started') {
-        showToast('翻译设置已保存到 config/config.json，正在后台下载本地翻译引擎');
-      } else {
-        showToast('翻译设置已保存到 config/config.json');
-      }
-    } catch (e) {
-      showToast('保存翻译设置失败：' + e.message);
-    } finally {
-      btn.disabled = false;
-      btn.textContent = prevText;
-    }
-  });
 }

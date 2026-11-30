@@ -1,0 +1,531 @@
+"""Proxy-aware HTTP clients, HuggingFace GGUF resolution, and managed llama.cpp runtime."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import shutil
+import subprocess
+import threading
+import time
+import zipfile
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+import httpx
+
+from core.errors import AppError, FatalCudaError, JobCancelledError
+from core.events import AppEvent, EventBus
+from core.paths import WorkspacePaths, write_json_atomic
+from core.settings import ConfigSnapshot
+
+logger = logging.getLogger(__name__)
+
+USER_AGENT = "jav-sub/1.1.0"
+PINNED_LLAMACPP_VERSION = "v1.1.0"
+PINNED_LLAMACPP_ABI_TAG = "b12774"
+REQUIRED_GGML_DLLS = ("ggml.dll", "ggml-base.dll", "ggml-cuda.dll", "llama.dll")
+
+
+@dataclass(frozen=True)
+class PinnedRuntimeSpec:
+    version: str
+    tag: str
+    archive_name: str
+    archive_url: str
+    archive_sha256: str
+    cudart_name: str
+    cudart_url: str
+    cudart_sha256: str
+
+
+PINNED_CUDA13_RUNTIME = PinnedRuntimeSpec(
+    version=PINNED_LLAMACPP_VERSION,
+    tag=PINNED_LLAMACPP_ABI_TAG,
+    archive_name="llama-b12774-bin-win-cuda-13.5-x64.zip",
+    archive_url=(
+        "https://github.com/ggml-org/llama.cpp/releases/download/b12774/"
+        "llama-b12774-bin-win-cuda-13.5-x64.zip"
+    ),
+    archive_sha256="28ebbb62c43039b54e3e0b6da9c2cf869c5747ddb5731070684a2c5ec106638f",
+    cudart_name="cudart-llama-bin-win-cuda-13.5-x64.zip",
+    cudart_url=(
+        "https://github.com/ggml-org/llama.cpp/releases/download/b12774/"
+        "cudart-llama-bin-win-cuda-13.5-x64.zip"
+    ),
+    cudart_sha256="c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba",
+)
+
+_RUNTIME_LOCK = threading.Condition(threading.Lock())
+_RUNTIME_INSTALLING = False
+_PREFETCH_LOCK = threading.Lock()
+_PREFETCH_THREAD: threading.Thread | None = None
+
+
+def _no_window_kwargs() -> dict[str, Any]:
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {}
+
+
+def build_sync_http_client(
+    snapshot: ConfigSnapshot,
+    *,
+    timeout_s: float = 60.0,
+    follow_redirects: bool = True,
+) -> httpx.Client:
+    proxy = snapshot.proxy_url or None
+    return httpx.Client(
+        proxy=proxy,
+        timeout=httpx.Timeout(timeout_s, connect=min(20.0, timeout_s)),
+        follow_redirects=follow_redirects,
+        headers={"User-Agent": USER_AGENT},
+        trust_env=False,
+    )
+
+
+def build_async_http_client(
+    snapshot: ConfigSnapshot,
+    *,
+    timeout_s: float = 180.0,
+    extra_headers: dict[str, str] | None = None,
+    use_proxy: bool = True,
+) -> httpx.AsyncClient:
+    proxy = (snapshot.proxy_url or None) if use_proxy else None
+    headers = dict(extra_headers or {})
+    return httpx.AsyncClient(
+        proxy=proxy,
+        timeout=httpx.Timeout(timeout_s, connect=min(30.0, timeout_s)),
+        follow_redirects=True,
+        headers=headers,
+        trust_env=False,
+    )
+
+
+def repo_dir_slug(repo_id: str) -> str:
+    return repo_id.strip().strip("/").replace("/", "-")
+
+
+def _find_local_gguf(
+    paths: WorkspacePaths,
+    repo_id: str,
+    filename: str,
+    explicit_path: str = "",
+) -> Path | None:
+    if explicit_path.strip():
+        candidate = Path(explicit_path.strip()).expanduser()
+        if not candidate.is_absolute():
+            candidate = (paths.root / candidate).resolve()
+        if candidate.is_file() and candidate.stat().st_size > 0:
+            return candidate
+        raise AppError("MODEL_FILE_MISSING", f"指定的本地模型文件不存在或为空：{candidate}")
+
+    direct = paths.models_dir / repo_dir_slug(repo_id) / filename
+    if direct.is_file() and direct.stat().st_size > 0:
+        return direct.resolve()
+
+    # Check HuggingFace Hub snapshot cache without triggering network calls.
+    try:
+        from huggingface_hub import try_to_load_from_cache
+
+        cached = try_to_load_from_cache(
+            repo_id=repo_id,
+            filename=filename,
+            cache_dir=str(paths.models_dir / "hub"),
+        )
+        if isinstance(cached, str):
+            cpath = Path(cached)
+            if cpath.is_file() and cpath.stat().st_size > 0:
+                return cpath.resolve()
+    except Exception:
+        pass
+    return None
+
+
+def check_gguf_ready(
+    paths: WorkspacePaths,
+    repo_id: str,
+    filenames: tuple[str, ...],
+    explicit_paths: tuple[str, ...] = (),
+) -> tuple[bool, list[Path]]:
+    found: list[Path] = []
+    for idx, fname in enumerate(filenames):
+        exp = explicit_paths[idx] if idx < len(explicit_paths) else ""
+        try:
+            loc = _find_local_gguf(paths, repo_id, fname, exp)
+        except AppError:
+            return (False, [])
+        if loc is None:
+            return (False, [])
+        found.append(loc)
+    return (True, found)
+
+
+def resolve_gguf_files(
+    paths: WorkspacePaths,
+    snapshot: ConfigSnapshot,
+    repo_id: str,
+    filenames: tuple[str, ...],
+    explicit_paths: tuple[str, ...] = (),
+    *,
+    cancel_event: threading.Event | None = None,
+    on_status: Callable[[str], None] | None = None,
+) -> list[Path]:
+    ready, existing = check_gguf_ready(paths, repo_id, filenames, explicit_paths)
+    if ready:
+        return existing
+
+    from huggingface_hub import hf_hub_download
+
+    paths.models_dir.mkdir(parents=True, exist_ok=True)
+    hub_cache = paths.models_dir / "hub"
+    hub_cache.mkdir(parents=True, exist_ok=True)
+
+    resolved: list[Path] = []
+    for idx, fname in enumerate(filenames):
+        if cancel_event is not None and cancel_event.is_set():
+            raise JobCancelledError("任务已取消")
+        exp = explicit_paths[idx] if idx < len(explicit_paths) else ""
+        loc = _find_local_gguf(paths, repo_id, fname, exp)
+        if loc is not None:
+            resolved.append(loc)
+            continue
+        if on_status is not None:
+            on_status(f"正在下载模型文件 {fname} ...")
+        downloaded = hf_hub_download(
+            repo_id=repo_id,
+            filename=fname,
+            cache_dir=str(hub_cache),
+            endpoint=snapshot.hf_endpoint,
+        )
+        dpath = Path(downloaded).resolve()
+        if not dpath.is_file() or dpath.stat().st_size <= 0:
+            raise AppError("MODEL_DOWNLOAD_INCOMPLETE", f"模型文件下载不完整：{fname}")
+        resolved.append(dpath)
+    return resolved
+
+
+def _server_exe_in_dir(directory: Path) -> Path | None:
+    names = ("llama-server.exe", "llama-server") if os.name == "nt" else ("llama-server",)
+    for name in names:
+        candidate = directory / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _runtime_missing_reason(runtime_dir: Path, *, require_ggml_dlls: bool = True) -> str | None:
+    if not runtime_dir.is_dir():
+        return "missing_dir"
+    if _server_exe_in_dir(runtime_dir) is None:
+        return "missing_server"
+    if os.name == "nt":
+        if require_ggml_dlls and not all((runtime_dir / dll).is_file() for dll in REQUIRED_GGML_DLLS):
+            return "missing_ggml_dlls"
+        if not any(runtime_dir.glob("cublas64_*.dll")):
+            return "missing_cudart"
+    meta_file = runtime_dir / "install-meta.json"
+    if meta_file.is_file():
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            if isinstance(meta, dict) and meta.get("tag") not in ("", PINNED_LLAMACPP_ABI_TAG):
+                return "version_mismatch"
+        except (OSError, ValueError):
+            return "corrupt_meta"
+    return None
+
+
+def check_llama_runtime_ready(
+    paths: WorkspacePaths,
+    snapshot: ConfigSnapshot,
+) -> tuple[bool, str | None]:
+    explicit = snapshot.raw("LLAMACPP_SERVER_PATH", "").strip()
+    if explicit:
+        p = Path(explicit).expanduser()
+        if p.is_dir():
+            exe = _server_exe_in_dir(p)
+            return (exe is not None, None if exe else "missing_explicit_server")
+        return (p.is_file(), None if p.is_file() else "missing_explicit_server")
+    reason = _runtime_missing_reason(paths.runtime_llama_dir, require_ggml_dlls=True)
+    return (reason is None, reason)
+
+
+def probe_llama_cuda_devices(server_exe: Path) -> list[str]:
+    env = dict(os.environ)
+    rt_dir = str(server_exe.parent.resolve())
+    env["PATH"] = rt_dir + os.pathsep + env.get("PATH", "")
+    try:
+        res = subprocess.run(
+            [str(server_exe), "--list-devices"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            env=env,
+            **_no_window_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise FatalCudaError(f"无法启动本地 CUDA 推理运行库自检：{exc}") from exc
+    combined = f"{res.stdout}\n{res.stderr}"
+    devices = [
+        line.strip()
+        for line in combined.splitlines()
+        if "cuda" in line.lower() and ("mib" in line.lower() or "nvidia" in line.lower())
+    ]
+    return devices
+
+
+def _download_verified_zip(
+    client: httpx.Client,
+    url: str,
+    dest_zip: Path,
+    expected_sha256: str,
+    *,
+    label: str,
+    cancel_event: threading.Event | None = None,
+    on_status: Callable[[str], None] | None = None,
+) -> None:
+    dest_zip.parent.mkdir(parents=True, exist_ok=True)
+    last_err: Exception | None = None
+    for attempt in range(3):
+        if cancel_event is not None and cancel_event.is_set():
+            raise JobCancelledError("任务已取消")
+        hasher = hashlib.sha256()
+        part = dest_zip.with_suffix(".zip.part")
+        part.unlink(missing_ok=True)
+        try:
+            with client.stream("GET", url) as resp:
+                resp.raise_for_status()
+                total = int(resp.headers.get("Content-Length") or 0)
+                downloaded = 0
+                last_report = 0.0
+                with part.open("wb") as fh:
+                    for chunk in resp.iter_bytes(chunk_size=512 * 1024):
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise JobCancelledError("任务已取消")
+                        fh.write(chunk)
+                        hasher.update(chunk)
+                        downloaded += len(chunk)
+                        now = time.monotonic()
+                        if on_status is not None and now - last_report >= 0.6:
+                            last_report = now
+                            if total > 0:
+                                pct = downloaded * 100.0 / total
+                                on_status(f"下载 {label} ({pct:.0f}%)")
+                            else:
+                                on_status(f"下载 {label} ({downloaded // (1024 * 1024)} MB)")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            actual_sha = hasher.hexdigest().lower()
+            if expected_sha256 and actual_sha != expected_sha256.lower():
+                raise AppError(
+                    "RUNTIME_CHECKSUM_MISMATCH",
+                    f"{label} SHA-256 校验不匹配（期望 {expected_sha256[:12]}...，实际 {actual_sha[:12]}...）",
+                )
+            os.replace(part, dest_zip)
+            return
+        except JobCancelledError:
+            part.unlink(missing_ok=True)
+            raise
+        except Exception as exc:
+            part.unlink(missing_ok=True)
+            last_err = exc
+            if attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+    raise AppError("RUNTIME_DOWNLOAD_FAILED", f"下载 {label} 失败：{last_err}")
+
+
+def _extract_zip_flat_or_safe(zip_path: Path, target_dir: Path) -> None:
+    target_dir.mkdir(parents=True, exist_ok=True)
+    root_resolved = target_dir.resolve()
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        infos = [i for i in zf.infolist() if not i.is_dir()]
+        parts_list = [Path(i.filename).parts for i in infos]
+        strip_first = (
+            bool(parts_list)
+            and all(len(p) > 1 for p in parts_list)
+            and len({p[0] for p in parts_list}) == 1
+        )
+        for info in infos:
+            rel_parts = Path(info.filename).parts
+            if strip_first:
+                rel_parts = rel_parts[1:]
+            if not rel_parts or any(p in ("..", ".") or ":" in p for p in rel_parts):
+                raise AppError("ARCHIVE_UNSAFE_PATH", f"压缩包包含不安全路径：{info.filename}")
+            dest = (root_resolved / Path(*rel_parts)).resolve()
+            if not dest.is_relative_to(root_resolved):
+                raise AppError("ARCHIVE_UNSAFE_PATH", f"压缩包路径越界：{info.filename}")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as src, dest.open("wb") as dst:
+                shutil.copyfileobj(src, dst, length=512 * 1024)
+
+
+def ensure_llama_runtime(
+    paths: WorkspacePaths,
+    snapshot: ConfigSnapshot,
+    *,
+    require_ggml_dlls: bool = True,
+    cancel_event: threading.Event | None = None,
+    on_status: Callable[[str], None] | None = None,
+) -> Path:
+    """Return verified directory holding `llama-server` + `ggml*.dll` + `cudart` DLLs."""
+    global _RUNTIME_INSTALLING
+
+    explicit = snapshot.raw("LLAMACPP_SERVER_PATH", "").strip()
+    if explicit and not require_ggml_dlls:
+        exp_path = Path(explicit).expanduser()
+        if exp_path.is_file():
+            return exp_path.resolve().parent
+        if exp_path.is_dir() and _server_exe_in_dir(exp_path) is not None:
+            return exp_path.resolve()
+        raise AppError("LLAMACPP_PATH_INVALID", f"指定的 LLAMACPP_SERVER_PATH 无效：{explicit}")
+
+    runtime_dir = paths.runtime_llama_dir
+
+    with _RUNTIME_LOCK:
+        while _RUNTIME_INSTALLING:
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCancelledError("任务已取消")
+            _RUNTIME_LOCK.wait(timeout=0.25)
+
+        reason = _runtime_missing_reason(runtime_dir, require_ggml_dlls=require_ggml_dlls)
+        if reason is None:
+            return runtime_dir
+
+        if not snapshot.get("LLAMACPP_AUTO_DOWNLOAD", True):
+            raise AppError(
+                "RUNTIME_MISSING",
+                f"本地 CUDA 推理运行库尚未就绪（{reason}），且已禁用自动下载（LLAMACPP_AUTO_DOWNLOAD=0）。",
+            )
+        _RUNTIME_INSTALLING = True
+
+    stage_root = paths.models_dir / "runtime" / f".stage-llama-{os.getpid()}-{int(time.time())}"
+    backup_dir: Path | None = None
+    try:
+        stage_extract = stage_root / "extracted"
+        stage_extract.mkdir(parents=True, exist_ok=True)
+
+        with build_sync_http_client(snapshot, timeout_s=120.0) as client:
+            if reason == "missing_cudart" and runtime_dir.is_dir():
+                # In-place repair: copy existing verified runtime and add companion cudart DLLs.
+                for item in runtime_dir.iterdir():
+                    if item.is_file():
+                        shutil.copy2(item, stage_extract / item.name)
+            else:
+                core_zip = stage_root / PINNED_CUDA13_RUNTIME.archive_name
+                _download_verified_zip(
+                    client,
+                    PINNED_CUDA13_RUNTIME.archive_url,
+                    core_zip,
+                    PINNED_CUDA13_RUNTIME.archive_sha256,
+                    label="CUDA 推理引擎",
+                    cancel_event=cancel_event,
+                    on_status=on_status,
+                )
+                _extract_zip_flat_or_safe(core_zip, stage_extract)
+                core_zip.unlink(missing_ok=True)
+
+                # Reuse existing cudart DLLs on version upgrades when available.
+                if runtime_dir.is_dir():
+                    for dll in runtime_dir.glob("cu*.dll"):
+                        target_dll = stage_extract / dll.name
+                        if not target_dll.exists():
+                            shutil.copy2(dll, target_dll)
+
+            if os.name == "nt" and not any(stage_extract.glob("cublas64_*.dll")):
+                cudart_zip = stage_root / PINNED_CUDA13_RUNTIME.cudart_name
+                _download_verified_zip(
+                    client,
+                    PINNED_CUDA13_RUNTIME.cudart_url,
+                    cudart_zip,
+                    PINNED_CUDA13_RUNTIME.cudart_sha256,
+                    label="CUDA 运行库 (cudart)",
+                    cancel_event=cancel_event,
+                    on_status=on_status,
+                )
+                _extract_zip_flat_or_safe(cudart_zip, stage_extract)
+                cudart_zip.unlink(missing_ok=True)
+
+        exe = _server_exe_in_dir(stage_extract)
+        if exe is None:
+            raise AppError("RUNTIME_INVALID", "解压后的运行库缺少 llama-server 可执行文件。")
+
+        devices = probe_llama_cuda_devices(exe)
+        if not devices:
+            raise FatalCudaError(
+                "本地 CUDA 推理运行库未能识别到 NVIDIA GPU，请更新显卡驱动（需支持 CUDA 13）。"
+            )
+
+        write_json_atomic(
+            stage_extract / "install-meta.json",
+            {
+                "version": PINNED_CUDA13_RUNTIME.version,
+                "tag": PINNED_CUDA13_RUNTIME.tag,
+                "cudart_installed": True,
+                "installed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "devices": devices,
+            },
+        )
+
+        runtime_dir.parent.mkdir(parents=True, exist_ok=True)
+        if runtime_dir.exists():
+            backup_dir = runtime_dir.parent / f".old-llama-cpp-{int(time.time() * 1000)}"
+            os.replace(runtime_dir, backup_dir)
+        try:
+            os.replace(stage_extract, runtime_dir)
+        except BaseException:
+            if backup_dir is not None and backup_dir.exists() and not runtime_dir.exists():
+                os.replace(backup_dir, runtime_dir)
+            raise
+        if backup_dir is not None and backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+        return runtime_dir
+    finally:
+        shutil.rmtree(stage_root, ignore_errors=True)
+        with _RUNTIME_LOCK:
+            _RUNTIME_INSTALLING = False
+            _RUNTIME_LOCK.notify_all()
+
+
+def start_llama_runtime_prefetch(
+    paths: WorkspacePaths,
+    snapshot: ConfigSnapshot,
+    event_bus: EventBus | None = None,
+) -> None:
+    """Trigger non-blocking background download of the shared CUDA runtime if missing."""
+    global _PREFETCH_THREAD
+    if not snapshot.get("LLAMACPP_AUTO_DOWNLOAD", True):
+        return
+    ready, _ = check_llama_runtime_ready(paths, snapshot)
+    if ready:
+        return
+
+    with _PREFETCH_LOCK:
+        if _PREFETCH_THREAD is not None and _PREFETCH_THREAD.is_alive():
+            return
+
+        def _worker() -> None:
+            try:
+                def _report(msg: str) -> None:
+                    if event_bus is not None:
+                        event_bus.publish(AppEvent(kind="log", message=msg, level="info"))
+
+                ensure_llama_runtime(paths, snapshot, on_status=_report)
+                if event_bus is not None:
+                    event_bus.publish(
+                        AppEvent(kind="log", message="本地 CUDA 推理运行库已准备就绪。", level="info")
+                    )
+            except Exception as exc:
+                logger.info("Background llama-cpp runtime prefetch deferred: %s", exc)
+
+        _PREFETCH_THREAD = threading.Thread(
+            target=_worker,
+            name="llama-runtime-prefetch",
+            daemon=True,
+        )
+        _PREFETCH_THREAD.start()

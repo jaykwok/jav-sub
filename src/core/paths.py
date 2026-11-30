@@ -1,0 +1,314 @@
+"""Workspace path layout, atomic file persistence, and multi-window instance locks."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import shutil
+import sys
+import tempfile
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import psutil
+from filelock import FileLock, Timeout
+
+logger = logging.getLogger(__name__)
+
+_VERSION_RE = re.compile(r'^\s*version\s*=\s*"([^"]+)"', re.M)
+_ATOMIC_REPLACE_RETRIES = 8
+_ATOMIC_REPLACE_BASE_SLEEP_S = 0.025
+
+
+def is_frozen() -> bool:
+    return bool(getattr(sys, "frozen", False))
+
+
+def runtime_root() -> Path:
+    env_root = os.getenv("JAV_SUB_ROOT", "").strip()
+    if env_root:
+        return Path(env_root).expanduser().resolve()
+    if is_frozen():
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parents[2]
+
+
+def read_app_version(root: Path | None = None) -> str:
+    base = (root or runtime_root()).resolve()
+    pyproject = base / "pyproject.toml"
+    try:
+        text = pyproject.read_text(encoding="utf-8")
+        match = _VERSION_RE.search(text)
+        if match:
+            return match.group(1).strip()
+    except OSError:
+        pass
+    return "1.1.0"
+
+
+@dataclass(frozen=True)
+class WorkspacePaths:
+    root: Path
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "root", Path(self.root).expanduser().resolve())
+
+    @property
+    def config_dir(self) -> Path:
+        return self.root / "config"
+
+    @property
+    def config_file(self) -> Path:
+        return self.config_dir / "config.json"
+
+    @property
+    def models_dir(self) -> Path:
+        return self.root / "models"
+
+    @property
+    def runtime_llama_dir(self) -> Path:
+        return self.models_dir / "runtime" / "llama-cpp"
+
+    @property
+    def outputs_dir(self) -> Path:
+        return self.root / "outputs"
+
+    @property
+    def cache_dir(self) -> Path:
+        return self.root / "cache"
+
+    @property
+    def asr_cache_dir(self) -> Path:
+        return self.cache_dir / "asr"
+
+    @property
+    def llm_cache_dir(self) -> Path:
+        return self.cache_dir / "llm"
+
+    @property
+    def web_cache_dir(self) -> Path:
+        return self.cache_dir / "web"
+
+    @property
+    def web_db_path(self) -> Path:
+        return self.web_cache_dir / "state.db"
+
+    @property
+    def legacy_jobs_json_path(self) -> Path:
+        return self.web_cache_dir / "jobs.json"
+
+    @property
+    def logs_dir(self) -> Path:
+        return self.root / "logs"
+
+    @property
+    def job_logs_dir(self) -> Path:
+        return self.logs_dir / "jobs"
+
+    @property
+    def tmp_dir(self) -> Path:
+        return self.root / "tmp"
+
+    @property
+    def jobs_tmp_dir(self) -> Path:
+        return self.tmp_dir / "jobs"
+
+    @property
+    def chunks_tmp_dir(self) -> Path:
+        return self.tmp_dir / "chunks"
+
+    @property
+    def updates_tmp_dir(self) -> Path:
+        return self.tmp_dir / "updates"
+
+    @property
+    def launcher_tmp_dir(self) -> Path:
+        return self.tmp_dir / "launcher"
+
+    @property
+    def bin_dir(self) -> Path:
+        return self.root / "bin"
+
+    def ensure_runtime_dirs(self) -> None:
+        for directory in (
+            self.config_dir,
+            self.models_dir,
+            self.outputs_dir,
+            self.asr_cache_dir,
+            self.llm_cache_dir,
+            self.web_cache_dir,
+            self.logs_dir,
+            self.job_logs_dir,
+            self.jobs_tmp_dir,
+            self.chunks_tmp_dir,
+            self.launcher_tmp_dir,
+        ):
+            directory.mkdir(parents=True, exist_ok=True)
+
+
+def default_paths() -> WorkspacePaths:
+    return WorkspacePaths(runtime_root())
+
+
+def replace_atomically(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    last_err: OSError | None = None
+    for attempt in range(_ATOMIC_REPLACE_RETRIES):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as exc:
+            last_err = exc
+            time.sleep(_ATOMIC_REPLACE_BASE_SLEEP_S * (attempt + 1))
+    if last_err is not None:
+        raise last_err
+
+
+def write_bytes_atomic(path: Path, data: bytes) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        dir=str(target.parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        replace_atomically(tmp_path, target)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def write_text_atomic(path: Path, content: str, *, encoding: str = "utf-8") -> None:
+    write_bytes_atomic(path, content.encode(encoding))
+
+
+def write_json_atomic(path: Path, payload: Any, *, indent: int = 2) -> None:
+    text = json.dumps(payload, ensure_ascii=False, indent=indent) + "\n"
+    write_text_atomic(path, text, encoding="utf-8")
+
+
+def _pid_matches_slot(pid: int, created_at: float | None) -> bool:
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    try:
+        proc = psutil.Process(pid)
+        if not proc.is_running():
+            return False
+        if created_at is not None and abs(proc.create_time() - created_at) > 5.0:
+            return False
+        return True
+    except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+        return False
+
+
+class WorkspaceInstanceLock:
+    """Tracks active desktop/server windows sharing one workspace directory."""
+
+    def __init__(self, paths: WorkspacePaths, *, gate_timeout_s: float = 20.0) -> None:
+        self.paths = paths
+        self.gate_timeout_s = max(1.0, float(gate_timeout_s))
+        self.slots_dir = paths.launcher_tmp_dir / "slots"
+        self.gate_path = paths.launcher_tmp_dir / "workspace.gate"
+        self.slot_id = f"slot-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        self.slot_file = self.slots_dir / f"{self.slot_id}.json"
+        self._acquired = False
+
+    def acquire(self) -> None:
+        self.slots_dir.mkdir(parents=True, exist_ok=True)
+        lock = FileLock(str(self.gate_path), timeout=self.gate_timeout_s)
+        try:
+            with lock:
+                self._prune_dead_slots()
+                created_at: float | None = None
+                try:
+                    created_at = psutil.Process(os.getpid()).create_time()
+                except OSError:
+                    pass
+                write_json_atomic(
+                    self.slot_file,
+                    {
+                        "slot_id": self.slot_id,
+                        "pid": os.getpid(),
+                        "process_created_at": created_at,
+                        "registered_at": time.time(),
+                    },
+                )
+                self._acquired = True
+        except Timeout as exc:
+            raise RuntimeError(
+                f"另一个 jav-sub 窗口正在清理临时目录，等待 {self.gate_timeout_s:.0f}s 超时，请稍后重试。"
+            ) from exc
+
+    def active_peer_count(self) -> int:
+        if not self.slots_dir.is_dir():
+            return 0
+        peers = 0
+        for entry in self.slots_dir.glob("slot-*.json"):
+            if entry == self.slot_file:
+                continue
+            if self._slot_is_alive(entry):
+                peers += 1
+        return peers
+
+    def release(self, *, preserve_job_ids: set[str] | None = None) -> None:
+        if not self._acquired:
+            return
+        self._acquired = False
+        lock = FileLock(str(self.gate_path), timeout=3.0)
+        try:
+            with lock:
+                self.slot_file.unlink(missing_ok=True)
+                alive = self._prune_dead_slots()
+                if alive == 0:
+                    self._sweep_disposable_tmp(preserve_job_ids=preserve_job_ids or set())
+        except (Timeout, OSError):
+            self.slot_file.unlink(missing_ok=True)
+
+    def _slot_is_alive(self, path: Path) -> bool:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(data, dict):
+            return False
+        pid = int(data.get("pid") or 0)
+        created_raw = data.get("process_created_at")
+        created_at = float(created_raw) if isinstance(created_raw, (int, float)) else None
+        return _pid_matches_slot(pid, created_at)
+
+    def _prune_dead_slots(self) -> int:
+        if not self.slots_dir.is_dir():
+            return 0
+        alive = 0
+        for entry in list(self.slots_dir.glob("slot-*.json")):
+            if self._slot_is_alive(entry):
+                alive += 1
+            else:
+                entry.unlink(missing_ok=True)
+        return alive
+
+    def _sweep_disposable_tmp(self, *, preserve_job_ids: set[str]) -> None:
+        if self.paths.chunks_tmp_dir.is_dir():
+            shutil.rmtree(self.paths.chunks_tmp_dir, ignore_errors=True)
+            self.paths.chunks_tmp_dir.mkdir(parents=True, exist_ok=True)
+        if self.paths.jobs_tmp_dir.is_dir():
+            for child in list(self.paths.jobs_tmp_dir.iterdir()):
+                if child.name in preserve_job_ids:
+                    continue
+                if child.is_dir():
+                    shutil.rmtree(child, ignore_errors=True)
+                else:
+                    child.unlink(missing_ok=True)

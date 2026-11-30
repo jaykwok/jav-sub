@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh">
+<html lang="zh-CN">
 
 <head>
   <meta charset="UTF-8">
@@ -10,246 +10,332 @@
 </head>
 
 <body>
-
-  <header>
-    <img class="app-mark" src="/assets/images/icon.png" alt="" aria-hidden="true">
-    <div class="brand">
-      <span class="logo">jav-sub</span>
-      <span class="sub">字幕翻译工作台</span>
-    </div>
-    <span class="spacer"></span>
-    <button class="update-pill" id="btn-update-trigger" type="button" title="版本与在线更新">v--</button>
-    <span id="conn-dot" class="conn-dot" title="SSE 连接状态"></span>
-  </header>
-
-  <aside>
-    <!-- Submit (sticky) -->
-    <div class="panel panel-submit">
-      <button class="btn btn-primary" id="btn-submit" disabled>开始任务</button>
-    </div>
-
-    <div class="aside-scroll">
-
-      <!-- Video & subtitle output -->
-      <div class="panel">
-        <div class="panel-title">📁 视频与字幕</div>
-        <div class="drop-zone" id="drop-zone">
-          <img class="drop-icon" src="/assets/images/icon.png" alt="" aria-hidden="true">
-          <p><strong>点击选择（支持多选）</strong>或拖拽视频文件</p>
-          <p class="drop-exts">mp4 / mkv / avi / ts / wmv / m2ts</p>
-        </div>
-        <div class="folder-row">
-          <button class="btn-sm btn-outline" id="btn-add-folder" type="button" title="选择文件夹，自动扫描其中所有视频文件">📁
-            添加文件夹</button>
-        </div>
-        <label class="field" style="margin-top:10px">
-          <span>字幕输出</span>
-          <select id="r-mode">
-            <option value="zh" selected>简体中文</option>
-            <option value="bilingual">双语（日文 + 简体中文）</option>
-            <option value="ja_only">仅日文（不翻译）</option>
-          </select>
-        </label>
-        <label class="field" style="margin-top:10px">
-          <span>输出目录（留空则保存到视频同目录）</span>
-          <input type="text" id="f-output-dir" placeholder="例：D:\subs\output">
-        </label>
-      </div>
-
-      <!-- Model / environment readiness. Hidden as a whole (not just the
-           inner notice) when nothing is missing, so this doesn't sit on
-           screen as an empty section with a title and no content. -->
-      <div class="panel" id="panel-model-requirements" hidden>
-        <div class="panel-title">🎯 运行环境</div>
-        <div class="form-grid">
-          <div id="model-requirements-notice" class="model-requirements-notice"></div>
+  <div class="app-shell">
+    <!-- Left Full-Height Anchored macOS Sidebar -->
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <img class="brand-icon" src="/assets/images/icon.png" alt="" aria-hidden="true">
+        <div class="brand-copy">
+          <span class="brand-name">jav-sub</span>
+          <span class="brand-subtitle">日语字幕识别与翻译</span>
         </div>
       </div>
 
-      <!-- Network proxy (collapsible, off by default) -->
-      <div class="panel">
-        <details class="panel-collapsible" id="panel-proxy">
-          <summary class="panel-title">
-            <span class="summary-label">
-              <span>🌐 网络代理</span>
-              <span class="status-tag" id="proxy-status-tag" data-on="off">未启用</span>
-            </span>
-          </summary>
-          <div class="form-grid">
-            <div class="toggle-row">
-              <span>启用代理（HuggingFace 模型下载加速）</span>
-              <label class="toggle"><input type="checkbox" id="proxy-enabled"><span class="slider"></span></label>
+      <div class="sidebar-scroll">
+        <!-- 1. Video & Subtitle Output -->
+        <section class="group-card" id="section-source">
+          <div class="group-header">
+            <span class="group-title">视频与字幕</span>
+            <button class="pill-action" id="btn-add-folder" type="button">
+              <svg class="icon-xs" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
+              </svg>
+              <span>添加文件夹</span>
+            </button>
+          </div>
+
+          <div class="drop-zone" id="drop-zone" role="button" tabindex="0" aria-label="选择或拖拽视频文件">
+            <div class="drop-icon-ring">
+              <svg class="drop-svg" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M12 16V4"></path>
+                <polyline points="7 9 12 4 17 9"></polyline>
+                <path d="M20 16v2a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-2"></path>
+              </svg>
             </div>
-            <div class="proxy-grid" id="proxy-fields">
+            <div class="drop-title">选择视频或拖入此处</div>
+            <div class="drop-meta">支持多选 · mp4 / mkv / avi / mov / ts / m2ts / wmv</div>
+          </div>
+
+          <div class="pending-box" id="pending-files-box" hidden>
+            <div class="pending-head">
+              <span id="pending-files-count">待提交 0 个视频</span>
+              <button class="link-btn" id="btn-clear-pending" type="button">清空</button>
+            </div>
+            <ul class="pending-list" id="pending-files-list"></ul>
+          </div>
+
+          <div class="field">
+            <span class="field-label">字幕输出</span>
+            <div class="segmented" id="mode-segmented" role="tablist" aria-label="字幕输出模式">
+              <button class="seg-btn is-active" type="button" data-mode="zh" role="tab" aria-selected="true">简体中文</button>
+              <button class="seg-btn" type="button" data-mode="bilingual" role="tab" aria-selected="false">双语</button>
+              <button class="seg-btn" type="button" data-mode="ja_only" role="tab" aria-selected="false">仅日文</button>
+            </div>
+            <select id="r-mode" hidden aria-hidden="true" tabindex="-1">
+              <option value="zh" selected>简体中文</option>
+              <option value="bilingual">双语（日文 + 简体中文）</option>
+              <option value="ja_only">仅日文（不翻译）</option>
+            </select>
+          </div>
+
+          <label class="field">
+            <span class="field-label">保存位置</span>
+            <input type="text" id="f-output-dir" placeholder="留空则保存在视频同目录">
+          </label>
+        </section>
+
+        <!-- Environment & Model Readiness Notice -->
+        <section class="group-card readiness-card" id="panel-model-requirements" hidden>
+          <div class="group-header">
+            <span class="group-title">运行环境</span>
+          </div>
+          <div class="readiness-body" id="model-requirements-notice"></div>
+        </section>
+
+        <!-- Network Proxy -->
+        <section class="group-card">
+          <details class="collapsible" id="panel-proxy">
+            <summary class="card-summary">
+              <span class="summary-label">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                  <circle cx="12" cy="12" r="9"></circle>
+                  <path d="M3.6 9h16.8M3.6 15h16.8"></path>
+                  <path d="M12 3a14.5 14.5 0 0 1 0 18 14.5 14.5 0 0 1 0-18"></path>
+                </svg>
+                <span>网络代理</span>
+              </span>
+              <span class="summary-right">
+                <span class="badge-tag" id="proxy-status-tag" data-on="off">未启用</span>
+                <span class="chevron" aria-hidden="true"></span>
+              </span>
+            </summary>
+            <div class="collapsible-body">
+              <div class="switch-row">
+                <span>启用代理</span>
+                <label class="switch">
+                  <input type="checkbox" id="proxy-enabled">
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+              <div class="proxy-row" id="proxy-fields">
+                <label class="field">
+                  <span class="field-label">协议</span>
+                  <select id="proxy-protocol">
+                    <option value="http">http</option>
+                    <option value="https">https</option>
+                    <option value="socks5">socks5</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span class="field-label">主机</span>
+                  <input type="text" id="proxy-host" placeholder="127.0.0.1">
+                </label>
+                <label class="field">
+                  <span class="field-label">端口</span>
+                  <input type="text" id="proxy-port" inputmode="numeric" placeholder="7890">
+                </label>
+              </div>
+              <div class="proxy-test-row">
+                <button class="btn btn-secondary btn-sm" id="btn-proxy-test" type="button" disabled>测试连接</button>
+                <span class="test-feedback" id="proxy-test-result"></span>
+              </div>
+              <p class="hint-text">用于模型下载与 API 请求，点击「测试连接」验证连通性。</p>
+            </div>
+          </details>
+        </section>
+
+        <!-- 2. Translation Settings -->
+        <section class="group-card" id="section-translation">
+          <details class="collapsible" id="panel-translation">
+            <summary class="card-summary">
+              <span class="summary-label">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="m5 8 6 6"></path>
+                  <path d="m4 14 6-6 2-3"></path>
+                  <path d="M2 5h12"></path>
+                  <path d="M7 2h1"></path>
+                  <path d="m22 22-5-10-5 10"></path>
+                  <path d="M14 18h6"></path>
+                </svg>
+                <span>翻译设置</span>
+              </span>
+              <span class="summary-right">
+                <span class="chevron" aria-hidden="true"></span>
+              </span>
+            </summary>
+            <div class="collapsible-body">
               <label class="field">
-                <span>协议</span>
-                <select id="proxy-protocol">
-                  <option value="http">http</option>
-                  <option value="https">https</option>
-                  <option value="socks5">socks5</option>
+                <span class="field-label">翻译引擎</span>
+                <select id="translation-backend">
+                  <option value="llamacpp" selected>本地模型（Hy-MT3-7B · 自动部署）</option>
+                  <option value="openai">API 服务（OpenAI 兼容 /responses）</option>
                 </select>
               </label>
-              <label class="field">
-                <span>地址</span>
-                <input type="text" id="proxy-host" placeholder="127.0.0.1">
-              </label>
-              <label class="field">
-                <span>端口</span>
-                <input type="text" id="proxy-port" inputmode="numeric" pattern="[0-9]*" placeholder="7890">
-              </label>
-            </div>
-            <div class="proxy-actions">
-              <button class="btn-sm btn-outline" id="btn-proxy-test" type="button" disabled>测试连接</button>
-              <span class="proxy-test-result" id="proxy-test-result"></span>
-            </div>
-            <p class="field-hint">填好地址端口并打开开关即可生效；关闭开关可随时禁用，无需清空字段。点「测试连接」验证能否访问 HuggingFace。</p>
-          </div>
-        </details>
-      </div>
 
-      <!-- Translation API (collapsible) -->
-      <div class="panel">
-        <details class="panel-collapsible" id="panel-translation">
-          <summary class="panel-title">🔑 翻译设置</summary>
-          <div class="form-grid">
+              <div id="llamacpp-backend-fields">
+                <p class="hint-text">离线免费运行，首次使用自动准备 CUDA 运行库与模型权重，并根据显存自适应并发。</p>
+              </div>
 
-            <label class="field">
-              <span>翻译后端</span>
-              <select id="translation-backend">
-                <option value="llamacpp" selected>本地翻译（Hy-MT3-7B Q4 · llama.cpp）</option>
-                <option value="openai">API 调用（OpenAI 兼容）</option>
-              </select>
-            </label>
-
-            <div id="openai-backend-fields" style="display:none">
-              <label class="field">
-                <span>API Key</span>
-                <div class="input-group">
-                  <input type="password" id="api-key" placeholder="留空则不修改当前值" autocomplete="new-password">
-                  <button class="btn-icon" id="btn-show-key" type="button" title="显示 / 隐藏">👁</button>
-                </div>
-                <span class="key-preview" id="api-key-preview"></span>
-              </label>
-
-              <label class="field">
-                <span>API Base URL（留空则不修改当前值）</span>
-                <input type="text" id="api-base-url" placeholder="https://openrouter.ai/api/v1">
-                <span class="field-hint">留空默认使用 OpenRouter；也可填 DeepSeek 官方（<code>https://api.deepseek.com</code>，可不带 <code>/v1</code>）等其他 OpenAI 兼容地址。<br><b>换地址后请重新点「获取」选模型</b>：不同服务商对同一模型的命名方式可能不同。</span>
-              </label>
-
-              <label class="field">
-                <span>模型</span>
-                <div class="model-row">
-                  <div id="api-model-wrap" class="model-combobox" title="请先填写并保存 API Key 和 Base URL，再点击「获取」">
-                    <input type="text" id="api-model" class="model-combobox-input" disabled
-                      autocomplete="off" placeholder="-- 填好 Key 和 URL 后点获取 --">
-                    <ul class="model-combobox-list" id="api-model-list" hidden></ul>
+              <div class="stack-fields" id="openai-backend-fields" hidden>
+                <label class="field">
+                  <span class="field-label">API Key</span>
+                  <div class="input-addon">
+                    <input type="password" id="api-key" placeholder="留空则保持已保存密钥" autocomplete="new-password">
+                    <button class="icon-btn" id="btn-show-key" type="button" title="显示或隐藏密钥" aria-label="显示或隐藏密钥">
+                      <svg class="icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"></path>
+                        <circle cx="12" cy="12" r="3"></circle>
+                      </svg>
+                    </button>
                   </div>
-                  <button class="btn-sm btn-outline" id="btn-fetch-models" type="button"
-                    title="从 API 拉取可用模型列表">获取</button>
-                </div>
-                <span class="key-preview" id="api-model-preview"></span>
-                <span class="field-hint">拉取到的列表可以直接输入关键字筛选；最终只能选中列表里的一项。</span>
-              </label>
+                  <span class="saved-meta" id="api-key-preview"></span>
+                </label>
+
+                <label class="field">
+                  <span class="field-label">Base URL</span>
+                  <input type="text" id="api-base-url" placeholder="https://openrouter.ai/api/v1">
+                  <span class="hint-text">需支持 <code>/responses</code> 接口。更换地址保存后请重新获取模型。</span>
+                </label>
+
+                <label class="field">
+                  <span class="field-label">模型</span>
+                  <div class="model-picker-row">
+                    <div class="combobox" id="api-model-wrap">
+                      <input type="text" id="api-model" class="combobox-input" autocomplete="off" placeholder="点击右侧获取可用模型">
+                      <ul class="combobox-list" id="api-model-list" hidden></ul>
+                    </div>
+                    <button class="btn btn-secondary btn-sm" id="btn-fetch-models" type="button">获取</button>
+                  </div>
+                  <span class="saved-meta" id="api-model-preview"></span>
+                </label>
+
+                <label class="field">
+                  <span class="field-label">推理强度</span>
+                  <select id="api-reasoning-effort">
+                    <option value="none">none（关闭思考）</option>
+                    <option value="low" selected>low（默认均衡）</option>
+                    <option value="high">high（深度推理）</option>
+                  </select>
+                </label>
+
+                <label class="field">
+                  <span class="field-label">并发请求数</span>
+                  <input type="number" id="t-translation-max-workers" value="4" min="1" max="64">
+                </label>
+              </div>
 
               <label class="field">
-                <span>推理强度</span>
-                <select id="api-reasoning-effort">
-                  <option value="none">none（不思考，最便宜）</option>
-                  <option value="low" selected>low（默认）</option>
-                  <option value="high">high（最慢，成本最高）</option>
+                <span class="field-label">目标语言</span>
+                <select id="api-target-lang">
+                  <option value="简体中文" selected>简体中文</option>
+                  <option value="繁體中文">繁體中文</option>
+                  <option value="English">English</option>
                 </select>
-                <span class="field-hint">决定全片翻译强度与成本（成本主要来自思维链输出）；复译可疑字幕时不降档（none 除外）。其他兼容 API 按各自规则执行。</span>
               </label>
 
-              <label class="field">
-                <span>并发请求数</span>
-                <input type="number" id="t-translation-max-workers" value="4" min="1" max="64">
-                <span class="field-hint">只影响并发请求数，不影响成本；调高通常更快，遇到限速请调低。</span>
+              <label class="field" id="translation-glossary-field">
+                <span class="field-label">术语表（每行一条：日文-译文）</span>
+                <textarea id="api-glossary" rows="3" placeholder="ちんぽ-肉棒&#10;チンポ-肉棒"></textarea>
               </label>
+
+              <button class="btn btn-secondary btn-block" id="btn-save-translation" type="button">保存翻译设置</button>
             </div>
+          </details>
+        </section>
+      </div>
 
-            <div id="llamacpp-backend-fields">
-              <p class="field-hint">
-                首次使用自动下载本地翻译引擎与 Hy-MT3-7B 模型（约 5GB，建议开启代理），自动适配显卡显存。
-              </p>
-            </div>
+      <!-- 3. Anchored Bottom Primary CTA -->
+      <div class="sidebar-footer">
+        <button class="btn btn-primary btn-block" id="btn-submit" type="button" disabled>开始任务</button>
+      </div>
+    </aside>
 
-
-            <label class="field">
-              <span>目标语言</span>
-              <select id="api-target-lang">
-                <option value="简体中文">简体中文</option>
-                <option value="繁體中文">繁體中文</option>
-                <option value="English">English</option>
-              </select>
-            </label>
-
-            <label class="field" id="translation-glossary-field">
-              <span>术语表（每行一条，格式：日文-目标译文）</span>
-              <textarea id="api-glossary" rows="4" placeholder="ちんぽ-肉棒&#10;チンポ-肉棒"></textarea>
-            </label>
-
-            <button class="btn btn-outline" id="btn-save-translation" type="button">保存翻译设置</button>
-
+    <!-- Right Main Workspace -->
+    <main class="content-pane">
+      <header class="workspace-toolbar">
+        <div class="toolbar-left">
+          <h1 class="workspace-title">任务列表</h1>
+          <div class="toolbar-meta" id="job-area-header" hidden>
+            <span class="summary-pill" id="jobs-summary-text"></span>
+            <button class="btn btn-ghost btn-sm" id="btn-clear-done" type="button">清理已结束</button>
           </div>
-        </details>
-      </div>
-
-    </div><!-- /.aside-scroll -->
-  </aside>
-
-  <main>
-    <div class="job-area" id="job-area">
-      <div class="gpu-alert" id="gpu-alert" style="display:none"></div>
-      <div class="job-area-header" id="job-area-header" style="display:none">
-        <button class="btn-sm btn-clear-done" id="btn-clear-done">清空已完成</button>
-      </div>
-      <div class="empty-state" id="empty-state">
-        <div class="empty-orb"><div class="big">📭</div></div>
-        <div>还没有任务，请先选择视频或添加文件夹</div>
-      </div>
-    </div>
-
-    <div class="log-area">
-      <div class="log-header">
-        <span class="log-title"><span class="log-dot"></span>事件日志</span>
-        <span class="spacer"></span>
-        <button class="log-copy-all" id="log-copy-all">复制全部</button>
-        <button class="log-clear" id="log-clear">清空</button>
-      </div>
-      <div class="log-scroll" id="log-scroll"></div>
-    </div>
-  </main>
-
-  <!-- Online update modal -->
-  <div class="update-modal-backdrop" id="update-modal" hidden>
-    <div class="update-modal" role="dialog" aria-modal="true" aria-labelledby="update-modal-title">
-      <div class="update-modal-header">
-        <span class="update-modal-title" id="update-modal-title">版本与在线更新</span>
-        <button class="btn-icon" id="btn-update-close" type="button" title="关闭">✕</button>
-      </div>
-      <div class="update-modal-body">
-        <div class="update-version-info" id="update-version-info">当前版本：--</div>
-        <div class="update-status-text" id="update-status-text">尚未检测更新</div>
-        <div class="update-progress-wrap" id="update-progress-wrap" hidden>
-          <div class="update-progress-bar" id="update-progress-bar"></div>
         </div>
-        <pre class="update-notes" id="update-notes" hidden></pre>
-        <div class="toggle-row update-auto-row">
+
+        <div class="toolbar-right">
+          <button class="icon-btn toolbar-icon-btn" id="btn-theme-toggle" type="button" title="切换浅色 / 深色外观" aria-label="切换浅色或深色外观">
+            <svg class="icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+            </svg>
+          </button>
+          <button class="version-pill" id="btn-update-trigger" type="button" title="版本信息与在线升级">v--</button>
+          <span class="conn-pill" title="本地服务连接状态">
+            <span class="conn-indicator" id="conn-dot"></span>
+          </span>
+        </div>
+      </header>
+
+      <div class="jobs-pane" id="job-area">
+        <div class="gpu-banner" id="gpu-alert" hidden></div>
+
+        <div class="job-list" id="job-list"></div>
+
+        <div class="empty-placeholder" id="empty-state">
+          <div class="empty-icon-wrap">
+            <svg class="empty-svg" viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="3" y="5" width="18" height="14" rx="3"></rect>
+              <line x1="7" y1="15" x2="17" y2="15"></line>
+            </svg>
+          </div>
+          <div class="empty-title">暂无任务</div>
+          <div class="empty-desc">在左侧添加视频并点击「开始任务」，自动完成识别、翻译与字幕排版</div>
+        </div>
+      </div>
+
+      <section class="log-pane" id="log-pane">
+        <div class="log-toolbar">
+          <button class="log-toggle-btn" id="btn-log-toggle" type="button" aria-expanded="true">
+            <span class="chevron log-chevron" aria-hidden="true"></span>
+            <span class="log-heading">运行日志</span>
+          </button>
+          <div class="log-actions">
+            <button class="link-btn" id="log-copy-all" type="button">复制</button>
+            <button class="link-btn" id="log-clear" type="button">清空</button>
+          </div>
+        </div>
+        <div class="log-viewport" id="log-scroll"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- macOS Sheet-Style Online Update Modal -->
+  <div class="modal-backdrop" id="update-modal" hidden>
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="update-modal-title">
+      <div class="modal-header">
+        <span class="modal-title" id="update-modal-title">软件更新</span>
+        <button class="icon-btn modal-close-btn" id="btn-update-close" type="button" aria-label="关闭">
+          <svg class="icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="update-version" id="update-version-info">当前版本：--</div>
+        <div class="update-status" id="update-status-text">尚未检测更新</div>
+        <div class="progress-track" id="update-progress-wrap" hidden>
+          <div class="progress-bar" id="update-progress-bar"></div>
+        </div>
+        <pre class="release-notes" id="update-notes" hidden></pre>
+        <div class="switch-row update-auto-row">
           <span>启动时自动检测新版本</span>
-          <label class="toggle"><input type="checkbox" id="update-auto-check" checked><span class="slider"></span></label>
+          <label class="switch">
+            <input type="checkbox" id="update-auto-check" checked>
+            <span class="switch-track"></span>
+          </label>
         </div>
       </div>
-      <div class="update-modal-footer">
-        <button class="btn-sm btn-outline" id="btn-update-check" type="button">检查更新</button>
-        <button class="btn-sm btn-outline" id="btn-update-open" type="button" hidden>打开发布页</button>
-        <span class="spacer"></span>
-        <button class="btn-sm btn-outline" id="btn-update-cancel" type="button" hidden>取消下载</button>
-        <button class="btn-sm btn-primary" id="btn-update-start" type="button" hidden>立即升级</button>
+      <div class="modal-footer">
+        <button class="btn btn-secondary btn-sm" id="btn-update-check" type="button">检查更新</button>
+        <button class="btn btn-secondary btn-sm" id="btn-update-open" type="button" hidden>查看发布页</button>
+        <span class="flex-spacer"></span>
+        <button class="btn btn-ghost btn-sm" id="btn-update-cancel" type="button" hidden>取消</button>
+        <button class="btn btn-primary btn-sm" id="btn-update-start" type="button" hidden>立即升级</button>
       </div>
     </div>
   </div>
+
+  <div class="toast-stack" id="toast-root" aria-live="polite"></div>
 
   <script type="module" src="js/main.js"></script>
 </body>

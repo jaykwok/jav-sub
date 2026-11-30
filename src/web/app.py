@@ -1,283 +1,527 @@
+"""FastAPI application factory and REST/SSE routes for jav-sub desktop console."""
+
 from __future__ import annotations
 
 import asyncio
-import logging
-import os
-from collections.abc import AsyncIterator
+import json
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any, Callable
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from starlette.responses import FileResponse, JSONResponse, Response
+from pydantic import BaseModel, Field
 
-from core import events, updater
-from core.config import DEFAULT_SETTINGS, config_load_error, load_config
-from core.diagnostics import (
-    attach_asyncio_exception_handler,
-    configure_process_logging,
-    current_process_log_hint,
-    format_exception_chain,
+from core.errors import AppError, OutputConflictError
+from core.hub import build_sync_http_client, start_llama_runtime_prefetch
+from core.paths import WorkspaceInstanceLock, WorkspacePaths, default_paths, read_app_version
+from core.settings import (
+    UI_WRITABLE_KEYS,
+    VALID_PROXY_PROTOCOLS,
+    VALID_REASONING_EFFORTS,
+    VALID_SUBTITLE_MODES,
+    VALID_TRANSLATION_BACKENDS,
+    SettingsManager,
+    build_proxy_url,
+    mask_secret,
+    normalize_base_url,
+    normalize_hf_endpoint,
+    validate_proxy_host,
+    validate_proxy_port,
 )
-from core.typed_config import env_int
-from utils.runtime_paths import resource_root
-from web import broadcaster, pipeline_manager
-from web.job_store import JobPersistenceError
-from web.routes import config, events as event_routes, files, jobs, update as update_routes
-from web.security import LocalSecurityMiddleware
+from core.store import NewJobRequest
+from llm.transport import fetch_available_models, redact_url_credentials
+from web.runtime import WebRuntime
+from web.security import (
+    LocalOriginSecurityMiddleware,
+    open_video_with_subtitle,
+    pick_native_folder,
+    pick_native_videos,
+    reveal_in_folder,
+)
 
 
-log = logging.getLogger(__name__)
+class SubmitJobsBody(BaseModel):
+    video_paths: list[str] = Field(..., min_length=1, max_length=500)
+    mode: str = "zh"
+    output_dir: str = ""
+    max_workers: int = Field(default=4, ge=1, le=64)
 
 
-def _events_port() -> int:
-    return env_int(
-        "JAV_SUB_EVENTS_PORT",
-        int(DEFAULT_SETTINGS.get("JAV_SUB_EVENTS_PORT", "2234")),
-        minimum=1,
-        maximum=65535,
+class SettingsUpdateBody(BaseModel):
+    TRANSLATION_BACKEND: str | None = None
+    API_KEY: str | None = None
+    OPENAI_COMPATIBILITY_BASE_URL: str | None = None
+    LLM_MODEL_NAME: str | None = None
+    LLM_REASONING_EFFORT: str | None = None
+    TRANSLATION_MAX_WORKERS: int | None = Field(default=None, ge=1, le=64)
+    TARGET_LANG: str | None = None
+    TRANSLATION_GLOSSARY: str | None = None
+    PROXY_ENABLED: bool | None = None
+    PROXY_PROTOCOL: str | None = None
+    PROXY_HOST: str | None = None
+    PROXY_PORT: str | int | None = None
+    HF_ENDPOINT: str | None = None
+
+
+class ProxyTestBody(BaseModel):
+    protocol: str = "http"
+    host: str = ""
+    port: str | int = ""
+
+
+class JobActionBody(BaseModel):
+    job_id: str
+
+
+class AutoUpdateBody(BaseModel):
+    enabled: bool
+
+
+def _state_headers(epoch: int, revision: int) -> dict[str, str]:
+    return {
+        "X-Jobs-Epoch": str(epoch),
+        "X-Jobs-Revision": str(revision),
+        "Cache-Control": "no-store",
+    }
+
+
+def create_app(
+    *,
+    paths: WorkspacePaths | None = None,
+    settings: SettingsManager | None = None,
+    instance_lock: WorkspaceInstanceLock | None = None,
+    on_restart_for_update: Callable[[], None] | None = None,
+    start_background_probes: bool = True,
+) -> FastAPI:
+    ws = paths or default_paths()
+    runtime = WebRuntime(
+        paths=ws,
+        settings=settings,
+        instance_lock=instance_lock,
+        on_restart_for_update=on_restart_for_update,
     )
 
-
-def _warn_translation_budget() -> None:
-    """Say it once at startup, where a config mistake is still cheap to fix.
-
-    Import is local because this is the only thing app startup needs from the
-    translation stack, and pulling the profiles in at module scope would put
-    them on the import path of every web test.
-    """
-    try:
-        from llm.preflight import translation_budget_warnings
-
-        for warning in translation_budget_warnings():
-            log.warning("%s", warning)
-            print(f"[WARN] {warning}", flush=True)
-    except Exception as exc:  # never let a warning stop the server
-        log.warning("translation budget warning skipped: %r", exc)
-
-
-def _warn_configuration_problems() -> None:
-    """Scan common inexpensive settings and list all problems read so far.
-
-    Settings owned by lazily loaded stages report their problems when first
-    read. Startup does not import every model or exhaust the configuration.
-    """
-    try:
-        from core.typed_config import configuration_problems
-        from subtitles.options import SubtitleOptions
-
-        try:
-            SubtitleOptions.from_env()
-        except ValueError as exc:
-            # A version stamp, which is refused rather than corrected.
-            log.warning("%s", exc)
-            print(f"[WARN] {exc}", flush=True)
-        from asr import decode_guard
-
-        decode_guard.loop_guard_enabled()
-        decode_guard.tokens_per_second_ceiling()
-        decode_guard.loop_budget_fraction()
-        decode_guard.explicit_token_cap()
-
-        from core.typed_config import FALL_BACK, env_float
-        from llm.backends.llamacpp_server import server_limits
-
-        server_limits()
-        env_int("JAV_SUB_PORT", 2233, minimum=1, maximum=65535)
-        _events_port()
-        for field, default in (
-            ("LOCAL_RETIRE_WAIT_S", 600.0),
-            ("LOCAL_BACKEND_WAIT_TIMEOUT_S", 600.0),
-            ("LOCAL_BACKEND_CLOSE_WAIT_S", 15.0),
-        ):
-            env_float(field, default, minimum=0.001, out_of_range=FALL_BACK)
-
-        config_err = config_load_error()
-        if config_err:
-            log.warning("%s", config_err)
-            print(f"[WARN] {config_err}", flush=True)
-        for problem in configuration_problems():
-            log.warning("配置项 %s", problem)
-            print(f"[WARN] 配置项 {problem}", flush=True)
-    except Exception as exc:  # never let a warning stop the server
-        log.warning("configuration problem scan skipped: %r", exc)
-
-
-async def _cancel_and_gather(tasks: list[asyncio.Task]) -> None:
-    for task in tasks:
-        if not task.done():
-            task.cancel()
-    if not tasks:
-        return
-    results = await asyncio.gather(*tasks, return_exceptions=True)
-    for task, result in zip(tasks, results):
-        if isinstance(result, BaseException) and not isinstance(
-            result, asyncio.CancelledError
-        ):
-            log.error(
-                "Background task %s ended with an error during shutdown",
-                task.get_name(),
-                exc_info=result,
-            )
-
-
-@asynccontextmanager
-async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    configure_process_logging("app.log")
-    attach_asyncio_exception_handler(asyncio.get_running_loop())
-    await asyncio.to_thread(load_config)
-    _warn_configuration_problems()
-    _warn_translation_budget()
-    listener_task: asyncio.Task | None = None
-    worker_tasks: list[asyncio.Task] = []
-    try:
-        port = _events_port()
-        try:
-            _server, listener_task = await broadcaster.start_tcp_listener("127.0.0.1", port)
-        except OSError:
-            log.exception("Failed to bind SSE TCP listener on 127.0.0.1:%s", port)
-        else:
-
-            def _on_listener_done(task: asyncio.Task) -> None:
-                # Surface unexpected runtime failures on the listener task.
-                if task.cancelled():
-                    return
-                exc = task.exception()
-                if exc is not None:
-                    log.error(
-                        "SSE TCP listener on port %s failed",
-                        port,
-                        exc_info=exc,
-                    )
-
-            listener_task.add_done_callback(_on_listener_done)
-            events.configure_sink(f"tcp:127.0.0.1:{port}")
-        await pipeline_manager.load_jobs()
-        await pipeline_manager.reclaim_stale_audio_partials()
-        worker_tasks = await pipeline_manager.start_workers()
-        if str(os.getenv("TRANSLATION_BACKEND", "") or "").strip().lower() == "llamacpp":
-            from llm.backends import llamacpp_runtime
-
-            llamacpp_runtime.start_managed_llama_server_prefetch()
-        if updater.should_auto_check_on_startup():
-            updater.get_update_manager().start_background_check()
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if start_background_probes:
+            runtime.start_background_tasks()
         yield
-    finally:
-        # 1. Stop accepting new pipeline events before tearing down the listener.
-        events.configure_sink("")
-        if listener_task is not None:
-            await _cancel_and_gather([listener_task])
-        # 2. Signal all in-flight work, then stop worker & progress tasks cleanly.
-        pipeline_manager.signal_all_cancel_events()
-        pending_progress = list(broadcaster._pending_progress_tasks)
-        await _cancel_and_gather([*worker_tasks, *pending_progress])
-        # 3. Drain queued loggers, flush durable job state, and shut down executor.
-        await pipeline_manager.shutdown_executor()
+        runtime.shutdown()
 
+    app = FastAPI(title="jav-sub", version=read_app_version(ws.root), lifespan=lifespan)
+    app.state.runtime = runtime
+    app.add_middleware(LocalOriginSecurityMiddleware)
 
-def create_app() -> FastAPI:
-    app = FastAPI(title="jav-sub Web", lifespan=_lifespan)
-    app.add_middleware(LocalSecurityMiddleware)
+    def rt() -> WebRuntime:
+        return app.state.runtime
 
-    @app.exception_handler(JobPersistenceError)
-    async def persistence_error(request: Request, exc: JobPersistenceError):
-        log.error(
-            "Job persistence error on %s %s: %s",
-            request.method,
-            request.url.path,
-            format_exception_chain(exc),
-            exc_info=exc,
-        )
-        return JSONResponse(status_code=503, content={"detail": str(exc)})
-
-    @app.exception_handler(pipeline_manager.artifact_store.OutputsSupersededError)
-    async def superseded_output(request: Request, exc):
-        log.warning("Superseded output on %s %s: %s", request.method, request.url.path, exc)
-        return JSONResponse(status_code=409, content={"detail": str(exc)})
-
-    @app.exception_handler(pipeline_manager.JobOutputConflict)
-    async def output_conflict(_request: Request, exc: pipeline_manager.JobOutputConflict):
-        return JSONResponse(status_code=409, content={"detail": str(exc), "job_id": exc.job_id})
-
-    @app.exception_handler(pipeline_manager.JobStateConflictError)
-    async def state_conflict(_request: Request, exc: pipeline_manager.JobStateConflictError):
-        return JSONResponse(status_code=409, content={"detail": str(exc)})
-
-    @app.exception_handler(pipeline_manager.UpdateInProgressError)
-    async def update_in_progress(_request: Request, exc: pipeline_manager.UpdateInProgressError):
-        return JSONResponse(status_code=409, content={"detail": str(exc)})
-
-    @app.exception_handler(pipeline_manager.artifact_store.OutputExportError)
-    @app.exception_handler(pipeline_manager.artifact_store.OutputCommitError)
-    async def export_error(request: Request, exc):
-        log.error(
-            "Output delivery error on %s %s: %s",
-            request.method,
-            request.url.path,
-            format_exception_chain(exc),
-            exc_info=exc,
-        )
-        conflict = isinstance(exc, pipeline_manager.artifact_store.OutputExportError) and exc.superseded
-        return JSONResponse(status_code=409 if conflict else 503, content={"detail": str(exc)})
-
-    @app.exception_handler(pipeline_manager.artifact_store.OutputIntegrityError)
-    async def invalid_output(request: Request, exc):
-        log.error(
-            "Output integrity error on %s %s: %s",
-            request.method,
-            request.url.path,
-            format_exception_chain(exc),
-            exc_info=exc,
-        )
-        return JSONResponse(status_code=409, content={"detail": str(exc)})
-
-    @app.exception_handler(Exception)
-    async def unhandled_exception(request: Request, exc: Exception):
-        log.exception("Unhandled error on %s %s", request.method, request.url.path)
+    @app.exception_handler(OutputConflictError)
+    async def _handle_conflict(_req: Request, exc: OutputConflictError) -> JSONResponse:
         return JSONResponse(
-            status_code=500,
-            content={
-                "detail": (
-                    f"服务器内部错误（{type(exc).__name__}）：{exc}"
-                    f"（详细日志见 {current_process_log_hint()}）"
+            {
+                "detail": exc.user_message,
+                "code": exc.code,
+                "output_path": exc.output_path,
+                "job_id": exc.existing_job_id,
+            },
+            status_code=409,
+        )
+
+    @app.exception_handler(AppError)
+    async def _handle_app_error(_req: Request, exc: AppError) -> JSONResponse:
+        status_map = {
+            "UPDATE_IN_PROGRESS": 409,
+            "UPDATE_CONFLICT": 409,
+            "GIT_WORKTREE": 409,
+            "API_KEY_MISSING": 400,
+            "MODEL_NAME_MISSING": 400,
+        }
+        return JSONResponse(
+            {"detail": exc.user_message, "code": exc.code},
+            status_code=status_map.get(exc.code, 500),
+        )
+
+    # --- Config & Settings Routes --------------------------------------------
+
+    @app.get("/api/config")
+    async def get_config() -> dict[str, Any]:
+        r = rt()
+        snap = r.settings.current()
+        return {
+            "version": read_app_version(r.paths.root),
+            "epoch": r.store.epoch,
+            "revision": r.store.current_revision(),
+            "file_error": r.settings.file_error,
+            "issues": [
+                {"key": i.key, "raw": i.raw_value, "message": i.message}
+                for i in snap.issues
+            ],
+            "recent_logs": r.event_bus.recent_logs(),
+        }
+
+    @app.get("/api/settings")
+    async def get_settings() -> dict[str, Any]:
+        r = rt()
+        snap = r.settings.current()
+        host = snap.raw("PROXY_HOST").strip()
+        port = snap.raw("PROXY_PORT").strip()
+        api_key = snap.raw("API_KEY").strip()
+        return {
+            "translation_backend": snap.translation_backend,
+            "has_api_key": bool(api_key),
+            "api_key_preview": mask_secret(api_key),
+            "base_url": snap.raw("OPENAI_COMPATIBILITY_BASE_URL") or "https://openrouter.ai/api/v1",
+            "model": snap.raw("LLM_MODEL_NAME"),
+            "reasoning_effort": snap.get("LLM_REASONING_EFFORT", "low"),
+            "max_workers": int(snap.get("TRANSLATION_MAX_WORKERS", 4)),
+            "target_lang": snap.target_lang,
+            "glossary": snap.glossary,
+            "proxy_enabled": bool(host and port),
+            "proxy_protocol": snap.get("PROXY_PROTOCOL", "http"),
+            "proxy_host": host,
+            "proxy_port": port,
+            "hf_endpoint": snap.raw("HF_ENDPOINT"),
+        }
+
+    @app.post("/api/settings")
+    async def post_settings(body: SettingsUpdateBody) -> dict[str, Any]:
+        r = rt()
+        prev_snap = r.settings.current()
+        updates: dict[str, Any] = {}
+
+        if body.TRANSLATION_BACKEND is not None:
+            if body.TRANSLATION_BACKEND not in VALID_TRANSLATION_BACKENDS:
+                raise HTTPException(400, f"不支持的翻译后端：{body.TRANSLATION_BACKEND}")
+            updates["TRANSLATION_BACKEND"] = body.TRANSLATION_BACKEND
+        if body.API_KEY is not None and body.API_KEY.strip():
+            updates["API_KEY"] = body.API_KEY.strip()
+        if body.OPENAI_COMPATIBILITY_BASE_URL is not None and body.OPENAI_COMPATIBILITY_BASE_URL.strip():
+            try:
+                updates["OPENAI_COMPATIBILITY_BASE_URL"] = normalize_base_url(
+                    body.OPENAI_COMPATIBILITY_BASE_URL
                 )
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+        if body.LLM_MODEL_NAME is not None and body.LLM_MODEL_NAME.strip():
+            updates["LLM_MODEL_NAME"] = body.LLM_MODEL_NAME.strip()
+        if body.LLM_REASONING_EFFORT is not None:
+            if body.LLM_REASONING_EFFORT not in VALID_REASONING_EFFORTS:
+                raise HTTPException(400, f"不支持的推理强度：{body.LLM_REASONING_EFFORT}")
+            updates["LLM_REASONING_EFFORT"] = body.LLM_REASONING_EFFORT
+        if body.TRANSLATION_MAX_WORKERS is not None:
+            updates["TRANSLATION_MAX_WORKERS"] = str(body.TRANSLATION_MAX_WORKERS)
+        if body.TARGET_LANG is not None and body.TARGET_LANG.strip():
+            updates["TARGET_LANG"] = body.TARGET_LANG.strip()
+        if body.TRANSLATION_GLOSSARY is not None:
+            updates["TRANSLATION_GLOSSARY"] = body.TRANSLATION_GLOSSARY.strip()
+        if body.HF_ENDPOINT is not None:
+            updates["HF_ENDPOINT"] = body.HF_ENDPOINT.strip()
+
+        if body.PROXY_ENABLED is False:
+            updates["PROXY_HOST"] = ""
+            updates["PROXY_PORT"] = ""
+        elif body.PROXY_ENABLED is True or body.PROXY_HOST is not None or body.PROXY_PORT is not None:
+            proto = (body.PROXY_PROTOCOL or prev_snap.get("PROXY_PROTOCOL", "http")).strip().lower()
+            if proto not in VALID_PROXY_PROTOCOLS:
+                raise HTTPException(400, f"不支持的代理协议：{proto}")
+            try:
+                host = validate_proxy_host(
+                    body.PROXY_HOST if body.PROXY_HOST is not None else prev_snap.raw("PROXY_HOST")
+                )
+                port = validate_proxy_port(
+                    body.PROXY_PORT if body.PROXY_PORT is not None else prev_snap.raw("PROXY_PORT")
+                )
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+            if body.PROXY_ENABLED is True and (not host or not port):
+                raise HTTPException(400, "启用代理时请完整填写代理地址与端口")
+            updates["PROXY_PROTOCOL"] = proto
+            updates["PROXY_HOST"] = host
+            updates["PROXY_PORT"] = port
+
+        disallowed = set(updates.keys()) - UI_WRITABLE_KEYS
+        if disallowed:
+            raise HTTPException(400, f"不允许通过网页修改配置项：{sorted(disallowed)}")
+
+        try:
+            new_snap = r.settings.save(updates)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+        if prev_snap.translation_backend == "llamacpp" and new_snap.translation_backend != "llamacpp":
+            await asyncio.to_thread(r.runner.llama_server.shutdown)
+        elif new_snap.translation_backend == "llamacpp":
+            start_llama_runtime_prefetch(r.paths, new_snap, r.event_bus)
+
+        return await get_settings()
+
+    @app.post("/api/proxy/test")
+    async def test_proxy(body: ProxyTestBody) -> dict[str, Any]:
+        r = rt()
+        proto = body.protocol.strip().lower()
+        if proto not in VALID_PROXY_PROTOCOLS:
+            raise HTTPException(400, f"不支持的代理协议：{proto}")
+        try:
+            host = validate_proxy_host(body.host)
+            port = validate_proxy_port(body.port)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if not host or not port:
+            raise HTTPException(400, "请先完整填写代理地址与端口")
+
+        try:
+            snap = r.settings.save(
+                {"PROXY_PROTOCOL": proto, "PROXY_HOST": host, "PROXY_PORT": port}
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+        probe_url = normalize_hf_endpoint(snap.raw("HF_ENDPOINT")) + "/api/whoami-v2"
+        proxy_url = build_proxy_url(proto, host, port)
+
+        def _probe() -> tuple[bool, str]:
+            import time
+
+            t0 = time.perf_counter()
+            try:
+                with build_sync_http_client(snap, timeout_s=12.0) as client:
+                    resp = client.get(probe_url)
+                    # 200 or 401 on /api/whoami-v2 both prove TLS + HTTP reachability to HuggingFace.
+                    if resp.status_code in (200, 401):
+                        ms = int((time.perf_counter() - t0) * 1000)
+                        return (True, f"连接成功 ({ms} ms)")
+                    return (False, f"远端返回 HTTP {resp.status_code}")
+            except Exception as exc:
+                return (False, redact_url_credentials(str(exc))[:180])
+
+        ok, detail = await asyncio.to_thread(_probe)
+        return {"ok": ok, "proxy": proxy_url, "message": detail}
+
+    @app.get("/api/models")
+    async def get_models(base_url: str = Query(default="")) -> dict[str, Any]:
+        snap = rt().settings.current()
+        models = await asyncio.to_thread(
+            fetch_available_models,
+            snap,
+            base_url_override=base_url,
+        )
+        return {"models": models}
+
+    @app.get("/api/model-requirements")
+    async def get_model_requirements(probe_cuda: bool = Query(default=True)) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            rt().model_readiness, include_cuda_probe=probe_cuda
+        )
+
+    # --- Jobs & GPU Routes ---------------------------------------------------
+
+    @app.get("/api/jobs")
+    async def list_jobs(response: Response) -> dict[str, Any]:
+        jobs, epoch, rev = rt().store.list_jobs()
+        for k, v in _state_headers(epoch, rev).items():
+            response.headers[k] = v
+        return {"jobs": jobs, "epoch": epoch, "revision": rev}
+
+    @app.post("/api/jobs")
+    async def create_jobs(body: SubmitJobsBody, response: Response) -> dict[str, Any]:
+        if body.mode not in VALID_SUBTITLE_MODES:
+            raise HTTPException(400, f"无效的字幕输出模式：{body.mode}")
+        r = rt()
+        snap = r.settings.current()
+        cleaned_paths: list[Path] = []
+        for raw_p in body.video_paths:
+            p = Path(raw_p.strip()).expanduser()
+            if not p.is_file():
+                raise HTTPException(400, f"视频文件不存在：{raw_p}")
+            cleaned_paths.append(p.resolve())
+
+        out_dir = body.output_dir.strip()
+        if out_dir:
+            out_p = Path(out_dir).expanduser()
+            if out_p.is_file():
+                raise HTTPException(400, f"输出目录不能是已有文件：{out_dir}")
+
+        reqs = [
+            NewJobRequest(
+                video_path=vp,
+                output_dir=out_dir,
+                mode=body.mode,
+                target_lang=snap.target_lang,
+                backend=snap.translation_backend,
+                max_workers=body.max_workers,
+            )
+            for vp in cleaned_paths
+        ]
+        ids, rev = r.submit_jobs(reqs)
+        for k, v in _state_headers(r.store.epoch, rev).items():
+            response.headers[k] = v
+        return {"ids": ids, "epoch": r.store.epoch, "revision": rev}
+
+    @app.get("/api/jobs/{job_id}")
+    async def get_job(job_id: str, response: Response) -> dict[str, Any]:
+        job, is_tomb, epoch, rev = rt().store.get_job(job_id)
+        for k, v in _state_headers(epoch, rev).items():
+            response.headers[k] = v
+        if job is not None:
+            return job
+        if is_tomb:
+            raise HTTPException(status_code=410, detail="该任务已被删除")
+        raise HTTPException(status_code=404, detail="找不到该任务")
+
+    @app.delete("/api/jobs/{job_id}")
+    async def remove_or_cancel_job(job_id: str, response: Response) -> dict[str, Any]:
+        try:
+            res = rt().cancel_or_delete_job(job_id)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        for k, v in _state_headers(res["epoch"], res["revision"]).items():
+            response.headers[k] = v
+        if res["action"] == "missing":
+            raise HTTPException(404, "找不到该任务")
+        return res
+
+    @app.delete("/api/jobs")
+    async def clear_finished_jobs(response: Response) -> dict[str, Any]:
+        r = rt()
+        removed, rev = r.clear_finished()
+        for k, v in _state_headers(r.store.epoch, rev).items():
+            response.headers[k] = v
+        return {"removed": removed, "epoch": r.store.epoch, "revision": rev}
+
+    @app.post("/api/jobs/{job_id}/retry")
+    async def retry_job(job_id: str, response: Response) -> dict[str, Any]:
+        r = rt()
+        try:
+            updated = r.retry_job(job_id)
+        except KeyError as exc:
+            raise HTTPException(404, "找不到该任务") from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        for k, v in _state_headers(r.store.epoch, int(updated["revision"])).items():
+            response.headers[k] = v
+        return updated
+
+    @app.get("/api/gpu-state")
+    async def get_gpu_state() -> dict[str, Any]:
+        return rt().gpu.status_snapshot()
+
+    @app.post("/api/gpu-cleanup/retry")
+    async def retry_gpu_cleanup() -> dict[str, Any]:
+        return await asyncio.to_thread(rt().gpu.retry_cleanup)
+
+    # --- Native File Picker & Explorer/Player Routes -------------------------
+
+    @app.post("/api/pick-files")
+    async def api_pick_files() -> dict[str, Any]:
+        paths_list = await asyncio.to_thread(pick_native_videos)
+        return {"paths": paths_list}
+
+    @app.post("/api/pick-folder")
+    async def api_pick_folder() -> dict[str, Any]:
+        paths_list = await asyncio.to_thread(pick_native_folder)
+        return {"paths": paths_list}
+
+    @app.post("/api/open-video")
+    async def api_open_video(body: JobActionBody) -> dict[str, Any]:
+        job, _, _, _ = rt().store.get_job(body.job_id)
+        if job is None:
+            raise HTTPException(404, "找不到对应任务")
+        vpath = Path(job["video_path"])
+        spath = Path(job["output_path"])
+        try:
+            await asyncio.to_thread(open_video_with_subtitle, vpath, spath)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        return {"ok": True}
+
+    @app.post("/api/open-folder")
+    async def api_open_folder(body: JobActionBody) -> dict[str, Any]:
+        job, _, _, _ = rt().store.get_job(body.job_id)
+        if job is None:
+            raise HTTPException(404, "找不到对应任务")
+        spath = Path(job["output_path"])
+        target = spath if spath.exists() else Path(job["video_path"])
+        try:
+            await asyncio.to_thread(reveal_in_folder, target)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        return {"ok": True}
+
+    # --- Online Self-Updater Routes ------------------------------------------
+
+    @app.get("/api/update/status")
+    async def api_update_status() -> dict[str, Any]:
+        return rt().updater.status()
+
+    @app.post("/api/update/check")
+    async def api_update_check() -> dict[str, Any]:
+        return await asyncio.to_thread(rt().updater.check_for_updates)
+
+    @app.post("/api/update/start")
+    async def api_update_start() -> dict[str, Any]:
+        return rt().updater.start_upgrade()
+
+    @app.post("/api/update/cancel")
+    async def api_update_cancel() -> dict[str, Any]:
+        return rt().updater.cancel_download()
+
+    @app.post("/api/update/auto-check")
+    async def api_update_auto_check(body: AutoUpdateBody) -> dict[str, Any]:
+        r = rt()
+        r.settings.save({"JAV_SUB_DISABLE_UPDATE_CHECK": "0" if body.enabled else "1"})
+        return r.updater.status()
+
+    # --- SSE Event Stream ----------------------------------------------------
+
+    @app.get("/api/events")
+    async def api_events(request: Request) -> StreamingResponse:
+        r = rt()
+        loop = asyncio.get_running_loop()
+        queue, unsubscribe = r.event_bus.subscribe_async(loop)
+
+        async def _stream():
+            try:
+                jobs, epoch, rev = r.store.list_jobs()
+                init_payload = {
+                    "kind": "init",
+                    "epoch": epoch,
+                    "revision": rev,
+                    "jobs": jobs,
+                    "gpu": r.gpu.status_snapshot(),
+                    "update": r.updater.status(),
+                }
+                yield f"data: {json.dumps(init_payload, ensure_ascii=False)}\n\n"
+
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        item = await asyncio.wait_for(queue.get(), timeout=15.0)
+                        yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
+                    except asyncio.TimeoutError:
+                        yield ": keepalive\n\n"
+            finally:
+                unsubscribe()
+
+        return StreamingResponse(
+            _stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
             },
         )
 
-    app.include_router(jobs.router, prefix="/api")
-    app.include_router(event_routes.router, prefix="/api")
-    app.include_router(files.router, prefix="/api")
-    app.include_router(config.router, prefix="/api")
-    app.include_router(update_routes.router, prefix="/api")
+    # --- Static Assets & SPA -------------------------------------------------
 
-    assets_dir = resource_root() / "src" / "assets"
-    if not assets_dir.exists():
-        assets_dir = Path(__file__).resolve().parents[1] / "assets"
+    assets_dir = ws.root / "src" / "assets"
+    if assets_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
-    def _asset_response(relative_path: str, media_type: str) -> Response:
-        target = assets_dir / relative_path
-        if not target.is_file():
-            raise HTTPException(status_code=404, detail="Asset not found")
-        return FileResponse(
-            target,
-            media_type=media_type,
-            headers={"Cache-Control": "public, max-age=86400"},
-        )
+    static_dir = Path(__file__).resolve().parent / "static"
+    app.mount("/", StaticFiles(directory=str(static_dir), html=True), name="static")
 
-    @app.get("/assets/images/icon.png", include_in_schema=False)
-    async def app_icon_png() -> Response:
-        return _asset_response("images/icon.png", "image/png")
-
-    @app.get("/assets/images/icon.ico", include_in_schema=False)
-    async def app_icon_ico() -> Response:
-        return _asset_response("images/icon.ico", "image/x-icon")
-
-    if assets_dir.exists():
-        app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
-
-    static_dir = resource_root() / "src" / "web" / "static"
-    if not static_dir.exists():
-        static_dir = Path(__file__).resolve().parent / "static"
-    if static_dir.exists():
-        app.mount("/", StaticFiles(directory=static_dir, html=True), name="static")
     return app

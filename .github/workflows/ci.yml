@@ -17,7 +17,7 @@ jobs:
   windows:
     name: Windows checks
     runs-on: windows-2025
-    timeout-minutes: 30
+    timeout-minutes: 25
     defaults:
       run:
         shell: pwsh
@@ -27,11 +27,6 @@ jobs:
       CUDA_VISIBLE_DEVICES: ''
       HF_HUB_DISABLE_TELEMETRY: '1'
       HF_TOKEN: ''
-      API_KEY: test-only-key
-      OPENAI_API_KEY: test-only-key
-      OPENAI_COMPATIBILITY_BASE_URL: https://api.example.test/v1
-      JAV_SUB_NETWORK_TESTS: '0'
-      JAV_SUB_CI_STRICT: '1'
 
     steps:
       - name: Check out source
@@ -44,12 +39,9 @@ jobs:
         with:
           version: '0.13.7'
           python-version: '3.14.6'
-          # Direct download of locked wheels (~23s) beats restoring/uploading
-          # a ~2 GB torch wheel cache (~37s hit / ~50s miss) on Windows runners
-          # and avoids cache churn on version bumps.
           enable-cache: false
 
-      - name: Set up Node for frontend regression tests
+      - name: Set up Node for frontend checks
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '24.22.2'
@@ -58,17 +50,23 @@ jobs:
       - name: Install locked dependencies
         run: uv sync --locked
 
-      - name: Verify the Windows CUDA build
-        # Hosted runners exercise synthetic tensors and CUDA admission checks;
-        # production inference still requires an NVIDIA GPU and never falls back.
+      - name: Verify the Windows MOSS GGML runtime ABI
         run: >-
           uv run --no-sync python -c
-          "import sys, torch; assert sys.platform == 'win32';
-          assert torch.version.cuda, 'Expected CUDA-enabled PyTorch from uv.lock';
-          print('PyTorch', torch.__version__, 'CUDA', torch.version.cuda)"
+          "import ctypes, importlib.util, sys;
+          assert sys.platform == 'win32';
+          banned = [m for m in ('torch', 'torchcodec', 'transformers', 'accelerate')
+          if importlib.util.find_spec(m) is not None];
+          assert not banned, f'Unexpected heavy deps in uv.lock: {banned}';
+          sys.path.insert(0, 'src');
+          from asr import moss_ggml_engine, moss_mel, moss_spec;
+          assert ctypes.sizeof(moss_ggml_engine.LlamaModelParams) == 80;
+          assert ctypes.sizeof(moss_ggml_engine.LlamaContextParams) == 176;
+          print('MOSS GGML runtime OK, ABI', moss_ggml_engine.PINNED_LLAMACPP_ABI_TAG,
+          'repo', moss_spec.DEFAULT_ASR_MODEL_REPO)"
 
-      - name: Check Python code
-        run: uv run --no-sync ruff check src tests tools packaging bootstrap.py launcher.py
+      - name: Lint Python source
+        run: uv run --no-sync ruff check --no-cache src tests packaging bootstrap.py launcher.py
 
       - name: Check JavaScript and PowerShell syntax
         run: |
@@ -77,15 +75,17 @@ jobs:
             node --check $file.FullName
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-          foreach ($file in Get-ChildItem packaging, tools -Filter *.ps1 -Recurse) {
+          node tests/web/js/proxy_settings.cjs src/web/static/js/settings.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node tests/web/js/jobs_state.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($file in Get-ChildItem packaging -Filter *.ps1 -Recurse) {
             $tokens = $null
             $errors = $null
             [void][System.Management.Automation.Language.Parser]::ParseFile(
               $file.FullName, [ref]$tokens, [ref]$errors)
             if ($errors.Count) { throw ($errors.Message -join "`n") }
           }
-          # PowerShell 5.1 reads BOM-less .ps1 using the system code page;
-          # keep build_setup.ps1 strictly ASCII (see packaging/README.md).
           $buildSetupBytes = [IO.File]::ReadAllBytes('packaging/build_setup.ps1')
           if ($buildSetupBytes | Where-Object { $_ -gt 127 }) {
             throw 'packaging/build_setup.ps1 must remain ASCII-only'
@@ -99,7 +99,7 @@ jobs:
       - name: Run regression tests
         run: |
           New-Item -ItemType Directory -Force tmp/ci | Out-Null
-          uv run --no-sync pytest -q -ra --durations=20 --basetemp=tmp/ci/pt --junitxml=tmp/ci/pytest-results.xml
+          uv run --no-sync python -m pytest -q -ra --durations=15 --basetemp=tmp/ci/pt --junitxml=tmp/ci/pytest-results.xml
 
       - name: Retain test results
         if: always()

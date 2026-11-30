@@ -1,12 +1,207 @@
-import { $ } from './util.js';
+// DOM helpers, non-blocking Toast notifications, searchable combobox, and paste menu.
 
-export const dropZone      = $('drop-zone');
-export const btnAddFolder  = $('btn-add-folder');
-export const btnSubmit     = $('btn-submit');
-export const jobArea       = $('job-area');
-export const jobAreaHeader = $('job-area-header');
-export const gpuAlert      = $('gpu-alert');
-export const emptyState    = $('empty-state');
-export const logScroll     = $('log-scroll');
-export const connDot       = $('conn-dot');
-export const btnClearDone  = $('btn-clear-done');
+export function byId(id) {
+  return document.getElementById(id);
+}
+
+export function showToast(message, kind = 'info', durationMs = 3400) {
+  const root = byId('toast-root');
+  if (!root || !message) return;
+  const item = document.createElement('div');
+  item.className = `toast-item ${kind}`;
+  item.textContent = String(message);
+  root.appendChild(item);
+  window.setTimeout(() => {
+    item.remove();
+  }, durationMs);
+}
+
+export function appendLogLine(message, level = 'info') {
+  const viewport = byId('log-scroll');
+  if (!viewport || !message) return;
+  const stickBottom = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 40;
+  const line = document.createElement('div');
+  const safeLevel = ['info', 'warn', 'stage-error'].includes(level) ? level : 'info';
+  line.className = `log-line ${safeLevel}`;
+  const now = new Date();
+  const hh = String(now.getHours()).padStart(2, '0');
+  const mm = String(now.getMinutes()).padStart(2, '0');
+  const ss = String(now.getSeconds()).padStart(2, '0');
+  line.textContent = `[${hh}:${mm}:${ss}] ${message}`;
+  viewport.appendChild(line);
+  while (viewport.childElementCount > 400) {
+    viewport.firstElementChild.remove();
+  }
+  if (stickBottom) {
+    viewport.scrollTop = viewport.scrollHeight;
+  }
+}
+
+export function initLogControls() {
+  const btnClear = byId('log-clear');
+  const btnCopy = byId('log-copy-all');
+  const btnToggle = byId('btn-log-toggle');
+  const pane = byId('log-pane');
+  const viewport = byId('log-scroll');
+
+  if (btnToggle && pane) {
+    try {
+      if (localStorage.getItem('jav_sub.log_collapsed') === '1') {
+        pane.classList.add('is-collapsed');
+        btnToggle.setAttribute('aria-expanded', 'false');
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+    btnToggle.addEventListener('click', () => {
+      const collapsed = pane.classList.toggle('is-collapsed');
+      btnToggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+      try {
+        localStorage.setItem('jav_sub.log_collapsed', collapsed ? '1' : '0');
+      } catch {
+        // Ignore storage access errors
+      }
+    });
+  }
+
+  if (btnClear && viewport) {
+    btnClear.addEventListener('click', () => {
+      viewport.textContent = '';
+    });
+  }
+  if (btnCopy && viewport) {
+    btnCopy.addEventListener('click', async () => {
+      const text = Array.from(viewport.children).map((el) => el.textContent).join('\n');
+      if (!text) {
+        showToast('当前没有可复制的日志', 'info');
+        return;
+      }
+      try {
+        await navigator.clipboard.writeText(text);
+        showToast('已复制全部日志', 'ok');
+      } catch {
+        showToast('复制失败，请手动选中复制', 'warn');
+      }
+    });
+  }
+}
+
+export function initThemeToggle() {
+  const btn = byId('btn-theme-toggle');
+  const applyTheme = (theme) => {
+    if (theme === 'dark') {
+      document.documentElement.dataset.theme = 'dark';
+    } else {
+      delete document.documentElement.dataset.theme;
+    }
+  };
+  try {
+    const saved = localStorage.getItem('jav_sub.theme');
+    if (saved === 'dark' || saved === 'light') {
+      applyTheme(saved);
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  if (!btn) return;
+  btn.addEventListener('click', () => {
+    const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+    applyTheme(next);
+    try {
+      localStorage.setItem('jav_sub.theme', next);
+    } catch {
+      // Ignore storage access errors
+    }
+  });
+}
+
+export function createModelCombobox(inputEl, listEl, onSelect) {
+  let allModels = [];
+
+  function renderFiltered(filterText) {
+    const q = (filterText || '').trim().toLowerCase();
+    const matched = q ? allModels.filter((m) => m.toLowerCase().includes(q)) : allModels;
+    listEl.textContent = '';
+    if (!matched.length) {
+      listEl.hidden = true;
+      return;
+    }
+    for (const modelId of matched.slice(0, 120)) {
+      const li = document.createElement('li');
+      li.textContent = modelId;
+      li.addEventListener('mousedown', (ev) => {
+        ev.preventDefault();
+        inputEl.value = modelId;
+        listEl.hidden = true;
+        if (onSelect) onSelect(modelId);
+      });
+      listEl.appendChild(li);
+    }
+    listEl.hidden = false;
+  }
+
+  inputEl.addEventListener('focus', () => {
+    if (allModels.length) renderFiltered('');
+  });
+  inputEl.addEventListener('input', () => {
+    renderFiltered(inputEl.value);
+  });
+  inputEl.addEventListener('blur', () => {
+    window.setTimeout(() => {
+      listEl.hidden = true;
+    }, 150);
+  });
+
+  return {
+    setOptions(models) {
+      allModels = Array.isArray(models) ? models.slice() : [];
+      inputEl.disabled = allModels.length === 0 && !inputEl.value;
+    },
+    hasModel(modelId) {
+      return allModels.length === 0 || allModels.includes(modelId);
+    },
+  };
+}
+
+export function initInputPasteContextMenu() {
+  let activeMenu = null;
+  const closeMenu = () => {
+    if (activeMenu) {
+      activeMenu.remove();
+      activeMenu = null;
+    }
+  };
+  document.addEventListener('click', closeMenu);
+  document.addEventListener('contextmenu', (ev) => {
+    const target = ev.target;
+    if (!(target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) || target.disabled || target.readOnly) {
+      return;
+    }
+    ev.preventDefault();
+    closeMenu();
+    const menu = document.createElement('div');
+    menu.className = 'ctx-paste-menu';
+    menu.style.left = `${Math.min(ev.clientX, window.innerWidth - 110)}px`;
+    menu.style.top = `${Math.min(ev.clientY, window.innerHeight - 48)}px`;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = '粘贴';
+    btn.addEventListener('click', async () => {
+      closeMenu();
+      try {
+        const clip = await navigator.clipboard.readText();
+        if (clip) {
+          const start = target.selectionStart ?? target.value.length;
+          const end = target.selectionEnd ?? target.value.length;
+          target.setRangeText(clip, start, end, 'end');
+          target.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+      } catch {
+        showToast('无法读取剪贴板，请使用 Ctrl+V 粘贴', 'warn');
+      }
+    });
+    menu.appendChild(btn);
+    document.body.appendChild(menu);
+    activeMenu = menu;
+  });
+}

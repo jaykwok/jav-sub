@@ -1,187 +1,242 @@
-"""Localhost-only ASGI security middleware defending against DNS rebinding and CSRF."""
+"""Loopback DNS-rebinding/CSRF middleware, player launch commands, and native file dialogs."""
 
 from __future__ import annotations
 
-import logging
-from collections.abc import Iterable
+import json
+import os
+import subprocess
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from starlette.responses import JSONResponse
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
 
-log = logging.getLogger(__name__)
+from core.media import VIDEO_EXTENSIONS
 
-# `localhost` and `test` are RFC 2606 reserved domains; `testserver` is
-# Starlette/HTTPX's in-process ASGI default. None can be registered on public
-# DNS, so allowing them keeps ASGI tests working while blocking real DNS
-# rebinding and cross-site attacks.
-ALLOWED_LOCAL_HOSTS: frozenset[str] = frozenset(
-    {"127.0.0.1", "localhost", "::1", "test", "testserver"}
-)
-_SAFE_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "OPTIONS"})
-_ALLOWED_FETCH_SITES: frozenset[str] = frozenset({"same-origin", "none"})
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
+SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 
-def _valid_port(port_text: str) -> bool:
-    if not port_text or not port_text.isascii() or not port_text.isdigit():
-        return False
-    port = int(port_text)
-    return 1 <= port <= 65535
-
-
-def extract_host_hostname(host_header: str) -> str | None:
-    """Parse an HTTP ``Host`` header value and return its lowercased hostname."""
-    raw = (host_header or "").strip()
-    if not raw or any(ch.isspace() or ch in "/\\@\x00" for ch in raw):
+def extract_hostname(raw_host_or_url: str, *, is_url: bool = False) -> str | None:
+    value = (raw_host_or_url or "").strip()
+    if not value:
         return None
-    if raw.startswith("["):
-        end = raw.find("]")
-        if end <= 1:
-            return None
-        hostname = raw[1:end].lower()
-        rest = raw[end + 1 :]
-        if rest:
-            if not rest.startswith(":") or not _valid_port(rest[1:]):
-                return None
-        return hostname
-    colon_count = raw.count(":")
-    if colon_count == 1:
-        hostname, port_text = raw.split(":", 1)
-        if not hostname or not _valid_port(port_text):
-            return None
-        return hostname.lower()
-    if colon_count > 1:
-        # Bare IPv6 address without port (e.g. ::1).
-        return raw.lower()
-    return raw.lower()
-
-
-def extract_origin_hostname(origin_header: str) -> str | None:
-    """Parse an HTTP ``Origin`` header and return its lowercased hostname."""
-    raw = (origin_header or "").strip()
-    if not raw or raw.lower() == "null" or any(ch.isspace() or ch == "\x00" for ch in raw):
-        return None
-    try:
-        parsed = urlsplit(raw)
-    except ValueError:
-        return None
-    if parsed.scheme.lower() not in {"http", "https"}:
-        return None
-    if parsed.username is not None or parsed.password is not None:
-        return None
-    if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
-        return None
-    if not parsed.hostname:
-        return None
-    try:
-        _ = parsed.port
-    except ValueError:
-        return None
-    return parsed.hostname.lower()
-
-
-def _is_api_path(path: str) -> bool:
-    return path == "/api" or path.startswith("/api/")
+    if value.lower() == "null":
+        return "null"
+    parsed = urlsplit(value if is_url else f"http://{value}")
+    host = (parsed.hostname or "").strip().lower()
+    return host or None
 
 
 def validate_local_request(
     method: str,
     path: str,
-    headers: Iterable[tuple[bytes, bytes]],
-    *,
-    allowed_hosts: frozenset[str] = ALLOWED_LOCAL_HOSTS,
-) -> tuple[bool, str]:
-    """Validate Host, Origin, and Sec-Fetch-Site headers for a local-only server."""
-    host_values: list[str] = []
-    origin_values: list[str] = []
-    fetch_site_values: list[str] = []
+    headers: list[tuple[bytes, bytes]],
+) -> str | None:
+    """Return error reason string if request fails loopback Host/Origin/Sec-Fetch-Site checks."""
+    host_values = [v.decode("latin-1").strip() for k, v in headers if k.lower() == b"host"]
+    if len(host_values) != 1:
+        return "Invalid or duplicate Host header"
+    req_host = extract_hostname(host_values[0], is_url=False)
+    if req_host not in {"127.0.0.1", "localhost", "::1"}:
+        return f"Rejected non-loopback Host header: {host_values[0]}"
 
-    for raw_name, raw_value in headers:
-        name = raw_name.decode("latin-1").lower()
-        if name == "host":
-            host_values.append(raw_value.decode("latin-1"))
-        elif name == "origin":
-            origin_values.append(raw_value.decode("latin-1"))
-        elif name == "sec-fetch-site":
-            fetch_site_values.append(raw_value.decode("latin-1"))
+    is_api_or_mutating = path.startswith("/api/") or method.upper() not in SAFE_METHODS
+    if not is_api_or_mutating:
+        return None
 
-    if not host_values:
-        return False, "Forbidden host"
-    parsed_hosts: set[str] = set()
-    for host_value in host_values:
-        hostname = extract_host_hostname(host_value)
-        if hostname is None or hostname not in allowed_hosts:
-            return False, "Forbidden host"
-        parsed_hosts.add(hostname)
-    if len(parsed_hosts) != 1:
-        return False, "Forbidden host"
+    origin_values = [v.decode("latin-1").strip() for k, v in headers if k.lower() == b"origin"]
+    for origin in origin_values:
+        origin_host = extract_hostname(origin, is_url=True)
+        if origin_host not in {"127.0.0.1", "localhost", "::1"}:
+            return f"Rejected cross-origin request: {origin}"
 
-    must_check_origin = method.upper() not in _SAFE_METHODS or _is_api_path(path)
-    if must_check_origin:
-        for origin_value in origin_values:
-            origin_host = extract_origin_hostname(origin_value)
-            if origin_host is None or origin_host not in allowed_hosts:
-                return False, "Forbidden origin"
-        for site_value in fetch_site_values:
-            if site_value.strip().lower() not in _ALLOWED_FETCH_SITES:
-                return False, "Forbidden cross-site request"
+    sec_site_values = [
+        v.decode("latin-1").strip().lower()
+        for k, v in headers
+        if k.lower() == b"sec-fetch-site"
+    ]
+    for site in sec_site_values:
+        if site not in {"same-origin", "none"}:
+            return f"Rejected Sec-Fetch-Site: {site}"
 
-    return True, ""
+    return None
 
 
-class LocalSecurityMiddleware:
-    """Pure ASGI middleware enforcing localhost Host / Origin / Sec-Fetch-Site.
+class LocalOriginSecurityMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next: Any) -> Response:
+        problem = validate_local_request(
+            request.method,
+            request.url.path,
+            list(request.scope.get("headers") or []),
+        )
+        if problem is not None:
+            return JSONResponse({"detail": problem}, status_code=403)
+        return await call_next(request)
 
-    Implemented as raw ASGI (not BaseHTTPMiddleware) so SSE streaming responses
-    like ``/api/events`` pass through unbuffered.
-    """
 
-    def __init__(
-        self,
-        app: Any,
-        *,
-        allowed_hosts: frozenset[str] = ALLOWED_LOCAL_HOSTS,
-    ) -> None:
-        self.app = app
-        self.allowed_hosts = allowed_hosts
+def build_player_launch_command(
+    player_exe: str | None,
+    video_path: str,
+    subtitle_path: str | None,
+) -> list[str] | None:
+    exe = (player_exe or "").strip()
+    sub = (subtitle_path or "").strip()
+    if not exe or not sub:
+        return None
+    name = Path(exe.replace("\\", "/")).name.lower()
+    if name in {"potplayermini64.exe", "potplayermini.exe", "potplayer64.exe", "potplayer.exe"}:
+        return [exe, video_path, f"/sub={sub}"]
+    if name in {"mpv.exe", "mpv"}:
+        return [exe, video_path, f"--sub-file={sub}"]
+    if name in {"vlc.exe", "vlc"}:
+        return [exe, video_path, f"--sub-file={sub}"]
+    if name in {"mpc-hc64.exe", "mpc-hc.exe", "mpc-be64.exe", "mpc-be.exe"}:
+        return [exe, video_path, "/sub", sub]
+    if name in {"smplayer.exe", "smplayer"}:
+        return [exe, video_path, "-sub", sub]
+    return None
 
-    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
-        scope_type = scope.get("type")
-        if scope_type == "http":
-            method = str(scope.get("method") or "GET")
-            path = str(scope.get("path") or "")
-            headers = scope.get("headers") or ()
-            ok, reason = validate_local_request(
-                method,
-                path,
-                headers,
-                allowed_hosts=self.allowed_hosts,
-            )
-            if not ok:
-                log.warning(
-                    "Blocked local security violation (%s) on %s %s",
-                    reason,
-                    method,
-                    path,
-                )
-                response = JSONResponse(status_code=403, content={"detail": reason})
-                await response(scope, receive, send)
+
+def _discover_windows_associated_player(ext: str) -> str | None:
+    if os.name != "nt":
+        return None
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, ext) as k:
+            prog_id, _ = winreg.QueryValueEx(k, "")
+        with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, rf"{prog_id}\shell\open\command") as k:
+            cmd_str, _ = winreg.QueryValueEx(k, "")
+        cleaned = str(cmd_str).strip()
+        if cleaned.startswith('"'):
+            end_q = cleaned.find('"', 1)
+            if end_q > 1:
+                candidate = cleaned[1:end_q]
+                if Path(candidate).is_file():
+                    return candidate
+    except Exception:
+        pass
+    return None
+
+
+def open_video_with_subtitle(video_path: Path, subtitle_path: Path | None) -> None:
+    vpath = Path(video_path).resolve()
+    if not vpath.is_file():
+        raise FileNotFoundError(f"视频文件不存在：{vpath}")
+    spath = Path(subtitle_path).resolve() if subtitle_path and Path(subtitle_path).is_file() else None
+
+    if os.name == "nt":
+        player = _discover_windows_associated_player(vpath.suffix or ".mp4")
+        cmd = build_player_launch_command(player, str(vpath), str(spath) if spath else None)
+        if cmd is not None:
+            subprocess.Popen(cmd, close_fds=True)
+            return
+        os.startfile(str(vpath))  # type: ignore[attr-defined]
+        return
+    subprocess.Popen(["xdg-open", str(vpath)], close_fds=True)
+
+
+def reveal_in_folder(target_path: Path) -> None:
+    resolved = Path(target_path).resolve()
+    if os.name == "nt":
+        if resolved.is_file():
+            subprocess.Popen(["explorer.exe", f"/select,{resolved}"], close_fds=True)
+        elif resolved.is_dir():
+            subprocess.Popen(["explorer.exe", str(resolved)], close_fds=True)
+        else:
+            parent = resolved.parent
+            if parent.is_dir():
+                subprocess.Popen(["explorer.exe", str(parent)], close_fds=True)
+            else:
+                raise FileNotFoundError(f"目录不存在：{resolved}")
+        return
+    folder = resolved if resolved.is_dir() else resolved.parent
+    subprocess.Popen(["xdg-open", str(folder)], close_fds=True)
+
+
+def scan_video_folder(folder: Path, *, max_depth: int = 4, limit: int = 500) -> list[str]:
+    root = Path(folder).expanduser().resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"文件夹不存在：{root}")
+    found: list[Path] = []
+
+    def _walk(curr: Path, depth: int) -> None:
+        if depth > max_depth or len(found) >= limit:
+            return
+        try:
+            entries = sorted(curr.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            return
+        for entry in entries:
+            if len(found) >= limit:
                 return
-        elif scope_type == "websocket":
-            path = str(scope.get("path") or "")
-            headers = scope.get("headers") or ()
-            ok, reason = validate_local_request(
-                "POST",
-                path,
-                headers,
-                allowed_hosts=self.allowed_hosts,
-            )
-            if not ok:
-                log.warning(
-                    "Blocked websocket security violation (%s) on %s",
-                    reason,
-                    path,
-                )
-                await send({"type": "websocket.close", "code": 1008})
-                return
-        await self.app(scope, receive, send)
+            if entry.name.startswith("."):
+                continue
+            if entry.is_dir():
+                if entry.name.upper() in {"BACKUP", "CLIPINF", "PLAYLIST", "META", "AUXDATA"}:
+                    continue
+                _walk(entry, depth + 1)
+            elif entry.is_file() and entry.suffix.lower() in VIDEO_EXTENSIONS:
+                found.append(entry.resolve())
+
+    _walk(root, 0)
+    return [str(p) for p in found]
+
+
+def pick_native_videos() -> list[str]:
+    if os.name != "nt":
+        return []
+    exts = ";".join(f"*{e}" for e in sorted(VIDEO_EXTENSIONS))
+    script = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        "Add-Type -AssemblyName System.Windows.Forms; "
+        "$dlg = New-Object System.Windows.Forms.OpenFileDialog; "
+        "$dlg.Multiselect = $true; "
+        "$dlg.Title = '选择视频文件'; "
+        f"$dlg.Filter = '视频文件 ({exts})|{exts}|所有文件 (*.*)|*.*'; "
+        "if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { "
+        "  ConvertTo-Json -Compress @($dlg.FileNames) "
+        "} else { '[]' }"
+    )
+    res = subprocess.run(
+        ["powershell", "-NoProfile", "-STA", "-Command", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=300,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+    )
+    raw = res.stdout.strip()
+    if not raw:
+        return []
+    parsed = json.loads(raw)
+    return [str(Path(p).resolve()) for p in parsed if isinstance(p, str) and p.strip()]
+
+
+def pick_native_folder() -> list[str]:
+    if os.name != "nt":
+        return []
+    script = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        "Add-Type -AssemblyName System.Windows.Forms; "
+        "$dlg = New-Object System.Windows.Forms.FolderBrowserDialog; "
+        "$dlg.Description = '选择包含视频文件的文件夹'; "
+        "if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { "
+        "  $dlg.SelectedPath "
+        "}"
+    )
+    res = subprocess.run(
+        ["powershell", "-NoProfile", "-STA", "-Command", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=300,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+    )
+    selected = res.stdout.strip()
+    if not selected:
+        return []
+    return scan_video_folder(Path(selected))
