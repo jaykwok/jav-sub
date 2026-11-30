@@ -813,7 +813,20 @@ def run_doctor(base: Path, *, proxy_url: str, yes: bool) -> int:
     return 0
 
 
+def _configure_utf8_stdio() -> None:
+    os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+    os.environ.setdefault("PYTHONUTF8", "1")
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _configure_utf8_stdio()
     raw_args = list(sys.argv[1:] if argv is None else argv)
 
     cleanup_old_exe_backups(ROOT)

@@ -67,7 +67,7 @@ exe = EXE(
     a.binaries,
     a.zipfiles,
     a.datas,
-    [],
+    [("X utf8", None, "OPTION")],
     name="jav-sub",
     debug=False,
     bootloader_ignore_signals=False,

@@ -163,3 +163,17 @@ def test_staged_update_manifest_reverification_and_overlay(tmp_path: Path) -> No
     assert any(install_root.glob("jav-sub.exe.old*"))
     bootstrap.cleanup_old_exe_backups(install_root)
     assert not any(install_root.glob("jav-sub.exe.old*"))
+
+
+def test_bootstrap_help_succeeds_under_cp1252_stdout(monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+    import sys
+
+    raw = io.BytesIO()
+    cp1252_stream = io.TextIOWrapper(raw, encoding="cp1252", errors="strict")
+    monkeypatch.setattr(sys, "stdout", cp1252_stream)
+    with pytest.raises(SystemExit) as exc_info:
+        bootstrap.main(["--help"])
+    assert exc_info.value.code == 0
+    cp1252_stream.flush()
+    assert "jav-sub" in raw.getvalue().decode("utf-8")
