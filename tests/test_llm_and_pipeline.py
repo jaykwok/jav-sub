@@ -198,3 +198,67 @@ def test_headless_cli_config_and_doctor_json(
     run_cli(["doctor", "--json"], paths=ws)
     doc = json.loads(capsys.readouterr().out)
     assert "ffmpeg" in doc and "cuda" in doc and "models" in doc
+
+
+def test_local_translator_adapts_sampling_and_budget_on_single_cue_truncation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from llm.local_server import LocalServerEndpoint
+    from llm.vram import LlamaVramPlan
+
+    ws = WorkspacePaths(tmp_path / "local_retry_ws")
+    ws.ensure_runtime_dirs()
+    snap = SettingsManager(ws).save({"TRANSLATION_BACKEND": "llamacpp"})
+
+    cues = [{"id": 0, "text": "とても長いテスト台詞です。" * 4}]
+    seen_calls: list[dict[str, Any]] = []
+
+    def _fake_llama(
+        _base_url: str,
+        messages: list[dict[str, str]],
+        *,
+        schema: dict[str, Any],
+        max_tokens: int,
+        temperature: float = 0.7,
+        repeat_penalty: float = 1.05,
+        **_kw: Any,
+    ) -> str:
+        seen_calls.append(
+            {
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+                "repeat_penalty": repeat_penalty,
+                "user_len": len(messages[1]["content"]),
+            }
+        )
+        if len(seen_calls) == 1:
+            raise translator_mod.ResponseTruncatedError("本地 llama-server 输出达到长度上限被截断")
+        return json.dumps({"translations": [{"id": 0, "text": "这是一句很长的测试台词。"}]}, ensure_ascii=False)
+
+    fake_plan = LlamaVramPlan(
+        ctx_per_slot=4096,
+        parallel=1,
+        total_ctx=4096,
+        focus_radius=4,
+        focus_context_chars=2400,
+        estimated_vram_mib=5500.0,
+    )
+    fake_ep = LocalServerEndpoint(
+        base_url="http://127.0.0.1:19999",
+        model_path=tmp_path / "fake.gguf",
+        plan=fake_plan,
+    )
+
+    monkeypatch.setattr(translator_mod, "call_llamacpp_chat", _fake_llama)
+    translator = SubtitleTranslator(ws, gpu=translator_mod.GpuCoordinator())
+    monkeypatch.setattr(translator.local_server, "ensure_running", lambda *_a, **_kw: fake_ep)
+
+    out = translator.translate_cues(cues, snap)
+    assert out == ["这是一句很长的测试台词。"]
+    assert len(seen_calls) == 2
+    assert seen_calls[0]["temperature"] == pytest.approx(0.7)
+    assert seen_calls[0]["repeat_penalty"] == pytest.approx(1.05)
+    assert seen_calls[1]["temperature"] < seen_calls[0]["temperature"]
+    assert seen_calls[1]["repeat_penalty"] > seen_calls[0]["repeat_penalty"]
+    assert seen_calls[1]["max_tokens"] > seen_calls[0]["max_tokens"]
+    assert seen_calls[1]["max_tokens"] <= 4096 - 256

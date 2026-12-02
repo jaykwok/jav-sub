@@ -255,6 +255,11 @@ def create_app(
         elif new_snap.translation_backend == "llamacpp":
             start_llama_runtime_prefetch(r.paths, new_snap, r.event_bus)
 
+        r.model_updater.refresh_local_status(
+            allow_compute_hash=True,
+            max_sync_hash_bytes=64 * 1024 * 1024,
+            emit=True,
+        )
         return await get_settings()
 
     @app.post("/api/proxy/test")
@@ -473,6 +478,32 @@ def create_app(
         r.settings.save({"JAV_SUB_DISABLE_UPDATE_CHECK": "0" if body.enabled else "1"})
         return r.updater.status()
 
+    # --- Opt-in ASR Model Update Routes --------------------------------------
+
+    @app.get("/api/model-update/status")
+    async def api_model_update_status() -> dict[str, Any]:
+        return await asyncio.to_thread(
+            rt().model_updater.status,
+            refresh=True,
+            allow_compute_hash=True,
+        )
+
+    @app.post("/api/model-update/check")
+    async def api_model_update_check() -> dict[str, Any]:
+        return await asyncio.to_thread(rt().model_updater.check_hf_latest)
+
+    @app.post("/api/model-update/start")
+    async def api_model_update_start() -> dict[str, Any]:
+        return rt().model_updater.start_update()
+
+    @app.post("/api/model-update/cancel")
+    async def api_model_update_cancel() -> dict[str, Any]:
+        return rt().model_updater.cancel_update()
+
+    @app.post("/api/model-update/dismiss")
+    async def api_model_update_dismiss() -> dict[str, Any]:
+        return rt().model_updater.dismiss_current_update()
+
     # --- SSE Event Stream ----------------------------------------------------
 
     @app.get("/api/events")
@@ -491,6 +522,7 @@ def create_app(
                     "jobs": jobs,
                     "gpu": r.gpu.status_snapshot(),
                     "update": r.updater.status(),
+                    "model_update": r.model_updater.status(refresh=True),
                 }
                 yield f"data: {json.dumps(init_payload, ensure_ascii=False)}\n\n"
 

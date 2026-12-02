@@ -78,8 +78,20 @@
         <section class="group-card readiness-card" id="panel-model-requirements" hidden>
           <div class="group-header">
             <span class="group-title">运行环境</span>
+            <span class="badge-tag badge-accent" id="model-update-badge" hidden>模型可更新</span>
           </div>
           <div class="readiness-body" id="model-requirements-notice"></div>
+          <div class="model-update-inline" id="sidebar-model-update" hidden>
+            <div class="readiness-model-msg" id="sidebar-model-update-text"></div>
+            <div class="progress-track" id="sidebar-model-progress-wrap" hidden>
+              <div class="progress-bar" id="sidebar-model-progress-bar"></div>
+            </div>
+            <div class="readiness-actions">
+              <button class="btn btn-primary btn-sm" id="btn-sidebar-model-update" type="button">更新模型</button>
+              <button class="btn btn-ghost btn-sm" id="btn-sidebar-model-cancel" type="button" hidden>取消</button>
+              <button class="btn btn-ghost btn-sm" id="btn-sidebar-model-dismiss" type="button">忽略此版</button>
+            </div>
+          </div>
         </section>
 
         <!-- Network Proxy -->
@@ -302,7 +314,7 @@
   <div class="modal-backdrop" id="update-modal" hidden>
     <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="update-modal-title">
       <div class="modal-header">
-        <span class="modal-title" id="update-modal-title">软件更新</span>
+        <span class="modal-title" id="update-modal-title">软件与模型更新</span>
         <button class="icon-btn modal-close-btn" id="btn-update-close" type="button" aria-label="关闭">
           <svg class="icon-sm" viewBox="0 0 24 24" aria-hidden="true">
             <line x1="18" y1="6" x2="6" y2="18"></line>
@@ -323,6 +335,22 @@
             <input type="checkbox" id="update-auto-check" checked>
             <span class="switch-track"></span>
           </label>
+        </div>
+        <div class="model-update-section" id="modal-model-section">
+          <div class="model-section-head">
+            <span class="model-section-title">语音识别模型（MOSS-Transcribe-Diarize）</span>
+          </div>
+          <div class="update-version" id="model-update-active-info">当前：检查中...</div>
+          <div class="update-status" id="model-update-status-text">尚未检查更新</div>
+          <div class="progress-track" id="model-update-progress-wrap" hidden>
+            <div class="progress-bar" id="model-update-progress-bar"></div>
+          </div>
+          <div class="model-section-actions">
+            <button class="btn btn-secondary btn-sm" id="btn-model-check" type="button">检查模型更新</button>
+            <span class="flex-spacer"></span>
+            <button class="btn btn-ghost btn-sm" id="btn-model-cancel" type="button" hidden>取消</button>
+            <button class="btn btn-primary btn-sm" id="btn-model-start" type="button" hidden>更新模型</button>
+          </div>
         </div>
       </div>
       <div class="modal-footer">

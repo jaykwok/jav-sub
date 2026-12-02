@@ -14,6 +14,7 @@ from core.events import EventBus
 from core.gpu import probe_nvidia_gpus
 from core.hub import check_gguf_ready, check_llama_runtime_ready
 from core.media import find_media_tool
+from core.model_updater import inspect_local_asr_pair
 from core.paths import WorkspacePaths, default_paths, read_app_version
 from core.settings import (
     SPEC_BY_KEY,
@@ -44,12 +45,7 @@ def build_doctor_report(paths: WorkspacePaths, settings: SettingsManager) -> dic
 
     gpus = probe_nvidia_gpus()
     runtime_ok, runtime_reason = check_llama_runtime_ready(paths, snap)
-    asr_ready, _ = check_gguf_ready(
-        paths,
-        str(snap.get("ASR_MODEL_REPO")),
-        (str(snap.get("ASR_MODEL_FILE")), str(snap.get("ASR_MMPROJ_FILE"))),
-        (snap.raw("ASR_GGUF_PATH"), snap.raw("ASR_MMPROJ_PATH")),
-    )
+    asr_ready = inspect_local_asr_pair(paths, snap, allow_compute_hash=False) is not None
     llm_ready, _ = check_gguf_ready(
         paths,
         str(snap.get("LLAMACPP_MODEL_REPO")),

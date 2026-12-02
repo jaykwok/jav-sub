@@ -10,7 +10,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from asr.chunking import find_energy_pause_runs, plan_chunk_cuts, slice_wav_chunks
+from asr.chunking import (
+    analyze_wav_energy,
+    plan_chunk_cuts_detailed,
+    slice_wav_chunks,
+)
 from asr.worker import AsrWorkerManager
 from core.errors import AppError, JobCancelledError, classify_job_error
 from core.events import (
@@ -240,18 +244,27 @@ class PipelineRunner:
             min_pause_s = float(snapshot.get("ASR_CHUNK_MIN_PAUSE_S", 0.6))
             if wav_dur <= max_chunk_s:
                 spans = [(0.0, wav_dur)]
+                cut_kinds = ["end"]
             else:
-                pauses, measured_dur = find_energy_pause_runs(wav_path, min_pause_s=min_pause_s)
-                spans = plan_chunk_cuts(
-                    pauses,
-                    measured_dur or wav_dur,
+                energy = analyze_wav_energy(wav_path, min_pause_s=min_pause_s)
+                planned_spans = plan_chunk_cuts_detailed(
+                    energy.pause_runs,
+                    energy.duration_s or wav_dur,
                     max_s=max_chunk_s,
                     min_s=min_chunk_s,
+                    rms=energy.rms,
+                    frame_s=energy.frame_s,
                 )
+                spans = [(p.start_s, p.end_s) for p in planned_spans]
+                cut_kinds = [p.cut_kind for p in planned_spans]
 
             shutil.rmtree(chunks_tmp_dir, ignore_errors=True)
             chunk_specs = slice_wav_chunks(
-                wav_path, spans, chunks_tmp_dir, cancel_event=cancel_event
+                wav_path,
+                spans,
+                chunks_tmp_dir,
+                cut_kinds=cut_kinds,
+                cancel_event=cancel_event,
             )
             _log(f"音频时长 {wav_dur:.1f}s，切分为 {len(chunk_specs)} 个识别分块")
 

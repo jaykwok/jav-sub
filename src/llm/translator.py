@@ -163,6 +163,7 @@ class SubtitleTranslator:
                     max_source_chars=int(snapshot.get("LLAMACPP_BATCH_MAX_SOURCE_CHARS", 2400)),
                     focus_radius=endpoint.plan.focus_radius,
                     focus_context_chars=endpoint.plan.focus_context_chars,
+                    ctx_per_slot=endpoint.plan.ctx_per_slot,
                     cancel_event=cancel_event,
                     on_stage=on_stage,
                 )
@@ -210,6 +211,7 @@ class SubtitleTranslator:
         max_source_chars: int,
         focus_radius: int,
         focus_context_chars: int,
+        ctx_per_slot: int = 0,
         cancel_event: threading.Event | None,
         on_stage: Callable[[str, int, int], None] | None,
     ) -> None:
@@ -241,11 +243,17 @@ class SubtitleTranslator:
                 raise JobCancelledError("任务已取消")
 
             last_err: Exception | None = None
+            prev_truncated = False
             for attempt in range(3):
                 if cancel_event is not None and cancel_event.is_set():
                     raise JobCancelledError("任务已取消")
-                eff_radius = 0 if (attempt >= 2 and len(ids) == 1) else radius
-                eff_ctx_chars = 0 if eff_radius == 0 else ctx_chars
+                if len(ids) == 1 and attempt >= 2:
+                    eff_radius = 0
+                elif len(ids) == 1 and attempt == 1 and prev_truncated:
+                    eff_radius = min(radius, 2)
+                else:
+                    eff_radius = radius
+                eff_ctx_chars = 0 if eff_radius == 0 else (min(ctx_chars, 800) if (len(ids) == 1 and prev_truncated) else ctx_chars)
                 messages = build_batch_messages(
                     source_ctx,
                     ids,
@@ -264,6 +272,14 @@ class SubtitleTranslator:
                     reasoning_effort=str(snapshot.get("LLM_REASONING_EFFORT", "low")),
                     is_local=is_local,
                 )
+                local_temp = 0.7
+                local_rep_pen = 1.05
+                if len(ids) == 1 and attempt >= 1 and prev_truncated:
+                    budget = int(budget * (1.5 if attempt == 1 else 2.0))
+                    local_temp = 0.3 if attempt == 1 else 0.1
+                    local_rep_pen = 1.12 if attempt == 1 else 1.20
+                if is_local and ctx_per_slot > 0:
+                    budget = min(budget, max(256, ctx_per_slot - 256))
                 try:
                     if is_local:
                         raw = call_llamacpp_chat(
@@ -271,6 +287,8 @@ class SubtitleTranslator:
                             messages,
                             schema=schema,
                             max_tokens=budget,
+                            temperature=local_temp,
+                            repeat_penalty=local_rep_pen,
                             cancel_event=cancel_event,
                             on_cancelled=self.local_server.mark_retiring_after_cancel,
                         )
@@ -305,7 +323,8 @@ class SubtitleTranslator:
                     raise
                 except (ResponseTruncatedError, FormatRetryError, httpx.HTTPError) as exc:
                     last_err = exc
-                    if isinstance(exc, ResponseTruncatedError) and len(ids) > 1:
+                    prev_truncated = isinstance(exc, ResponseTruncatedError)
+                    if prev_truncated and len(ids) > 1:
                         break
                     if attempt < 2 and len(ids) == 1:
                         continue

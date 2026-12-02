@@ -22,6 +22,11 @@ _CLAUSE_CONNECTIVE_RE = re.compile(
     r"(?:けれども|けれど|だけど|けど|から|ので|のに|たら|なら|ても|でも|し、|て、|で、|が、|、|[ 　]+)"
 )
 _DECORATION_ONLY_RE = re.compile(r"^[\s\W_♪♫♬♩〜～ー…・。、！？!?,.\-—―()（）「」『』]+$")
+_STRAY_MOSS_MARKER_RE = re.compile(
+    r"\[+\s*\d+(?::\d{1,2}){0,2}(?:\.\d+)?s?\s*\]+"
+    r"(?:\s*\[+(?!\s*\d+(?::\d{1,2}){0,2}(?:\.\d+)?s?\s*\])[^\[\]\r\n]{1,48}?\]+)?"
+    r"|\[\s*\d+(?::\d{1,2}){0,2}(?:\.\d*)?\s*$"
+)
 
 MIN_CUE_GAP_S = 0.083  # 2 frames at 24 fps
 
@@ -53,22 +58,30 @@ def _char_timing_weight(ch: str) -> float:
 
 
 def _bracket_depths(text: str) -> list[int]:
-    """Return bracket nesting depth BEFORE each index `i` (`0..len(text)`)."""
-    stack: list[str] = []
-    depths = [0] * (len(text) + 1)
+    """Return matched-bracket nesting depth BEFORE each index `i` (`0..len(text)`).
+
+    Unmatched opening brackets remain at depth 0 so a stray ASR `「` never blocks
+    sentence/clause splitting for the remainder of the turn.
+    """
+    n = len(text)
+    delta = [0] * (n + 1)
+    stack: list[tuple[str, int]] = []
     for idx, ch in enumerate(text):
-        depths[idx] = len(stack)
         if ch in _BRACKET_PAIRS:
-            stack.append(_BRACKET_PAIRS[ch])
+            stack.append((_BRACKET_PAIRS[ch], idx))
         elif ch in _CLOSERS:
-            if stack and stack[-1] == ch:
-                stack.pop()
-            elif ch in stack:
-                while stack and stack[-1] != ch:
-                    stack.pop()
-                if stack:
-                    stack.pop()
-    depths[len(text)] = len(stack)
+            for pos in range(len(stack) - 1, -1, -1):
+                if stack[pos][0] == ch:
+                    _, open_idx = stack[pos]
+                    del stack[pos:]
+                    delta[open_idx + 1] += 1
+                    delta[idx + 1] -= 1
+                    break
+    depths = [0] * (n + 1)
+    cur = 0
+    for i in range(n + 1):
+        cur += delta[i]
+        depths[i] = cur
     return depths
 
 
@@ -107,6 +120,49 @@ def _clause_cut_candidates(text: str) -> list[int]:
     return sorted(candidates)
 
 
+def _force_split_extreme_piece(
+    text: str,
+    *,
+    hard_max_chars: int,
+    target_chars: int,
+) -> list[str]:
+    """Safety net for anomalous unpunctuated runs exceeding `hard_max_chars`."""
+    remaining = text.strip()
+    if len(remaining) <= hard_max_chars:
+        return [remaining] if remaining else []
+    out: list[str] = []
+    step = max(24, min(hard_max_chars, target_chars))
+    while len(remaining) > hard_max_chars:
+        hi = min(len(remaining) - 8, hard_max_chars)
+        lo = max(8, min(hi, step // 2))
+        cut: int | None = None
+        best_dist = 10**9
+        for idx in range(lo, hi + 1):
+            ch = remaining[idx - 1]
+            nxt = remaining[idx]
+            is_soft = ch.isspace() or ch in "、。！？!?…・,.;:"
+            is_script_change = (
+                "\u3041" <= ch <= "\u309f"
+                and not ("\u3041" <= nxt <= "\u309f")
+                and nxt not in _TRAILING_PARTICLES
+            )
+            if is_soft or is_script_change:
+                penalty = 0 if is_soft else 6
+                dist = abs(idx - step) + penalty
+                if dist < best_dist:
+                    best_dist = dist
+                    cut = idx
+        if cut is None:
+            cut = min(step, hi)
+        head = remaining[:cut].strip()
+        if head:
+            out.append(head)
+        remaining = remaining[cut:].strip()
+    if remaining:
+        out.append(remaining)
+    return out
+
+
 def split_long_japanese_sentence(
     text: str,
     duration_s: float,
@@ -116,6 +172,7 @@ def split_long_japanese_sentence(
 ) -> list[str]:
     """Split an overlong single sentence at safe Japanese clause boundaries."""
     src = text.strip()
+    hard_max = max(120, int(max_chars) * 4)
     if len(src) <= max_chars and duration_s <= max_duration_s:
         return [src]
 
@@ -123,11 +180,11 @@ def split_long_japanese_sentence(
     dur_chunks = max(1, int(duration_s // max_duration_s) + (1 if duration_s > max_duration_s else 0))
     target_parts = max(char_chunks, dur_chunks)
     if target_parts <= 1:
-        return [src]
+        return _force_split_extreme_piece(src, hard_max_chars=hard_max, target_chars=max_chars * 2)
 
     cands = _clause_cut_candidates(src)
     if not cands:
-        return [src]
+        return _force_split_extreme_piece(src, hard_max_chars=hard_max, target_chars=max_chars * 2)
 
     # Greedily pick balanced clause cuts closest to ideal equal-length milestones.
     ideal_step = len(src) / float(target_parts)
@@ -147,10 +204,20 @@ def split_long_japanese_sentence(
         last_cut = best
 
     if not chosen:
-        return [src]
+        return _force_split_extreme_piece(src, hard_max_chars=hard_max, target_chars=max_chars * 2)
 
     points = [0, *chosen, len(src)]
-    return [src[points[i] : points[i + 1]].strip() for i in range(len(points) - 1) if src[points[i] : points[i + 1]].strip()]
+    raw_parts = [
+        src[points[i] : points[i + 1]].strip()
+        for i in range(len(points) - 1)
+        if src[points[i] : points[i + 1]].strip()
+    ]
+    bounded: list[str] = []
+    for part in raw_parts:
+        bounded.extend(
+            _force_split_extreme_piece(part, hard_max_chars=hard_max, target_chars=max_chars * 2)
+        )
+    return bounded
 
 
 def _allocate_proportional_spans(
@@ -221,16 +288,19 @@ def plan_source_cues(
     linger_s: float = 0.35,
 ) -> list[dict[str, Any]]:
     """Convert raw MOSS segments into clean, non-overlapping pre-translation subtitle cues."""
-    filtered = [
-        {
-            "start": max(0.0, float(seg.get("start", 0.0))),
-            "end": max(float(seg.get("start", 0.0)), float(seg.get("end", 0.0))),
-            "speaker": str(seg.get("speaker") or "").strip(),
-            "text": str(seg.get("text") or "").strip(),
-        }
-        for seg in asr_segments
-        if not is_decoration_only(str(seg.get("text") or ""))
-    ]
+    filtered = []
+    for seg in asr_segments:
+        cleaned_text = _STRAY_MOSS_MARKER_RE.sub("", str(seg.get("text") or "")).strip()
+        if is_decoration_only(cleaned_text):
+            continue
+        filtered.append(
+            {
+                "start": max(0.0, float(seg.get("start", 0.0))),
+                "end": max(float(seg.get("start", 0.0)), float(seg.get("end", 0.0))),
+                "speaker": str(seg.get("speaker") or "").strip(),
+                "text": cleaned_text,
+            }
+        )
     if not filtered:
         return []
 

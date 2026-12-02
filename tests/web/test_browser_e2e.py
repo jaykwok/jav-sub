@@ -154,9 +154,84 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
     rel_srv, rel_api_url = _start_mock_github_release_server("1.9.0")
     monkeypatch.setenv("JAV_SUB_RELEASE_API_URL", rel_api_url)
 
+    # Seed mock HF server + legacy local MOSS weights so we also verify the opt-in model update UI.
+    from asr.moss_spec import DEFAULT_ASR_MMPROJ_FILE, DEFAULT_ASR_MODEL_FILE, DEFAULT_ASR_MODEL_REPO
+    from core import model_updater as mu_mod
+    from core.hub import repo_dir_slug
+
+    old_m_bytes = b"e2e-old-moss-model"
+    old_p_bytes = b"e2e-old-moss-mmproj"
+    new_m_bytes = b"e2e-new-moss-model"
+    new_p_bytes = b"e2e-new-moss-mmproj"
+    rev_new = "e" * 40
+    new_m_sha = hashlib.sha256(new_m_bytes).hexdigest()
+    new_p_sha = hashlib.sha256(new_p_bytes).hexdigest()
+
+    hf_routes = {
+        f"/api/models/{DEFAULT_ASR_MODEL_REPO}?blobs=true": (
+            "application/json",
+            json.dumps(
+                {
+                    "sha": rev_new,
+                    "siblings": [
+                        {"rfilename": DEFAULT_ASR_MODEL_FILE, "size": len(new_m_bytes), "lfs": {"oid": new_m_sha, "size": len(new_m_bytes)}},
+                        {"rfilename": DEFAULT_ASR_MMPROJ_FILE, "size": len(new_p_bytes), "lfs": {"oid": new_p_sha, "size": len(new_p_bytes)}},
+                    ],
+                }
+            ).encode("utf-8"),
+        ),
+        f"/{DEFAULT_ASR_MODEL_REPO}/resolve/{rev_new}/{DEFAULT_ASR_MODEL_FILE}": ("application/octet-stream", new_m_bytes),
+        f"/{DEFAULT_ASR_MODEL_REPO}/resolve/{rev_new}/{DEFAULT_ASR_MMPROJ_FILE}": ("application/octet-stream", new_p_bytes),
+    }
+
+    class _MockHfHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            hit = hf_routes.get(self.path)
+            if not hit:
+                self.send_response(404)
+                self.end_headers()
+                return
+            ctype, body = hit
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, _fmt: str, *_a: Any) -> None:
+            return
+
+    hf_port = _free_port()
+    hf_srv = http.server.ThreadingHTTPServer(("127.0.0.1", hf_port), _MockHfHandler)
+    threading.Thread(target=hf_srv.serve_forever, daemon=True).start()
+
+    monkeypatch.setattr(
+        mu_mod,
+        "get_bundled_asr_spec",
+        lambda: mu_mod.AsrModelTargetSpec(
+            repo=DEFAULT_ASR_MODEL_REPO,
+            revision=rev_new,
+            model_file=DEFAULT_ASR_MODEL_FILE,
+            mmproj_file=DEFAULT_ASR_MMPROJ_FILE,
+            model_sha256=new_m_sha,
+            mmproj_sha256=new_p_sha,
+            model_bytes=len(new_m_bytes),
+            mmproj_bytes=len(new_p_bytes),
+            source="bundled",
+        ),
+    )
+
     ws = WorkspacePaths(tmp_path / "e2e_install")
     ws.ensure_runtime_dirs()
     (ws.root / "pyproject.toml").write_text('[project]\nname = "jav-sub"\nversion = "1.1.0"\n', encoding="utf-8")
+    (ws.config_file).write_text(
+        json.dumps({"HF_ENDPOINT": f"http://127.0.0.1:{hf_port}"}),
+        encoding="utf-8",
+    )
+    legacy_dir = ws.models_dir / repo_dir_slug(DEFAULT_ASR_MODEL_REPO)
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    (legacy_dir / DEFAULT_ASR_MODEL_FILE).write_bytes(old_m_bytes)
+    (legacy_dir / DEFAULT_ASR_MMPROJ_FILE).write_bytes(old_p_bytes)
     # Copy static icon assets so `/assets/images/icon.png` returns HTTP 200 without 404 console errors.
     repo_assets = Path(__file__).resolve().parents[2] / "src" / "assets" / "images"
     dst_assets = ws.root / "src" / "assets" / "images"
@@ -225,7 +300,11 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                 with urllib.request.urlopen(f"http://127.0.0.1:{cdp_port}/json/list", timeout=1) as resp:
                     pages = json.loads(resp.read().decode("utf-8"))
                     for p in pages:
-                        if p.get("type") == "page" and p.get("webSocketDebuggerUrl"):
+                        if (
+                            p.get("type") == "page"
+                            and str(p.get("url") or "").startswith(f"http://127.0.0.1:{app_port}")
+                            and p.get("webSocketDebuggerUrl")
+                        ):
                             ws_url = p["webSocketDebuggerUrl"]
                             break
                 if ws_url:
@@ -335,9 +414,38 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                         await asyncio.sleep(0.1)
                     assert await _eval("document.querySelectorAll('.status-pill.done').length") == 1
 
-                    # Open online update modal, check update, trigger download & staging.
+                    # Verify opt-in ASR model update notice appears in sidebar & version pill, then dismisses cleanly.
+                    for _ in range(40):
+                        visible = await _eval("!document.getElementById('sidebar-model-update').hidden")
+                        if visible:
+                            break
+                        await asyncio.sleep(0.1)
+                    assert await _eval("!document.getElementById('sidebar-model-update').hidden") is True
+                    assert "模型可更新" in str(await _eval("document.getElementById('btn-update-trigger').textContent"))
+                    await _eval("document.getElementById('btn-sidebar-model-dismiss').click()")
+                    for _ in range(40):
+                        if await _eval("document.getElementById('sidebar-model-update').hidden"):
+                            break
+                        await asyncio.sleep(0.1)
+                    assert await _eval("document.getElementById('sidebar-model-update').hidden") is True
+
+                    # Open online update modal, check & apply ASR model update, then check & apply app update.
                     await _eval("document.getElementById('btn-update-trigger').click()")
-                    await asyncio.sleep(0.15)
+                    await asyncio.sleep(0.2)
+                    await _eval("document.getElementById('btn-model-check').click()")
+                    for _ in range(40):
+                        if await _eval("!document.getElementById('btn-model-start').hidden"):
+                            break
+                        await asyncio.sleep(0.1)
+                    assert await _eval("!document.getElementById('btn-model-start').hidden") is True
+                    await _eval("document.getElementById('btn-model-start').click()")
+                    for _ in range(40):
+                        txt = str(await _eval("document.getElementById('model-update-active-info').textContent"))
+                        if "推荐版本" in txt:
+                            break
+                        await asyncio.sleep(0.1)
+                    assert "推荐版本" in str(await _eval("document.getElementById('model-update-active-info').textContent"))
+
                     await _eval("document.getElementById('btn-update-check').click()")
                     for _ in range(40):
                         can_start = await _eval("!document.getElementById('btn-update-start').hidden")
@@ -367,4 +475,5 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
         srv.should_exit = True
         srv_thread.join(timeout=4.0)
         rel_srv.shutdown()
+        hf_srv.shutdown()
         app.state.runtime.shutdown()

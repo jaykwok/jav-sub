@@ -11,7 +11,14 @@ import numpy as np
 import pytest
 
 from asr.cache import AsrChunkCache, compute_asr_signature
-from asr.chunking import find_energy_pause_runs, plan_chunk_cuts, slice_wav_chunks
+from asr.chunking import (
+    analyze_wav_energy,
+    find_energy_pause_runs,
+    plan_chunk_cuts,
+    plan_chunk_cuts_detailed,
+    slice_seam_window_wav,
+    slice_wav_chunks,
+)
 from asr.moss_ggml_engine import (
     GGML_TYPE_BF16,
     GGML_TYPE_F16,
@@ -21,7 +28,14 @@ from asr.moss_ggml_engine import (
     _decode_raw_tensor_f32,
 )
 from asr.moss_mel import compute_audio_token_length, extract_moss_mel_chunks, whisper_mel_filters
-from asr.moss_spec import normalize_japanese_text, parse_moss_transcript
+from asr.moss_spec import (
+    detect_moss_repetition_loop,
+    detect_token_cycle,
+    has_moss_structural_markers,
+    normalize_japanese_text,
+    parse_moss_transcript,
+)
+from asr.worker import has_boundary_speech, reconcile_seam_segments, transcribe_audio_with_bisect
 from core.paths import WorkspacePaths
 from core.settings import SettingsManager
 from subtitles.ja_style import format_ja_cue
@@ -153,3 +167,252 @@ def test_netflix_ja_and_zh_formatting_and_srt_export() -> None:
     assert "00:00:00,500 --> 00:00:02,500" in srt_text
     assert "おはよう\n早上好" in srt_text
     assert len(records) == 1 and records[0]["exported"] is True
+
+
+def test_moss_parser_drops_multilingual_event_loops_and_detects_loops() -> None:
+    music_loop = "".join(
+        f"[{111.98 + i * 0.06:.2f}][音楽][{112.04 + i * 0.06:.2f}]"
+        for i in range(12)
+    ) + "[112.7"
+    assert parse_moss_transcript(music_loop, duration_s=180.0) == []
+    assert has_moss_structural_markers(music_loop) is True
+    assert detect_moss_repetition_loop(music_loop) is True
+
+    laugh_tail = "[0.38][S01]おばあちゃん[1.22]" + "".join(
+        f"[{1.54 + i * 0.84:.2f}][笑い][{2.38 + i * 0.84:.2f}]"
+        for i in range(10)
+    )
+    segs = parse_moss_transcript(laugh_tail, duration_s=174.7)
+    assert len(segs) == 1
+    assert segs[0] == {"start": 0.38, "end": 1.22, "speaker": "S01", "text": "おばあちゃん"}
+    assert detect_moss_repetition_loop(laugh_tail) is True
+
+    thai_events = "[0.40][S01]こんにちは[1.16][1.58][เสียงหัวเราะ][3.30][3.90][เสียงร้องไห้][7.18]"
+    thai_segs = parse_moss_transcript(thai_events, duration_s=30.0)
+    assert thai_segs == [{"start": 0.4, "end": 1.16, "speaker": "S01", "text": "こんにちは"}]
+
+    # Inline timestamp with leading space must NOT be mistaken for an event header and drop text.
+    spaced_inline_ts = "[0][S01]前半[1.22][ 2.00]後半[3.00]"
+    assert parse_moss_transcript(spaced_inline_ts, duration_s=10.0) == [
+        {"start": 0.0, "end": 3.0, "speaker": "S01", "text": "前半後半"}
+    ]
+
+    # Truncated trailing timestamp after a valid end timestamp must keep the valid end timestamp.
+    trunc_tail = "[0.5][S01]台詞[1.22][1.5"
+    assert parse_moss_transcript(trunc_tail, duration_s=10.0) == [
+        {"start": 0.5, "end": 1.22, "speaker": "S01", "text": "台詞"}
+    ]
+
+    # Same-chunk foreign event tag appearing inline without a timestamp is cleaned, while
+    # isolated unknown bracket text like `[OK]` is preserved verbatim.
+    inline_same_chunk = (
+        "[0.20][S01]はい[เสียงหัวเราะ]大丈夫[1.50]"
+        "[2.00][เสียงหัวเราะ][3.00]"
+        "[3.50][S02]はい[OK]大丈夫[5.00]"
+    )
+    assert parse_moss_transcript(inline_same_chunk, duration_s=10.0) == [
+        {"start": 0.2, "end": 1.5, "speaker": "S01", "text": "はい大丈夫"},
+        {"start": 3.5, "end": 5.0, "speaker": "S02", "text": "はい[OK]大丈夫"},
+    ]
+
+    # Legitimate repeated vocalizations with real gaps must NOT trip loop detection.
+    healthy_moans = "".join(
+        f"[{i * 2.0:.2f}][S01]ああ[{i * 2.0 + 0.4:.2f}]"
+        for i in range(18)
+    )
+    assert detect_moss_repetition_loop(healthy_moans) is False
+
+    # Pure token-ID cycle detector
+    assert detect_token_cycle([10, 20, 30] * 40) is True
+    assert detect_token_cycle(list(range(150))) is False
+
+
+def test_worker_bisects_looping_chunk_and_blocks_structural_raw_fallback() -> None:
+    from types import SimpleNamespace
+
+    sr = 16000
+    # 120s audio with a quiet window near 60s
+    audio = np.full(sr * 120, 0.1, dtype=np.float32)
+    audio[sr * 59 : sr * 61] = 0.0
+
+    calls: list[float] = []
+
+    class _FakeEngine:
+        def transcribe(self, arr: np.ndarray, prompt: str, **_kw: object) -> SimpleNamespace:
+            dur = len(arr) / float(sr)
+            calls.append(round(dur, 1))
+            if dur > 80.0:
+                loop_txt = "".join(f"[{10 + i * 0.1:.2f}][音楽][{10.1 + i * 0.1:.2f}]" for i in range(10))
+                return SimpleNamespace(
+                    text=loop_txt,
+                    truncated_at_cap=True,
+                    loop_detected=True,
+                    generated_tokens=200,
+                )
+            if len(calls) == 2:
+                # Left half: only music events, no speech -> must stay empty (no raw fallback).
+                return SimpleNamespace(
+                    text="[12.00][音楽][15.00]",
+                    truncated_at_cap=False,
+                    loop_detected=False,
+                    generated_tokens=20,
+                )
+            # Right half: recovered real dialogue!
+            return SimpleNamespace(
+                text="[5.00][S01]ここは秘密の場所だよ。[8.20]",
+                truncated_at_cap=False,
+                loop_detected=False,
+                generated_tokens=30,
+            )
+
+    res = transcribe_audio_with_bisect(
+        _FakeEngine(),
+        audio,
+        duration_s=120.0,
+        prompt="test",
+        max_new_tokens=2640,
+    )
+    assert res["bisected"] is True
+    assert len(calls) == 3
+    assert len(res["segments"]) == 1
+    seg = res["segments"][0]
+    assert seg["text"] == "ここは秘密の場所だよ。"
+    assert 63.0 <= seg["start"] <= 67.0
+    assert 66.0 <= seg["end"] <= 71.0
+
+
+def test_planner_handles_unmatched_brackets_stray_markers_and_extreme_runs() -> None:
+    # 1. Unmatched opening bracket must not block sentence splitting.
+    cues = plan_source_cues(
+        [{"start": 0.0, "end": 6.0, "speaker": "S01", "text": "「今日はいい天気だね。明日も晴れるといいな。"}]
+    )
+    assert len(cues) == 2
+
+    # 2. Stray MOSS event markers are stripped rather than turned into subtitle cues.
+    noisy = plan_source_cues(
+        [{"start": 0.0, "end": 180.0, "speaker": "", "text": "[111.98][音楽][112.07][112.07][音楽][112.15]"}]
+    )
+    assert noisy == []
+    spaced_ts_cue = plan_source_cues(
+        [{"start": 0.0, "end": 4.0, "speaker": "S01", "text": "前半[1.22][ 2.00]後半"}]
+    )
+    assert len(spaced_ts_cue) == 1 and spaced_ts_cue[0]["text"] == "前半後半"
+
+    # 3. Normal 38-char sentence without commas stays intact, while an extreme 360-char run is bounded.
+    normal_38 = "さあ、お前たちが何の目的でここにやってきたのかゆっくり話を聞こうじゃないの?"
+    cues_norm = plan_source_cues([{"start": 0.0, "end": 4.0, "speaker": "S01", "text": normal_38}])
+    assert len(cues_norm) == 1 and cues_norm[0]["text"] == normal_38
+
+    extreme = "あ" * 360
+    cues_ext = plan_source_cues([{"start": 0.0, "end": 30.0, "speaker": "S01", "text": extreme}])
+    assert len(cues_ext) >= 3
+    assert all(len(c["text"]) <= 128 for c in cues_ext)
+    assert "".join(c["text"] for c in cues_ext) == extreme
+
+
+def test_local_energy_valley_cutting_prefers_late_deep_dip_and_marks_flat_hard_cut(
+    tmp_path: Path,
+) -> None:
+    # 1. Synthetic RMS envelope (50 fps, 240s) with continuous loud BGM (0.20) so global
+    #    pause_runs is empty, plus two 0.8s local valleys inside [150s, 180s]:
+    #    at 158s (0.06) and 172s (0.065, within 15% of deepest -> should pick the later 172s!).
+    frame_s = 0.02
+    n_frames = int(240.0 / frame_s)
+    rms = np.full(n_frames, 0.20, dtype=np.float32)
+    rms[int(157.6 / frame_s) : int(158.4 / frame_s)] = 0.060
+    rms[int(171.6 / frame_s) : int(172.4 / frame_s)] = 0.065
+
+    planned = plan_chunk_cuts_detailed([], 240.0, max_s=180.0, min_s=30.0, rms=rms, frame_s=frame_s)
+    assert len(planned) == 2
+    assert planned[0].cut_kind == "valley"
+    assert 171.5 <= planned[0].end_s <= 172.5
+    assert planned[1].cut_kind == "end"
+
+    # 2. Completely flat RMS envelope -> keeps 180.0s hard cut and labels it `hard`.
+    flat_rms = np.full(n_frames, 0.20, dtype=np.float32)
+    flat_planned = plan_chunk_cuts_detailed(
+        [], 240.0, max_s=180.0, min_s=30.0, rms=flat_rms, frame_s=frame_s
+    )
+    assert len(flat_planned) == 2
+    assert flat_planned[0].cut_kind == "hard"
+    assert flat_planned[0].end_s == pytest.approx(180.0)
+
+    # 3. `slice_seam_window_wav` stitches tail of left WAV + head of right WAV accurately.
+    sr = 16000
+    w_left = tmp_path / "l.wav"
+    w_right = tmp_path / "r.wav"
+    w_seam = tmp_path / "seam.wav"
+    for p, sec in ((w_left, 10), (w_right, 10)):
+        with wave.open(str(p), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(np.zeros(sr * sec, dtype=np.int16).tobytes())
+    sliced = slice_seam_window_wav(w_left, w_right, w_seam, left_tail_s=4.0, right_head_s=4.0)
+    assert sliced is not None
+    assert sliced[0] == pytest.approx(4.0) and sliced[1] == pytest.approx(4.0)
+    assert w_seam.is_file()
+
+
+def test_reconcile_seam_segments_repairs_sliced_speech_and_guards_ambiguous_cases() -> None:
+    cut = 180.0
+    win_lo, win_hi = 172.0, 188.0
+
+    # 1. Real single-side drop + corrupted right fragment (matches observed 12->13 seam).
+    left1 = [{"start": 170.0, "end": 172.0, "speaker": "S01", "text": "前の台詞"}]
+    right1 = [
+        {"start": 180.12, "end": 181.00, "speaker": "S01", "text": "他もできないですよ"},
+        {"start": 182.26, "end": 183.04, "speaker": "S01", "text": "次の台詞"},
+    ]
+    assert has_boundary_speech(left1, right1, cut_s=cut) is True
+    seam1 = [
+        {"start": 178.34, "end": 181.08, "speaker": "S01", "text": "もう我慢できないですよ"},
+        {"start": 182.26, "end": 183.04, "speaker": "S01", "text": "次の台詞"},
+    ]
+    nl, nr, ok = reconcile_seam_segments(
+        left1, right1, seam1, cut_s=cut, window_start_s=win_lo, window_end_s=win_hi
+    )
+    assert ok is True
+    assert [s["text"] for s in nl] == ["前の台詞", "もう我慢できないですよ"]
+    assert [s["text"] for s in nr] == ["次の台詞"]
+
+    # 2. Classic two-sided split ("ちょっと待っ" + "てください") -> merged into one complete cue.
+    left2 = [{"start": 178.8, "end": 180.0, "speaker": "S01", "text": "ちょっと待っ"}]
+    right2 = [{"start": 180.0, "end": 181.1, "speaker": "S02", "text": "てください"}]
+    seam2 = [{"start": 178.7, "end": 181.2, "speaker": "S01", "text": "ちょっと待ってください"}]
+    nl2, nr2, ok2 = reconcile_seam_segments(
+        left2, right2, seam2, cut_s=cut, window_start_s=win_lo, window_end_s=win_hi
+    )
+    assert ok2 is True
+    assert [s["text"] for s in nl2] == ["ちょっと待ってください"]
+    assert nr2 == []
+
+    # 3. Simultaneous multi-speaker crosstalk across cut -> conservative abort.
+    seam_multi = [
+        {"start": 179.0, "end": 181.0, "speaker": "S01", "text": "待って"},
+        {"start": 179.2, "end": 180.8, "speaker": "S02", "text": "だめ"},
+    ]
+    nl3, nr3, ok3 = reconcile_seam_segments(
+        left2, right2, seam_multi, cut_s=cut, window_start_s=win_lo, window_end_s=win_hi
+    )
+    assert ok3 is False and nl3 == left2 and nr3 == right2
+
+    # 4. Duplicate short utterances on the same side ("はい" x 2) -> conservative abort.
+    right_dup = [
+        {"start": 180.05, "end": 180.4, "speaker": "S01", "text": "はい"},
+        {"start": 180.5, "end": 180.9, "speaker": "S01", "text": "はい"},
+    ]
+    seam_dup = [{"start": 179.5, "end": 181.0, "speaker": "S01", "text": "はいはい"}]
+    _, _, ok4 = reconcile_seam_segments(
+        [], right_dup, seam_dup, cut_s=cut, window_start_s=win_lo, window_end_s=win_hi
+    )
+    assert ok4 is False
+
+    # 5. Two intact sentences clearly separated across cut -> Guard 4 prevents merging.
+    left_sep = [{"start": 177.5, "end": 179.2, "speaker": "S01", "text": "前の文"}]
+    right_sep = [{"start": 180.8, "end": 182.0, "speaker": "S01", "text": "次の文"}]
+    seam_merged = [{"start": 177.5, "end": 182.0, "speaker": "S01", "text": "前の文 次の文"}]
+    _, _, ok5 = reconcile_seam_segments(
+        left_sep, right_sep, seam_merged, cut_s=cut, window_start_s=win_lo, window_end_s=win_hi
+    )
+    assert ok5 is False

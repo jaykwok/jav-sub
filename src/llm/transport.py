@@ -264,16 +264,18 @@ def call_llamacpp_chat(
     *,
     schema: dict[str, Any],
     max_tokens: int,
+    temperature: float = 0.7,
+    repeat_penalty: float = 1.05,
     cancel_event: threading.Event | None = None,
     on_cancelled: Any = None,
 ) -> str:
     payload: dict[str, Any] = {
         "model": "hy-mt3-7b",
         "messages": messages,
-        "temperature": 0.7,
+        "temperature": float(temperature),
         "top_p": 0.6,
         "top_k": 20,
-        "repeat_penalty": 1.05,
+        "repeat_penalty": float(repeat_penalty),
         "max_tokens": max(128, int(max_tokens)),
         "response_format": {
             "type": "json_schema",

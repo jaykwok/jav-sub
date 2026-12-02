@@ -3,11 +3,19 @@
 import { appendLogLine, byId, initInputPasteContextMenu, initLogControls, initThemeToggle, showToast } from './dom.js';
 import { connectEventStream, requestJson } from './api.js';
 import { applyJobEvent, applyJobsSnapshot, createJobsState, renderGpuBanner, renderJobsView } from './jobs.js';
-import { initSettingsController, saveFormPreferences, syncSegmentedModeUi } from './settings.js';
+import {
+  initSettingsController,
+  refreshModelRequirements,
+  saveFormPreferences,
+  syncModelUpdatePanel,
+  syncSegmentedModeUi,
+} from './settings.js';
 
 const jobsState = createJobsState();
 let pendingVideoPaths = [];
 let latestUpdateStatus = null;
+let latestModelUpdateStatus = null;
+let appVersionText = '--';
 
 function renderPendingQueue() {
   const box = byId('pending-files-box');
@@ -187,10 +195,27 @@ function initFilePickerAndSubmit(settingsCtrl) {
   });
 }
 
+function renderVersionTrigger() {
+  const trigger = byId('btn-update-trigger');
+  if (!trigger) return;
+  const curVer = (latestUpdateStatus && latestUpdateStatus.current_version) || appVersionText || '--';
+  if (latestUpdateStatus && latestUpdateStatus.update_available && latestUpdateStatus.latest_version) {
+    trigger.textContent = `v${curVer} · ↑ v${latestUpdateStatus.latest_version}`;
+    trigger.classList.add('has-update');
+    return;
+  }
+  if (latestModelUpdateStatus && latestModelUpdateStatus.show_sidebar_notice) {
+    trigger.textContent = `v${curVer} · 模型可更新`;
+    trigger.classList.add('has-update');
+    return;
+  }
+  trigger.textContent = `v${curVer}`;
+  trigger.classList.remove('has-update');
+}
+
 function renderUpdateStatus(status) {
   if (!status) return;
   latestUpdateStatus = status;
-  const trigger = byId('btn-update-trigger');
   const verInfo = byId('update-version-info');
   const statusText = byId('update-status-text');
   const progWrap = byId('update-progress-wrap');
@@ -202,16 +227,13 @@ function renderUpdateStatus(status) {
   const btnCancel = byId('btn-update-cancel');
   const btnStart = byId('btn-update-start');
 
-  const curVer = status.current_version || '--';
+  const curVer = status.current_version || appVersionText || '--';
   if (status.update_available && status.latest_version) {
-    trigger.textContent = `v${curVer} · ↑ v${status.latest_version}`;
-    trigger.classList.add('has-update');
     verInfo.textContent = `当前版本：v${curVer}  →  最新版本：v${status.latest_version}`;
   } else {
-    trigger.textContent = `v${curVer}`;
-    trigger.classList.remove('has-update');
     verInfo.textContent = `当前版本：v${curVer}`;
   }
+  renderVersionTrigger();
 
   statusText.textContent = status.message || '';
   autoCheck.checked = Boolean(status.auto_check_enabled);
@@ -231,6 +253,56 @@ function renderUpdateStatus(status) {
   btnCheck.disabled = isDownloading || status.state === 'checking';
 }
 
+function renderModelUpdateStatus(status) {
+  if (!status) return;
+  const prevBusy = Boolean(
+    latestModelUpdateStatus &&
+      (latestModelUpdateStatus.state === 'downloading' || latestModelUpdateStatus.state === 'verifying')
+  );
+  latestModelUpdateStatus = status;
+
+  const activeInfo = byId('model-update-active-info');
+  const statusText = byId('model-update-status-text');
+  const progWrap = byId('model-update-progress-wrap');
+  const progBar = byId('model-update-progress-bar');
+  const btnCheck = byId('btn-model-check');
+  const btnStart = byId('btn-model-start');
+  const btnCancel = byId('btn-model-cancel');
+
+  const isBusy = status.state === 'downloading' || status.state === 'verifying';
+  if (activeInfo) {
+    activeInfo.textContent = status.active_summary || '当前：本地权重';
+  }
+  if (statusText) {
+    statusText.textContent = status.message || '尚未检查更新';
+  }
+  if (progWrap && progBar) {
+    progWrap.hidden = !isBusy;
+    if (isBusy) {
+      progBar.style.width = `${Math.max(0, Math.min(100, Number(status.progress || 0)))}%`;
+    }
+  }
+  if (btnCheck) {
+    btnCheck.disabled = isBusy || status.state === 'checking' || Boolean(status.is_custom);
+  }
+  if (btnCancel) {
+    btnCancel.hidden = status.state !== 'downloading';
+  }
+  if (btnStart) {
+    btnStart.hidden = isBusy || !status.can_update || Boolean(status.is_custom);
+  }
+
+  syncModelUpdatePanel(status);
+  renderVersionTrigger();
+
+  if (prevBusy && status.state === 'up_to_date') {
+    showToast(status.message || '语音识别模型已更新，下次任务自动生效', 'ok');
+    refreshModelRequirements(false);
+  } else if (prevBusy && status.state === 'error' && status.message) {
+    showToast(status.message, 'error');
+  }
+}
+
 function initUpdateModal() {
   const modal = byId('update-modal');
   const trigger = byId('btn-update-trigger');
@@ -241,11 +313,40 @@ function initUpdateModal() {
   const btnStart = byId('btn-update-start');
   const autoCheck = byId('update-auto-check');
 
+  const btnModelCheck = byId('btn-model-check');
+  const btnModelStart = byId('btn-model-start');
+  const btnModelCancel = byId('btn-model-cancel');
+  const btnSidebarModelUpdate = byId('btn-sidebar-model-update');
+  const btnSidebarModelCancel = byId('btn-sidebar-model-cancel');
+  const btnSidebarModelDismiss = byId('btn-sidebar-model-dismiss');
+
+  async function triggerModelUpdateStart() {
+    try {
+      const { data } = await requestJson('/api/model-update/start', { method: 'POST' });
+      renderModelUpdateStatus(data);
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  }
+
+  async function triggerModelUpdateCancel() {
+    try {
+      const { data } = await requestJson('/api/model-update/cancel', { method: 'POST' });
+      renderModelUpdateStatus(data);
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  }
+
   trigger.addEventListener('click', async () => {
     modal.hidden = false;
     try {
-      const { data } = await requestJson('/api/update/status', { noCoalesce: true });
-      renderUpdateStatus(data);
+      const [{ data: appData }, { data: modelData }] = await Promise.all([
+        requestJson('/api/update/status', { noCoalesce: true }),
+        requestJson('/api/model-update/status', { noCoalesce: true }),
+      ]);
+      renderUpdateStatus(appData);
+      renderModelUpdateStatus(modelData);
     } catch (err) {
       showToast(err.message, 'error');
     }
@@ -304,6 +405,28 @@ function initUpdateModal() {
       showToast(err.message, 'error');
     }
   });
+
+  btnModelCheck.addEventListener('click', async () => {
+    try {
+      const { data } = await requestJson('/api/model-update/check', { method: 'POST' });
+      renderModelUpdateStatus(data);
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
+
+  btnModelStart.addEventListener('click', triggerModelUpdateStart);
+  btnModelCancel.addEventListener('click', triggerModelUpdateCancel);
+  btnSidebarModelUpdate.addEventListener('click', triggerModelUpdateStart);
+  btnSidebarModelCancel.addEventListener('click', triggerModelUpdateCancel);
+  btnSidebarModelDismiss.addEventListener('click', async () => {
+    try {
+      const { data } = await requestJson('/api/model-update/dismiss', { method: 'POST' });
+      renderModelUpdateStatus(data);
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
 }
 
 async function bootstrapApp() {
@@ -317,7 +440,8 @@ async function bootstrapApp() {
 
   try {
     const { data: cfg } = await requestJson('/api/config');
-    byId('btn-update-trigger').textContent = `v${cfg.version || '--'}`;
+    appVersionText = cfg.version || '--';
+    renderVersionTrigger();
     for (const item of cfg.recent_logs || []) {
       if (item.message) appendLogLine(item.message, item.level || 'info');
     }
@@ -340,6 +464,7 @@ async function bootstrapApp() {
         renderJobsView(jobsState, fetchFullJobsSnapshot);
         renderGpuBanner(ev.gpu, fetchFullJobsSnapshot);
         if (ev.update) renderUpdateStatus(ev.update);
+        if (ev.model_update) renderModelUpdateStatus(ev.model_update);
         return;
       }
       if (ev.kind === 'log' && ev.message) {
@@ -352,6 +477,10 @@ async function bootstrapApp() {
       }
       if (ev.kind === 'update' && ev.update) {
         renderUpdateStatus(ev.update);
+        return;
+      }
+      if (ev.kind === 'model_update' && ev.model_update) {
+        renderModelUpdateStatus(ev.model_update);
         return;
       }
       if (ev.kind === 'job') {

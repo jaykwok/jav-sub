@@ -13,11 +13,13 @@ from pathlib import Path
 from typing import Any, Callable
 
 from asr.cache import AsrChunkCache, compute_asr_signature
-from asr.chunking import AudioChunkSpec
+from asr.chunking import AudioChunkSpec, slice_seam_window_wav
 from asr.moss_spec import (
+    DEFAULT_MOSS_DECODE_TOKENS_PER_SECOND,
     build_moss_prompt,
     compute_moss_max_new_tokens,
-    has_moss_segment_headers,
+    detect_moss_repetition_loop,
+    has_moss_structural_markers,
     normalize_japanese_text,
     parse_moss_transcript,
 )
@@ -29,7 +31,8 @@ from core.errors import (
     is_fatal_cuda_error,
 )
 from core.gpu import GpuCoordinator, require_cuda_gpu, terminate_process_tree
-from core.hub import ensure_llama_runtime, resolve_gguf_files
+from core.hub import ensure_llama_runtime
+from core.model_updater import ensure_asr_model_pair, inspect_local_asr_pair
 from core.paths import WorkspacePaths, is_frozen
 from core.settings import ConfigSnapshot
 
@@ -50,7 +53,7 @@ class AsrWorkerManager:
         self.gpu = gpu
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
-        self._loaded_key: tuple[str, str, str] | None = None
+        self._loaded_key: tuple[str, str, str, str, str] | None = None
         self._idle_timer: threading.Timer | None = None
         self.gpu.register_evict_hook("asr", self.shutdown)
 
@@ -105,9 +108,17 @@ class AsrWorkerManager:
         model_path: Path,
         mmproj_path: Path,
         *,
+        model_sha256: str = "",
+        mmproj_sha256: str = "",
         cancel_event: threading.Event | None,
     ) -> subprocess.Popen[str]:
-        desired_key = (str(runtime_dir), str(model_path), str(mmproj_path))
+        desired_key = (
+            str(runtime_dir),
+            str(model_path),
+            str(mmproj_path),
+            str(model_sha256 or "").lower(),
+            str(mmproj_sha256 or "").lower(),
+        )
         with self._lock:
             self._cancel_idle_timer_unlocked()
             if (
@@ -229,22 +240,169 @@ class AsrWorkerManager:
             self.paths.asr_cache_dir,
             enabled=bool(snapshot.get("ASR_RESULT_CACHE_ENABLED", True)),
         )
-        sig = compute_asr_signature(snapshot)
+        # Inspect local active model identity strictly offline before touching CUDA or Hub.
+        local_pair = inspect_local_asr_pair(self.paths, snapshot, allow_compute_hash=True)
+        sig = (
+            compute_asr_signature(
+                snapshot,
+                model_sha256=local_pair.model_sha256,
+                mmproj_sha256=local_pair.mmproj_sha256,
+            )
+            if local_pair is not None
+            else ""
+        )
         total = len(chunks)
 
         by_index: dict[int, list[dict[str, Any]]] = {}
         uncached: list[AudioChunkSpec] = []
-        for ch in chunks:
-            cached = cache.get(sig, ch.pcm_sha256)
-            if cached is not None:
-                by_index[ch.index] = cached
-            else:
-                uncached.append(ch)
+        if sig:
+            for ch in chunks:
+                cached = cache.get(sig, ch.pcm_sha256)
+                if cached is not None:
+                    by_index[ch.index] = cached
+                else:
+                    uncached.append(ch)
+        else:
+            uncached = list(chunks)
 
+        done_count = len(by_index)
+        failed_chunks = 0
+
+        # Prepare per-chunk global-coordinate segments for any already-cached chunks
+        # so we can see whether all chunks AND suspect seams are already cached.
+        def _to_global_map() -> dict[int, list[dict[str, Any]]]:
+            out_map: dict[int, list[dict[str, Any]]] = {}
+            for ch in chunks:
+                offset = ch.start_s
+                items: list[dict[str, Any]] = []
+                for seg in by_index.get(ch.index, ()):
+                    text = str(seg.get("text") or "").strip()
+                    if not text:
+                        continue
+                    s = round(max(ch.start_s, min(ch.end_s, offset + float(seg.get("start", 0.0)))), 4)
+                    e = round(max(s, min(ch.end_s, offset + float(seg.get("end", 0.0)))), 4)
+                    items.append(
+                        {
+                            "start": s,
+                            "end": e,
+                            "speaker": str(seg.get("speaker") or ""),
+                            "text": text,
+                        }
+                    )
+                items.sort(key=lambda item: (item["start"], item["end"]))
+                out_map[ch.index] = items
+            return out_map
+
+        def _prepare_suspect_seams(
+            global_map: dict[int, list[dict[str, Any]]],
+        ) -> list[dict[str, Any]]:
+            prepared: list[dict[str, Any]] = []
+            for pos in range(len(chunks) - 1):
+                left = chunks[pos]
+                right = chunks[pos + 1]
+                if left.cut_kind not in ("valley", "hard"):
+                    continue
+                if abs(right.start_s - left.end_s) > 0.05:
+                    continue
+                cut_s = left.end_s
+                if not has_boundary_speech(
+                    global_map.get(left.index, ()),
+                    global_map.get(right.index, ()),
+                    cut_s=cut_s,
+                ):
+                    continue
+                seam_wav = left.wav_path.parent / f"seam_{left.index:04d}.wav"
+                sliced = slice_seam_window_wav(
+                    left.wav_path,
+                    right.wav_path,
+                    seam_wav,
+                    left_tail_s=_SEAM_HALF_WINDOW_S,
+                    right_head_s=_SEAM_HALF_WINDOW_S,
+                )
+                if sliced is None:
+                    continue
+                actual_l, actual_r, seam_sha = sliced
+                win_start = round(cut_s - actual_l, 4)
+                win_end = round(cut_s + actual_r, 4)
+                prepared.append(
+                    {
+                        "left": left,
+                        "right": right,
+                        "cut_s": cut_s,
+                        "wav_path": seam_wav,
+                        "duration_s": actual_l + actual_r,
+                        "win_start": win_start,
+                        "win_end": win_end,
+                        "pcm_sha256": seam_sha,
+                        "cached_segs": cache.get(sig, seam_sha),
+                    }
+                )
+            return prepared
+
+        def _apply_seam_repairs(
+            global_map: dict[int, list[dict[str, Any]]],
+            seams: list[dict[str, Any]],
+        ) -> None:
+            for item in seams:
+                raw_seam = item.get("cached_segs")
+                if not raw_seam:
+                    continue
+                win_start = float(item["win_start"])
+                win_end = float(item["win_end"])
+                seam_global: list[dict[str, Any]] = []
+                for seg in raw_seam:
+                    text = str(seg.get("text") or "").strip()
+                    if not text:
+                        continue
+                    s = round(max(win_start, min(win_end, win_start + float(seg.get("start", 0.0)))), 4)
+                    e = round(max(s, min(win_end, win_start + float(seg.get("end", 0.0)))), 4)
+                    seam_global.append(
+                        {
+                            "start": s,
+                            "end": e,
+                            "speaker": str(seg.get("speaker") or ""),
+                            "text": text,
+                        }
+                    )
+                left_idx = item["left"].index
+                right_idx = item["right"].index
+                new_l, new_r, replaced = reconcile_seam_segments(
+                    global_map.get(left_idx, []),
+                    global_map.get(right_idx, []),
+                    seam_global,
+                    cut_s=float(item["cut_s"]),
+                    window_start_s=win_start,
+                    window_end_s=win_end,
+                )
+                if replaced:
+                    global_map[left_idx] = new_l
+                    global_map[right_idx] = new_r
+                    logger.info(
+                        "Repaired sliced utterance across seam %s->%s at %.2fs",
+                        left_idx,
+                        right_idx,
+                        float(item["cut_s"]),
+                    )
+
+        def _cleanup_seam_wavs(seams: list[dict[str, Any]]) -> None:
+            for item in seams:
+                try:
+                    Path(item["wav_path"]).unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        pre_seams: list[dict[str, Any]] = []
         if not uncached:
-            if on_stage is not None:
-                on_stage("asr_transcribing", total, total)
-            return self._stitch_chunk_segments(chunks, by_index)
+            global_map = _to_global_map()
+            pre_seams = _prepare_suspect_seams(global_map)
+            if not any(item["cached_segs"] is None for item in pre_seams):
+                try:
+                    _apply_seam_repairs(global_map, pre_seams)
+                finally:
+                    _cleanup_seam_wavs(pre_seams)
+                if on_stage is not None:
+                    on_stage("asr_transcribing", total, total)
+                return self._flatten_global_segments(chunks, global_map)
 
         min_vram = int(snapshot.get("ASR_MIN_PHYSICAL_VRAM_MB", 4096))
         require_cuda_gpu(gpu_index=0, min_physical_vram_mb=min_vram)
@@ -258,14 +416,25 @@ class AsrWorkerManager:
             require_ggml_dlls=True,
             cancel_event=cancel_event,
         )
-        model_path, mmproj_path = resolve_gguf_files(
-            self.paths,
-            snapshot,
-            str(snapshot.get("ASR_MODEL_REPO")),
-            (str(snapshot.get("ASR_MODEL_FILE")), str(snapshot.get("ASR_MMPROJ_FILE"))),
-            (snapshot.raw("ASR_GGUF_PATH"), snapshot.raw("ASR_MMPROJ_PATH")),
-            cancel_event=cancel_event,
+        active_pair = (
+            local_pair
+            if local_pair is not None
+            else ensure_asr_model_pair(
+                self.paths,
+                snapshot,
+                cancel_event=cancel_event,
+            )
         )
+        model_path = active_pair.model_path
+        mmproj_path = active_pair.mmproj_path
+        model_sha256 = active_pair.model_sha256
+        mmproj_sha256 = active_pair.mmproj_sha256
+        if not sig:
+            sig = compute_asr_signature(
+                snapshot,
+                model_sha256=model_sha256,
+                mmproj_sha256=mmproj_sha256,
+            )
 
         prompt = build_moss_prompt(
             snapshot.raw("ASR_MOSS_PROMPT"),
@@ -279,8 +448,8 @@ class AsrWorkerManager:
         rec_min = int(snapshot.get("ASR_MOSS_RECENT_REPEAT_MIN_COUNT", 5))
         rec_pen = float(snapshot.get("ASR_MOSS_RECENT_REPEAT_PENALTY", 0.60))
 
-        done_count = len(by_index)
-        failed_chunks = 0
+        seams: list[dict[str, Any]] = pre_seams
+        global_map = {}
 
         with self.gpu.lease(
             "asr",
@@ -291,6 +460,8 @@ class AsrWorkerManager:
                 runtime_dir,
                 model_path,
                 mmproj_path,
+                model_sha256=model_sha256,
+                mmproj_sha256=mmproj_sha256,
                 cancel_event=cancel_event,
             )
             if on_stage is not None:
@@ -314,6 +485,7 @@ class AsrWorkerManager:
                             "duration_s": ch.duration_s,
                             "prompt": prompt,
                             "max_new_tokens": max_tokens,
+                            "tokens_per_second": tok_per_s,
                             "repetition_penalty": rep_pen,
                             "recent_repeat_window": rec_win,
                             "recent_repeat_min_count": rec_min,
@@ -335,11 +507,20 @@ class AsrWorkerManager:
                                 runtime_dir,
                                 model_path,
                                 mmproj_path,
+                                model_sha256=model_sha256,
+                                mmproj_sha256=mmproj_sha256,
                                 cancel_event=cancel_event,
                             )
                     else:
                         segs = list(resp.get("segments") or [])
                         raw_text = str(resp.get("raw_text") or "")
+                        if resp.get("bisected"):
+                            logger.warning(
+                                "ASR chunk %s (%.1fs) hit loop/cap and was recovered via automatic sub-chunk bisection (%d segments).",
+                                ch.index,
+                                ch.duration_s,
+                                len(segs),
+                            )
                         by_index[ch.index] = segs
                         cache.put(
                             sig,
@@ -352,7 +533,70 @@ class AsrWorkerManager:
                     done_count += 1
                     if on_stage is not None:
                         on_stage("asr_transcribing", done_count, total)
+
+                global_map = _to_global_map()
+                if not seams:
+                    seams = _prepare_suspect_seams(global_map)
+
+                for item in seams:
+                    if item["cached_segs"] is not None:
+                        continue
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise JobCancelledError("任务已取消")
+                    seam_dur = float(item["duration_s"])
+                    seam_max_tokens = compute_moss_max_new_tokens(
+                        seam_dur,
+                        explicit_cap=explicit_cap,
+                        tokens_per_second=tok_per_s,
+                    )
+                    resp = self._send_command(
+                        proc,
+                        {
+                            "op": "transcribe",
+                            "wav_path": str(item["wav_path"]),
+                            "duration_s": seam_dur,
+                            "prompt": prompt,
+                            "max_new_tokens": seam_max_tokens,
+                            "tokens_per_second": tok_per_s,
+                            "repetition_penalty": rep_pen,
+                            "recent_repeat_window": rec_win,
+                            "recent_repeat_min_count": rec_min,
+                            "recent_repeat_penalty": rec_pen,
+                        },
+                        timeout_s=min(timeout_s, 120.0),
+                        cancel_event=cancel_event,
+                    )
+                    if not resp.get("ok"):
+                        err_msg = str(resp.get("error") or "未知接缝重听异常")
+                        if resp.get("fatal_cuda") or is_fatal_cuda_error(RuntimeError(err_msg)):
+                            raise FatalCudaError(err_msg)
+                        logger.warning(
+                            "Skipping failed seam repair %s->%s: %s",
+                            item["left"].index,
+                            item["right"].index,
+                            err_msg,
+                        )
+                        if resp.get("timeout"):
+                            proc = self._ensure_worker_loaded(
+                                runtime_dir,
+                                model_path,
+                                mmproj_path,
+                                model_sha256=model_sha256,
+                                mmproj_sha256=mmproj_sha256,
+                                cancel_event=cancel_event,
+                            )
+                        continue
+                    seam_segs = list(resp.get("segments") or [])
+                    item["cached_segs"] = seam_segs
+                    cache.put(
+                        sig,
+                        str(item["pcm_sha256"]),
+                        seam_segs,
+                        raw_text=str(resp.get("raw_text") or ""),
+                        duration_s=seam_dur,
+                    )
             finally:
+                _cleanup_seam_wavs(seams)
                 max_idle = float(snapshot.get("ASR_STAGE_WORKER_MAX_IDLE_S", 300.0))
                 self._schedule_idle_shutdown(max_idle)
 
@@ -362,7 +606,30 @@ class AsrWorkerManager:
                 f"全部 {failed_chunks} 个语音分块均转写超时或失败，任务已中止以防生成空字幕。",
             )
 
-        return self._stitch_chunk_segments(chunks, by_index)
+        _apply_seam_repairs(global_map, seams)
+        return self._flatten_global_segments(chunks, global_map)
+
+    @staticmethod
+    def _flatten_global_segments(
+        chunks: list[AudioChunkSpec],
+        global_by_index: dict[int, list[dict[str, Any]]],
+    ) -> list[dict[str, Any]]:
+        merged: list[dict[str, Any]] = []
+        for ch in chunks:
+            for seg in global_by_index.get(ch.index, ()):
+                text = str(seg.get("text") or "").strip()
+                if not text:
+                    continue
+                merged.append(
+                    {
+                        "start": round(float(seg["start"]), 4),
+                        "end": round(float(seg["end"]), 4),
+                        "speaker": str(seg.get("speaker") or ""),
+                        "text": text,
+                    }
+                )
+        merged.sort(key=lambda item: (item["start"], item["end"]))
+        return merged
 
     @staticmethod
     def _stitch_chunk_segments(
@@ -388,6 +655,301 @@ class AsrWorkerManager:
                 )
         merged.sort(key=lambda item: (item["start"], item["end"]))
         return merged
+
+
+_SEAM_PROXIMITY_S = 1.0
+_SEAM_HALF_WINDOW_S = 8.0
+_SEAM_OUTER_MARGIN_S = 0.6
+
+
+def has_boundary_speech(
+    left_global_segs: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    right_global_segs: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    *,
+    cut_s: float,
+    proximity_s: float = _SEAM_PROXIMITY_S,
+) -> bool:
+    """Return True if either side has speech within `proximity_s` of `cut_s`."""
+    if any(float(seg.get("end", 0.0)) >= cut_s - proximity_s for seg in left_global_segs):
+        return True
+    if any(float(seg.get("start", 0.0)) <= cut_s + proximity_s for seg in right_global_segs):
+        return True
+    return False
+
+
+def reconcile_seam_segments(
+    left_segs: list[dict[str, Any]],
+    right_segs: list[dict[str, Any]],
+    seam_segs: list[dict[str, Any]],
+    *,
+    cut_s: float,
+    window_start_s: float,
+    window_end_s: float,
+    margin_s: float = _SEAM_OUTER_MARGIN_S,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+    """Conservatively replace a sliced boundary utterance with a cross-seam short-window decode.
+
+    All segment timestamps must be in global audio coordinates. Returns
+    `(new_left, new_right, replaced)`. Leaves inputs untouched whenever the seam
+    shows no single straddling utterance, multi-speaker crosstalk, or ambiguous boundaries.
+    """
+    straddling = [
+        seg
+        for seg in seam_segs
+        if str(seg.get("text") or "").strip()
+        and float(seg["start"]) < cut_s - 0.05
+        and float(seg["end"]) > cut_s + 0.05
+        and float(seg["start"]) >= window_start_s + margin_s
+        and float(seg["end"]) <= window_end_s - margin_s
+    ]
+    if len(straddling) != 1:
+        return (left_segs, right_segs, False)
+
+    bridge = {
+        "start": round(float(straddling[0]["start"]), 4),
+        "end": round(float(straddling[0]["end"]), 4),
+        "speaker": str(straddling[0].get("speaker") or ""),
+        "text": str(straddling[0]["text"]).strip(),
+    }
+    b_start = bridge["start"]
+    b_end = bridge["end"]
+
+    def _overlaps_bridge(seg: dict[str, Any], side: str) -> bool:
+        s = float(seg["start"])
+        e = float(seg["end"])
+        dur = max(0.05, e - s)
+        ov = min(e, b_end + 0.25) - max(s, b_start - 0.25)
+        if ov <= 0.0:
+            return False
+        if (ov / dur) >= 0.5:
+            return True
+        if side == "left" and e >= cut_s - 0.35 and s >= b_start - 0.5:
+            return True
+        if side == "right" and s <= cut_s + 0.35 and e <= b_end + 0.5:
+            return True
+        return False
+
+    rep_left = [idx for idx, seg in enumerate(left_segs) if _overlaps_bridge(seg, "left")]
+    rep_right = [idx for idx, seg in enumerate(right_segs) if _overlaps_bridge(seg, "right")]
+
+    # Guard 1: require at least one boundary fragment to replace, and at most one per side.
+    if (len(rep_left) + len(rep_right)) == 0 or len(rep_left) > 1 or len(rep_right) > 1:
+        return (left_segs, right_segs, False)
+
+    # Guard 2: only replace the outermost boundary segment on each side.
+    if rep_left and rep_left[0] != len(left_segs) - 1:
+        return (left_segs, right_segs, False)
+    if rep_right and rep_right[0] != 0:
+        return (left_segs, right_segs, False)
+
+    # Guard 3: abort if a replaced segment extends far beyond the bridge's span.
+    for idx in rep_left:
+        if float(left_segs[idx]["start"]) < b_start - 1.0:
+            return (left_segs, right_segs, False)
+    for idx in rep_right:
+        if float(right_segs[idx]["end"]) > b_end + 1.0:
+            return (left_segs, right_segs, False)
+
+    # Guard 4: at least one replaced fragment must hug the actual cut point (<= 0.5s),
+    # so two intact sentences separated by a clear pause across `cut_s` are never merged.
+    hugs_cut = any(float(left_segs[idx]["end"]) >= cut_s - 0.50 for idx in rep_left) or any(
+        float(right_segs[idx]["start"]) <= cut_s + 0.50 for idx in rep_right
+    )
+    if not hugs_cut:
+        return (left_segs, right_segs, False)
+
+    new_left = [dict(seg) for idx, seg in enumerate(left_segs) if idx not in rep_left]
+    new_right = [dict(seg) for idx, seg in enumerate(right_segs) if idx not in rep_right]
+    new_left.append(bridge)
+    new_left.sort(key=lambda item: (item["start"], item["end"]))
+    return (new_left, new_right, True)
+
+
+_BISECT_MIN_DURATION_S = 35.0
+_BISECT_MAX_DEPTH = 3
+_BISECT_SAMPLE_RATE = 16000
+
+
+def _pick_low_energy_split_index(audio: Any, *, sr: int = _BISECT_SAMPLE_RATE) -> int:
+    """Pick the quietest 200 ms window center inside the middle [35%, 65%] span."""
+    import numpy as np
+
+    arr = np.asarray(audio, dtype=np.float32)
+    n = int(arr.shape[0])
+    lo = int(n * 0.35)
+    hi = int(n * 0.65)
+    win = max(1, int(sr * 0.2))
+    if hi - lo <= win:
+        return n // 2
+    sub = arr[lo:hi]
+    sq = np.empty(sub.shape[0] + 1, dtype=np.float64)
+    sq[0] = 0.0
+    np.cumsum(sub.astype(np.float64) ** 2, out=sq[1:])
+    energies = sq[win:] - sq[:-win]
+    best_rel = int(np.argmin(energies))
+    return lo + best_rel + (win // 2)
+
+
+def _strip_trailing_tight_repeats(segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Trim a degenerate tail of >=4 back-to-back identical lines left on a leaf loop."""
+    if len(segments) < 4:
+        return segments
+    end_idx = len(segments) - 1
+    tail_text = segments[end_idx]["text"]
+    run_start = end_idx
+    while run_start > 0:
+        prev = segments[run_start - 1]
+        curr = segments[run_start]
+        if (
+            prev["text"] == tail_text
+            and abs(float(curr["start"]) - float(prev["end"])) <= 0.15
+        ):
+            run_start -= 1
+        else:
+            break
+    if (end_idx - run_start + 1) >= 4:
+        return segments[: run_start + 1]
+    return segments
+
+
+def _extract_segments_from_decode(
+    out: Any,
+    duration_s: float,
+    *,
+    loop_detected: bool,
+) -> list[dict[str, Any]]:
+    segments = parse_moss_transcript(out.text, duration_s=duration_s)
+    if (
+        not segments
+        and out.text.strip()
+        and not has_moss_structural_markers(out.text)
+        and not loop_detected
+        and not bool(out.truncated_at_cap)
+    ):
+        cleaned = normalize_japanese_text(out.text)
+        if cleaned:
+            segments = [
+                {
+                    "start": 0.0,
+                    "end": round(max(0.1, duration_s), 4),
+                    "speaker": "",
+                    "text": cleaned,
+                }
+            ]
+    if loop_detected and segments:
+        segments = _strip_trailing_tight_repeats(segments)
+    return segments
+
+
+def transcribe_audio_with_bisect(
+    engine: Any,
+    audio: Any,
+    *,
+    duration_s: float,
+    prompt: str,
+    max_new_tokens: int,
+    tokens_per_second: float = DEFAULT_MOSS_DECODE_TOKENS_PER_SECOND,
+    repetition_penalty: float = 1.10,
+    recent_repeat_window: int = 160,
+    recent_repeat_min_count: int = 5,
+    recent_repeat_penalty: float = 0.60,
+    sample_rate: int = _BISECT_SAMPLE_RATE,
+    min_split_duration_s: float = _BISECT_MIN_DURATION_S,
+    max_depth: int = _BISECT_MAX_DEPTH,
+    _depth: int = 0,
+) -> dict[str, Any]:
+    """Transcribe an audio array, automatically bisecting chunks that loop or hit token cap."""
+    out = engine.transcribe(
+        audio,
+        prompt,
+        max_new_tokens=int(max_new_tokens),
+        repetition_penalty=float(repetition_penalty),
+        recent_repeat_window=int(recent_repeat_window),
+        recent_repeat_min_count=int(recent_repeat_min_count),
+        recent_repeat_penalty=float(recent_repeat_penalty),
+    )
+    loop_hit = bool(getattr(out, "loop_detected", False)) or detect_moss_repetition_loop(out.text)
+    degraded = bool(out.truncated_at_cap) or loop_hit
+
+    if degraded and _depth < max_depth and duration_s > min_split_duration_s and len(audio) >= sample_rate * 4:
+        split_idx = _pick_low_energy_split_index(audio, sr=sample_rate)
+        left_audio = audio[:split_idx]
+        right_audio = audio[split_idx:]
+        split_offset = split_idx / float(sample_rate)
+        left_dur = len(left_audio) / float(sample_rate)
+        right_dur = len(right_audio) / float(sample_rate)
+
+        def _sub_budget(sub_dur: float) -> int:
+            scaled = max(256, int(round(max_new_tokens * (sub_dur / max(1.0, duration_s)))))
+            derived = compute_moss_max_new_tokens(sub_dur, tokens_per_second=tokens_per_second)
+            return min(scaled, derived)
+
+        left_res = transcribe_audio_with_bisect(
+            engine,
+            left_audio,
+            duration_s=left_dur,
+            prompt=prompt,
+            max_new_tokens=_sub_budget(left_dur),
+            tokens_per_second=tokens_per_second,
+            repetition_penalty=repetition_penalty,
+            recent_repeat_window=recent_repeat_window,
+            recent_repeat_min_count=recent_repeat_min_count,
+            recent_repeat_penalty=recent_repeat_penalty,
+            sample_rate=sample_rate,
+            min_split_duration_s=min_split_duration_s,
+            max_depth=max_depth,
+            _depth=_depth + 1,
+        )
+        right_res = transcribe_audio_with_bisect(
+            engine,
+            right_audio,
+            duration_s=right_dur,
+            prompt=prompt,
+            max_new_tokens=_sub_budget(right_dur),
+            tokens_per_second=tokens_per_second,
+            repetition_penalty=repetition_penalty,
+            recent_repeat_window=recent_repeat_window,
+            recent_repeat_min_count=recent_repeat_min_count,
+            recent_repeat_penalty=recent_repeat_penalty,
+            sample_rate=sample_rate,
+            min_split_duration_s=min_split_duration_s,
+            max_depth=max_depth,
+            _depth=_depth + 1,
+        )
+
+        merged: list[dict[str, Any]] = []
+        for seg in left_res["segments"]:
+            merged.append(dict(seg))
+        for seg in right_res["segments"]:
+            s = round(max(0.0, min(duration_s, split_offset + float(seg["start"]))), 4)
+            e = round(max(s, min(duration_s, split_offset + float(seg["end"]))), 4)
+            merged.append(
+                {
+                    "start": s,
+                    "end": e,
+                    "speaker": str(seg.get("speaker") or ""),
+                    "text": str(seg.get("text") or ""),
+                }
+            )
+        merged.sort(key=lambda item: (item["start"], item["end"]))
+        return {
+            "raw_text": "\n".join(p for p in (left_res["raw_text"], right_res["raw_text"]) if p),
+            "segments": merged,
+            "truncated_at_cap": bool(left_res["truncated_at_cap"] or right_res["truncated_at_cap"]),
+            "loop_detected": bool(left_res["loop_detected"] or right_res["loop_detected"]),
+            "generated_tokens": int(left_res["generated_tokens"]) + int(right_res["generated_tokens"]),
+            "bisected": True,
+        }
+
+    segments = _extract_segments_from_decode(out, duration_s, loop_detected=loop_hit)
+    return {
+        "raw_text": out.text,
+        "segments": segments,
+        "truncated_at_cap": bool(out.truncated_at_cap),
+        "loop_detected": loop_hit,
+        "generated_tokens": int(out.generated_tokens),
+        "bisected": False,
+    }
 
 
 def run_worker_stdio_loop() -> int:
@@ -431,35 +993,30 @@ def run_worker_stdio_loop() -> int:
                         raise RuntimeError("MOSS engine is not loaded")
                     audio = load_wav_16k_float32(req["wav_path"])
                     duration_s = float(req.get("duration_s") or (len(audio) / 16000.0))
-                    out = engine.transcribe(
+                    res = transcribe_audio_with_bisect(
+                        engine,
                         audio,
-                        str(req["prompt"]),
+                        duration_s=duration_s,
+                        prompt=str(req["prompt"]),
                         max_new_tokens=int(req["max_new_tokens"]),
+                        tokens_per_second=float(
+                            req.get("tokens_per_second", DEFAULT_MOSS_DECODE_TOKENS_PER_SECOND)
+                        ),
                         repetition_penalty=float(req.get("repetition_penalty", 1.10)),
                         recent_repeat_window=int(req.get("recent_repeat_window", 160)),
                         recent_repeat_min_count=int(req.get("recent_repeat_min_count", 5)),
                         recent_repeat_penalty=float(req.get("recent_repeat_penalty", 0.60)),
                     )
-                    segments = parse_moss_transcript(out.text, duration_s=duration_s)
-                    if not segments and out.text.strip() and not has_moss_segment_headers(out.text):
-                        cleaned = normalize_japanese_text(out.text)
-                        if cleaned:
-                            segments = [
-                                {
-                                    "start": 0.0,
-                                    "end": round(max(0.1, duration_s), 4),
-                                    "speaker": "",
-                                    "text": cleaned,
-                                }
-                            ]
                     sys.stdout.write(
                         json.dumps(
                             {
                                 "ok": True,
-                                "raw_text": out.text,
-                                "segments": segments,
-                                "truncated_at_cap": out.truncated_at_cap,
-                                "generated_tokens": out.generated_tokens,
+                                "raw_text": res["raw_text"],
+                                "segments": res["segments"],
+                                "truncated_at_cap": res["truncated_at_cap"],
+                                "loop_detected": res["loop_detected"],
+                                "generated_tokens": res["generated_tokens"],
+                                "bisected": res["bisected"],
                             },
                             ensure_ascii=False,
                         )

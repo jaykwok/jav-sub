@@ -76,6 +76,57 @@ export function saveFormPreferences() {
   }
 }
 
+let readinessHasWarnings = false;
+let latestSidebarModelUpdate = null;
+
+function updateReadinessPanelVisibility() {
+  const panel = byId('panel-model-requirements');
+  const badge = byId('model-update-badge');
+  const box = byId('sidebar-model-update');
+  const textEl = byId('sidebar-model-update-text');
+  const progWrap = byId('sidebar-model-progress-wrap');
+  const progBar = byId('sidebar-model-progress-bar');
+  const btnUpdate = byId('btn-sidebar-model-update');
+  const btnCancel = byId('btn-sidebar-model-cancel');
+  const btnDismiss = byId('btn-sidebar-model-dismiss');
+  if (!panel) return;
+
+  const st = latestSidebarModelUpdate;
+  const isBusy = Boolean(st && (st.state === 'downloading' || st.state === 'verifying'));
+  const showModel = Boolean(st && (isBusy || st.show_sidebar_notice));
+
+  if (badge) {
+    badge.hidden = !showModel;
+    badge.textContent = isBusy ? (st.state === 'verifying' ? '校验中' : '更新中') : '模型可更新';
+  }
+  if (box) {
+    box.hidden = !showModel;
+  }
+  if (showModel && st) {
+    if (textEl) {
+      textEl.textContent = isBusy
+        ? (st.message || '正在更新语音识别模型...')
+        : (st.notice_summary || st.message || '语音识别模型有新版本可用，当前旧版仍可正常使用。');
+    }
+    if (progWrap && progBar) {
+      progWrap.hidden = !isBusy;
+      if (isBusy) {
+        progBar.style.width = `${Math.max(0, Math.min(100, Number(st.progress || 0)))}%`;
+      }
+    }
+    if (btnUpdate) btnUpdate.hidden = isBusy || !st.can_update;
+    if (btnCancel) btnCancel.hidden = st.state !== 'downloading';
+    if (btnDismiss) btnDismiss.hidden = isBusy;
+  }
+
+  panel.hidden = !readinessHasWarnings && !showModel;
+}
+
+export function syncModelUpdatePanel(modelUpdateState) {
+  latestSidebarModelUpdate = modelUpdateState || null;
+  updateReadinessPanelVisibility();
+}
+
 export async function refreshModelRequirements(probeCuda = false) {
   const panel = byId('panel-model-requirements');
   const notice = byId('model-requirements-notice');
@@ -84,11 +135,6 @@ export async function refreshModelRequirements(probeCuda = false) {
     const { data } = await requestJson(`/api/model-requirements?probe_cuda=${probeCuda ? 'true' : 'false'}`);
     const missing = (data.items || []).filter((it) => !it.ready);
     const cudaWarn = (data.cuda && data.cuda.warning) || '';
-    if (!missing.length && !cudaWarn) {
-      panel.hidden = true;
-      return;
-    }
-    panel.hidden = false;
     notice.textContent = '';
     if (cudaWarn) {
       const warnDiv = document.createElement('div');
@@ -104,6 +150,11 @@ export async function refreshModelRequirements(probeCuda = false) {
         : `缺少本地组件（已关闭自动下载）：${labels}`;
       notice.appendChild(infoDiv);
     }
+    readinessHasWarnings = Boolean(missing.length || cudaWarn);
+    if (data.asr_model_update) {
+      latestSidebarModelUpdate = data.asr_model_update;
+    }
+    updateReadinessPanelVisibility();
   } catch {
     // Non-blocking readiness check
   }

@@ -735,6 +735,11 @@ textarea {
   color: var(--success-ink);
 }
 
+.badge-tag.badge-accent {
+  background: var(--bg-surface);
+  color: var(--accent-ink);
+}
+
 .proxy-row {
   display: grid;
   grid-template-columns: 80px 1fr 70px;
@@ -818,6 +823,25 @@ textarea {
 
 .readiness-warn {
   color: var(--warn-ink);
+}
+
+.model-update-inline {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.readiness-model-msg {
+  font-size: 11.5px;
+  color: var(--text-primary);
+  line-height: 1.48;
+}
+
+.readiness-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 /* --- Right Workspace: Unified macOS Toolbar + Flat Canvas --- */
@@ -1299,6 +1323,33 @@ textarea {
 .update-auto-row {
   padding-top: 8px;
   border-top: 1px solid var(--border-hairline);
+}
+
+.model-update-section {
+  padding-top: 12px;
+  border-top: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.model-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.model-section-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.model-section-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 2px;
 }
 
 .modal-footer {

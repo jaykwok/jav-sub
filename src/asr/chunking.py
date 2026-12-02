@@ -21,25 +21,41 @@ class AudioChunkSpec:
     wav_path: Path
     pcm_sha256: str
     duration_s: float
+    cut_kind: str = "pause"  # pause | valley | hard | end
 
 
-def find_energy_pause_runs(
+@dataclass(frozen=True)
+class WavEnergyProfile:
+    pause_runs: list[tuple[float, float]]
+    rms: np.ndarray
+    frame_s: float
+    duration_s: float
+
+
+@dataclass(frozen=True)
+class PlannedChunkSpan:
+    start_s: float
+    end_s: float
+    cut_kind: str  # pause | valley | hard | end
+
+
+def compute_wav_rms_envelope(
     wav_path: Path | str,
     *,
-    min_pause_s: float = 0.6,
     frame_ms: float = 20.0,
-) -> tuple[list[tuple[float, float]], float]:
-    """Stream 16-bit PCM in 60s blocks to find quiet spans without large RAM spikes."""
+) -> tuple[np.ndarray, float, float]:
+    """Stream 16-bit PCM in 60s blocks and return `(rms_per_frame, frame_s, duration_s)`."""
     with wave.open(str(wav_path), "rb") as wf:
         rate = wf.getframerate()
         n_channels = wf.getnchannels()
         sampwidth = wf.getsampwidth()
         total_frames = wf.getnframes()
         if rate <= 0 or total_frames <= 0 or sampwidth != 2:
-            return ([], 0.0)
+            return (np.zeros(0, dtype=np.float32), 0.0, 0.0)
 
         duration_s = float(total_frames) / float(rate)
         frame_samples = max(1, int(round(rate * (float(frame_ms) / 1000.0))))
+        frame_s = float(frame_samples) / float(rate)
         block_frames = frame_samples * 3000  # ~60s per block
 
         rms_parts: list[np.ndarray] = []
@@ -54,19 +70,33 @@ def find_energy_pause_runs(
                 samples = samples.reshape(-1, n_channels)[:, 0]
             n_full = samples.shape[0] // frame_samples
             if n_full > 0:
-                framed = samples[: n_full * frame_samples].reshape(n_full, frame_samples).astype(np.float32) / 32768.0
+                framed = (
+                    samples[: n_full * frame_samples]
+                    .reshape(n_full, frame_samples)
+                    .astype(np.float32)
+                    / 32768.0
+                )
                 rms_parts.append(np.sqrt(np.mean(framed * framed, axis=1, dtype=np.float32)))
             remaining -= to_read
 
     if not rms_parts:
-        return ([], duration_s)
+        return (np.zeros(0, dtype=np.float32), frame_s, duration_s)
+    return (np.concatenate(rms_parts, axis=0), frame_s, duration_s)
 
-    rms = np.concatenate(rms_parts, axis=0)
+
+def find_energy_pause_runs_from_rms(
+    rms: np.ndarray,
+    frame_s: float,
+    duration_s: float,
+    *,
+    min_pause_s: float = 0.6,
+) -> list[tuple[float, float]]:
+    if rms.size == 0 or frame_s <= 0.0:
+        return []
     floor = float(np.percentile(rms, 15))
     threshold = max(1e-4, min(0.02, floor * 2.5))
     quiet = rms <= threshold
 
-    frame_s = float(frame_samples) / float(rate)
     min_frames = max(1, int(round(max(0.0, float(min_pause_s)) / frame_s)))
     runs: list[tuple[float, float]] = []
     run_start: int | None = None
@@ -80,7 +110,171 @@ def find_energy_pause_runs(
             run_start = None
     if run_start is not None and len(quiet) - run_start >= min_frames:
         runs.append((run_start * frame_s, min(duration_s, len(quiet) * frame_s)))
-    return (runs, duration_s)
+    return runs
+
+
+def analyze_wav_energy(
+    wav_path: Path | str,
+    *,
+    min_pause_s: float = 0.6,
+    frame_ms: float = 20.0,
+) -> WavEnergyProfile:
+    """Compute RMS envelope and low-energy pause runs in a single streaming WAV pass."""
+    rms, frame_s, duration_s = compute_wav_rms_envelope(wav_path, frame_ms=frame_ms)
+    runs = find_energy_pause_runs_from_rms(rms, frame_s, duration_s, min_pause_s=min_pause_s)
+    return WavEnergyProfile(pause_runs=runs, rms=rms, frame_s=frame_s, duration_s=duration_s)
+
+
+def find_energy_pause_runs(
+    wav_path: Path | str,
+    *,
+    min_pause_s: float = 0.6,
+    frame_ms: float = 20.0,
+) -> tuple[list[tuple[float, float]], float]:
+    """Stream 16-bit PCM in 60s blocks to find quiet spans without large RAM spikes."""
+    profile = analyze_wav_energy(wav_path, min_pause_s=min_pause_s, frame_ms=frame_ms)
+    return (profile.pause_runs, profile.duration_s)
+
+
+def _find_local_energy_valley(
+    rms: np.ndarray,
+    frame_s: float,
+    lo_s: float,
+    hi_s: float,
+    *,
+    search_tail_s: float = 30.0,
+    valley_dur_s: float = 0.4,
+    shoulder_s: float = 1.5,
+) -> float | None:
+    """Find a locally quiet `valley_dur_s` dip near the end of `[lo_s, hi_s]`.
+
+    Returns the midpoint of the latest deep valley when the tail window has real
+    energy contrast, or `None` when the window is flat (caller keeps a hard cut).
+    """
+    if rms.size == 0 or frame_s <= 0.0:
+        return None
+    win_start_s = max(lo_s, hi_s - max(2.0, float(search_tail_s)))
+    i0 = max(0, int(round(win_start_s / frame_s)))
+    i1 = min(int(rms.size), int(round(hi_s / frame_s)))
+    k = max(1, int(round(max(0.1, float(valley_dur_s)) / frame_s)))
+    if i1 - i0 < k + 4:
+        return None
+
+    sub = rms[i0:i1].astype(np.float64)
+    ref_p75 = float(np.percentile(sub, 75))
+    if ref_p75 <= 1e-4:
+        return None
+
+    cs = np.empty(sub.size + 1, dtype=np.float64)
+    cs[0] = 0.0
+    np.cumsum(sub, out=cs[1:])
+    win_means = (cs[k:] - cs[:-k]) / float(k)
+
+    best_val = float(np.min(win_means))
+    # Flat continuous energy window -> no credible valley.
+    if best_val > ref_p75 * 0.70:
+        return None
+
+    thresh = min(ref_p75 * 0.70, max(best_val * 1.15, best_val + 0.002))
+    flank = max(k, int(round(max(0.4, float(shoulder_s)) / frame_s)))
+
+    # Collect contiguous candidate runs whose average stays inside `thresh`, then
+    # prefer the latest run that is also noticeably quieter than its flanking sides.
+    good = np.flatnonzero(win_means <= thresh)
+    if good.size == 0:
+        return None
+
+    runs: list[tuple[int, int]] = []
+    r_start = int(good[0])
+    r_prev = r_start
+    for idx in good[1:].tolist():
+        if idx == r_prev + 1:
+            r_prev = idx
+        else:
+            runs.append((r_start, r_prev))
+            r_start = idx
+            r_prev = idx
+    runs.append((r_start, r_prev))
+
+    def _run_midpoint_s(rs: int, re: int) -> float:
+        center_rel = 0.5 * (rs + re) + 0.5 * k
+        return round(min(hi_s, max(lo_s, (i0 + center_rel) * frame_s)), 4)
+
+    for rs, re in reversed(runs):
+        mid_idx = i0 + (rs + re) // 2
+        v_mean = float(np.mean(rms[mid_idx : min(int(rms.size), mid_idx + k)]))
+        l_slice = rms[max(0, mid_idx - flank) : max(1, mid_idx)]
+        r_slice = rms[min(int(rms.size) - 1, mid_idx + k) : min(int(rms.size), mid_idx + k + flank)]
+        l_mean = float(np.mean(l_slice)) if l_slice.size > 0 else ref_p75
+        r_mean = float(np.mean(r_slice)) if r_slice.size > 0 else ref_p75
+        # Noticeably quieter than both shoulders (or deep dip inside a longer quiet stretch).
+        if (v_mean <= l_mean * 0.85 and v_mean <= r_mean * 0.85) or v_mean <= ref_p75 * 0.50:
+            return _run_midpoint_s(rs, re)
+
+    return _run_midpoint_s(runs[-1][0], runs[-1][1])
+
+
+def plan_chunk_cuts_detailed(
+    pause_runs: list[tuple[float, float]],
+    duration_s: float,
+    *,
+    max_s: float = 180.0,
+    min_s: float = 30.0,
+    rms: np.ndarray | None = None,
+    frame_s: float = 0.02,
+    valley_search_s: float = 30.0,
+    valley_dur_s: float = 0.4,
+) -> list[PlannedChunkSpan]:
+    """Split `[0, duration_s]` into chunks `<= max_s`, preferring pauses then local valleys."""
+    total = max(0.0, float(duration_s))
+    if total <= 0.0:
+        return []
+    eff_max = max(5.0, float(max_s))
+    eff_min = max(1.0, min(eff_max * 0.8, float(min_s)))
+    if total <= eff_max:
+        return [PlannedChunkSpan(0.0, round(total, 4), "end")]
+
+    midpoints = sorted(
+        (max(0.0, s) + min(total, e)) * 0.5
+        for s, e in pause_runs
+        if e > s and 0.0 < (s + e) * 0.5 < total
+    )
+
+    planned: list[PlannedChunkSpan] = []
+    cursor = 0.0
+    while total - cursor > eff_max:
+        lo = cursor + eff_min
+        hi = cursor + eff_max
+        candidates = [m for m in midpoints if lo <= m <= hi]
+        if candidates:
+            cut = candidates[-1]
+            cut_kind = "pause"
+        else:
+            valley = (
+                _find_local_energy_valley(
+                    rms,
+                    frame_s,
+                    lo,
+                    hi,
+                    search_tail_s=min(valley_search_s, max(2.0, (hi - lo) * 0.5)),
+                    valley_dur_s=valley_dur_s,
+                )
+                if rms is not None
+                else None
+            )
+            if valley is not None:
+                cut = valley
+                cut_kind = "valley"
+            else:
+                cut = hi
+                cut_kind = "hard"
+        if total - cut < eff_min * 0.5 and (total - cursor) <= eff_max * 1.15:
+            break
+        planned.append(PlannedChunkSpan(round(cursor, 4), round(cut, 4), cut_kind))
+        cursor = cut
+    if total > cursor:
+        planned.append(PlannedChunkSpan(round(cursor, 4), round(total, 4), "end"))
+    return planned
 
 
 def plan_chunk_cuts(
@@ -89,36 +283,19 @@ def plan_chunk_cuts(
     *,
     max_s: float = 180.0,
     min_s: float = 30.0,
+    rms: np.ndarray | None = None,
+    frame_s: float = 0.02,
 ) -> list[tuple[float, float]]:
     """Split `[0, duration_s]` into chunks `<= max_s`, preferring pause midpoints."""
-    total = max(0.0, float(duration_s))
-    if total <= 0.0:
-        return []
-    eff_max = max(5.0, float(max_s))
-    eff_min = max(1.0, min(eff_max * 0.8, float(min_s)))
-    if total <= eff_max:
-        return [(0.0, total)]
-
-    midpoints = sorted(
-        (max(0.0, s) + min(total, e)) * 0.5
-        for s, e in pause_runs
-        if e > s and 0.0 < (s + e) * 0.5 < total
+    detailed = plan_chunk_cuts_detailed(
+        pause_runs,
+        duration_s,
+        max_s=max_s,
+        min_s=min_s,
+        rms=rms,
+        frame_s=frame_s,
     )
-
-    spans: list[tuple[float, float]] = []
-    cursor = 0.0
-    while total - cursor > eff_max:
-        lo = cursor + eff_min
-        hi = cursor + eff_max
-        candidates = [m for m in midpoints if lo <= m <= hi]
-        cut = candidates[-1] if candidates else hi
-        if total - cut < eff_min * 0.5 and (total - cursor) <= eff_max * 1.15:
-            break
-        spans.append((round(cursor, 4), round(cut, 4)))
-        cursor = cut
-    if total > cursor:
-        spans.append((round(cursor, 4), round(total, 4)))
-    return spans
+    return [(item.start_s, item.end_s) for item in detailed]
 
 
 def slice_wav_chunks(
@@ -126,6 +303,7 @@ def slice_wav_chunks(
     spans: list[tuple[float, float]],
     out_dir: Path,
     *,
+    cut_kinds: list[str] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> list[AudioChunkSpec]:
     """Slice a 16 kHz PCM16 WAV into chunk files while computing PCM SHA-256."""
@@ -159,6 +337,7 @@ def slice_wav_chunks(
                 dst.writeframes(pcm_bytes)
 
             actual_frames = len(pcm_bytes) // max(1, channels * sampwidth)
+            ck = cut_kinds[idx] if (cut_kinds is not None and idx < len(cut_kinds)) else "pause"
             specs.append(
                 AudioChunkSpec(
                     index=idx,
@@ -167,6 +346,63 @@ def slice_wav_chunks(
                     wav_path=chunk_file,
                     pcm_sha256=pcm_sha,
                     duration_s=actual_frames / float(rate),
+                    cut_kind=ck,
                 )
             )
     return specs
+
+
+def slice_seam_window_wav(
+    left_wav: Path,
+    right_wav: Path,
+    out_wav: Path,
+    *,
+    left_tail_s: float = 8.0,
+    right_head_s: float = 8.0,
+) -> tuple[float, float, str] | None:
+    """Build a short cross-seam WAV from the tail of `left_wav` and head of `right_wav`.
+
+    Returns `(actual_left_s, actual_right_s, pcm_sha256)` or `None` if incompatible/missing.
+    """
+    if not left_wav.is_file() or not right_wav.is_file():
+        return None
+    try:
+        with wave.open(str(left_wav), "rb") as lw, wave.open(str(right_wav), "rb") as rw:
+            rate = lw.getframerate()
+            channels = lw.getnchannels()
+            sampwidth = lw.getsampwidth()
+            if (
+                rate <= 0
+                or rw.getframerate() != rate
+                or rw.getnchannels() != channels
+                or rw.getsampwidth() != sampwidth
+            ):
+                return None
+            l_total = lw.getnframes()
+            r_total = rw.getnframes()
+            l_take = min(l_total, max(0, int(round(left_tail_s * rate))))
+            r_take = min(r_total, max(0, int(round(right_head_s * rate))))
+            if l_take <= 0 or r_take <= 0:
+                return None
+            lw.setpos(l_total - l_take)
+            l_bytes = lw.readframes(l_take)
+            rw.setpos(0)
+            r_bytes = rw.readframes(r_take)
+    except (OSError, wave.Error):
+        return None
+
+    pcm = l_bytes + r_bytes
+    if not pcm:
+        return None
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(out_wav), "wb") as dst:
+        dst.setnchannels(channels)
+        dst.setsampwidth(sampwidth)
+        dst.setframerate(rate)
+        dst.writeframes(pcm)
+
+    frame_bytes = max(1, channels * sampwidth)
+    actual_l = (len(l_bytes) // frame_bytes) / float(rate)
+    actual_r = (len(r_bytes) // frame_bytes) / float(rate)
+    pcm_sha = hashlib.sha256(pcm).hexdigest()
+    return (actual_l, actual_r, pcm_sha)

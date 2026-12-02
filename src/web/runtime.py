@@ -15,6 +15,7 @@ from core.hub import (
     check_llama_runtime_ready,
     start_llama_runtime_prefetch,
 )
+from core.model_updater import AsrModelUpdateManager
 from core.paths import WorkspaceInstanceLock, WorkspacePaths, default_paths
 from core.settings import SettingsManager
 from core.store import JobStore, NewJobRequest
@@ -63,6 +64,14 @@ class WebRuntime:
             can_apply=self._can_start_update,
             on_ready_to_restart=on_restart_for_update,
         )
+        self.model_updater = AsrModelUpdateManager(
+            self.paths,
+            self.settings,
+            self.gpu,
+            self.event_bus,
+            can_apply=self._can_start_update,
+            evict_asr_worker=self.runner.asr_worker.shutdown,
+        )
 
         self._worker_thread = threading.Thread(
             target=self._dispatch_loop,
@@ -91,6 +100,7 @@ class WebRuntime:
             )
         if snap.translation_backend == "llamacpp":
             start_llama_runtime_prefetch(self.paths, snap, self.event_bus)
+        self.model_updater.start_background_refresh()
         self.updater.start_background_check_if_enabled()
 
     def shutdown(self) -> None:
@@ -136,6 +146,8 @@ class WebRuntime:
         with self._mutation_lock:
             if self.updater.is_updating():
                 raise AppError("UPDATE_IN_PROGRESS", "正在下载或准备版本升级，暂时无法提交新任务。")
+            if self.model_updater.is_updating():
+                raise AppError("MODEL_UPDATE_IN_PROGRESS", "正在更新语音识别模型，请等待完成后再提交任务。")
             all_ids, new_ids, rev = self.store.submit_batch(requests)
             for jid in new_ids:
                 self._cancel_events[jid] = threading.Event()
@@ -162,6 +174,8 @@ class WebRuntime:
         with self._mutation_lock:
             if self.updater.is_updating():
                 raise AppError("UPDATE_IN_PROGRESS", "正在下载或准备版本升级，暂时无法重试任务。")
+            if self.model_updater.is_updating():
+                raise AppError("MODEL_UPDATE_IN_PROGRESS", "正在更新语音识别模型，请等待完成后再重试任务。")
             updated = self.store.prepare_retry(
                 job_id,
                 backend=snap.translation_backend,
@@ -255,12 +269,8 @@ class WebRuntime:
         use_local_llm = snap.translation_backend == "llamacpp"
 
         rt_ready, _ = check_llama_runtime_ready(self.paths, snap)
-        asr_ready, _ = check_gguf_ready(
-            self.paths,
-            str(snap.get("ASR_MODEL_REPO")),
-            (str(snap.get("ASR_MODEL_FILE")), str(snap.get("ASR_MMPROJ_FILE"))),
-            (snap.raw("ASR_GGUF_PATH"), snap.raw("ASR_MMPROJ_PATH")),
-        )
+        model_update_state = self.model_updater.status(refresh=True)
+        asr_ready = bool(model_update_state.get("ready"))
         llm_ready, _ = check_gguf_ready(
             self.paths,
             str(snap.get("LLAMACPP_MODEL_REPO")),
@@ -278,7 +288,7 @@ class WebRuntime:
             {
                 "id": "moss_asr",
                 "label": "语音识别模型 (MOSS-Transcribe-Diarize BF16)",
-                "size_hint": "~1.7 GB",
+                "size_hint": "~1.83 GB",
                 "ready": asr_ready,
             },
         ]
@@ -336,4 +346,5 @@ class WebRuntime:
             "items": items,
             "missing_count": len(missing),
             "cuda": cuda_info,
+            "asr_model_update": model_update_state,
         }

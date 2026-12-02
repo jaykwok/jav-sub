@@ -10,15 +10,22 @@ from typing import Any
 from core.paths import write_json_atomic
 from core.settings import ConfigSnapshot
 
-ASR_CACHE_SCHEMA = "moss_asr_chunk_v2"
+ASR_CACHE_SCHEMA = "moss_asr_chunk_v3"
 
 
-def compute_asr_signature(snapshot: ConfigSnapshot) -> str:
+def compute_asr_signature(
+    snapshot: ConfigSnapshot,
+    *,
+    model_sha256: str = "",
+    mmproj_sha256: str = "",
+) -> str:
     payload = {
         "schema": ASR_CACHE_SCHEMA,
         "repo": snapshot.get("ASR_MODEL_REPO"),
         "model_file": snapshot.get("ASR_MODEL_FILE"),
         "mmproj_file": snapshot.get("ASR_MMPROJ_FILE"),
+        "model_sha256": str(model_sha256 or "").strip().lower(),
+        "mmproj_sha256": str(mmproj_sha256 or "").strip().lower(),
         "gguf_path": snapshot.raw("ASR_GGUF_PATH"),
         "mmproj_path": snapshot.raw("ASR_MMPROJ_PATH"),
         "prompt": snapshot.raw("ASR_MOSS_PROMPT"),

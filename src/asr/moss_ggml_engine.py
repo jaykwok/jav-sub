@@ -25,8 +25,10 @@ import numpy as np
 
 try:
     from asr.moss_mel import extract_moss_mel_chunks
+    from asr.moss_spec import detect_moss_repetition_loop, detect_token_cycle
 except ImportError:  # pragma: no cover
     from moss_mel import extract_moss_mel_chunks
+    from moss_spec import detect_moss_repetition_loop, detect_token_cycle
 
 logger = logging.getLogger(__name__)
 
@@ -798,10 +800,11 @@ class MossDecodeOutput:
     encode_s: float
     prefill_s: float
     decode_s: float
+    loop_detected: bool = False
 
 
 class MossGgmlEngine:
-    """Self-owned CUDA MOSS-TD engine (AudioEncoder + Qwen3-0.6B decoder)."""
+    """Self-owned CUDA MOSS-Transcribe-Diarize engine (AudioEncoder + Qwen3-0.6B decoder)."""
 
     def __init__(
         self,
@@ -1189,6 +1192,7 @@ class MossGgmlEngine:
         rec_pen = float(recent_repeat_penalty)
 
         hit_eog = False
+        loop_detected = False
         for _step in range(int(max_new_tokens)):
             if cancel_check is not None and cancel_check():
                 raise MossCancelledError("MOSS token decode cancelled")
@@ -1218,6 +1222,14 @@ class MossGgmlEngine:
             generated.append(next_tok)
             seen_mask[next_tok] = True
 
+            if len(generated) >= 96 and (len(generated) % 32 == 0):
+                recent_ids = generated[-384:]
+                if detect_token_cycle(recent_ids) or detect_moss_repetition_loop(
+                    self.detokenize(recent_ids, skip_special=True)
+                ):
+                    loop_detected = True
+                    break
+
             if len(generated) >= int(max_new_tokens):
                 break
 
@@ -1239,7 +1251,9 @@ class MossGgmlEngine:
 
         decode_s = time.perf_counter() - t_dec
         text = self.detokenize(generated, skip_special=True).strip()
-        truncated = (not hit_eog) and (len(generated) >= int(max_new_tokens))
+        if not loop_detected and (detect_token_cycle(generated[-384:]) or detect_moss_repetition_loop(text)):
+            loop_detected = True
+        truncated = (not hit_eog) and (not loop_detected) and (len(generated) >= int(max_new_tokens))
         return MossDecodeOutput(
             text=text,
             token_ids=generated,
@@ -1249,6 +1263,7 @@ class MossGgmlEngine:
             encode_s=encode_s,
             prefill_s=prefill_s,
             decode_s=decode_s,
+            loop_detected=loop_detected,
         )
 
     def close(self) -> None:
