@@ -12,7 +12,6 @@ import pytest
 
 from asr.cache import AsrChunkCache, compute_asr_signature
 from asr.chunking import (
-    analyze_wav_energy,
     find_energy_pause_runs,
     plan_chunk_cuts,
     plan_chunk_cuts_detailed,

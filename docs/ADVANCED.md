@@ -45,6 +45,7 @@
 
 - **自动检测开关**：默认在启动时后台查询 GitHub `releases/latest` 的 `x.y.z` 正式稳定版（忽略草稿与预发布标签）。可在右上角版本号弹窗取消勾选「启动时自动检测新版本」，或在 `config/config.json` 中设 `"JAV_SUB_DISABLE_UPDATE_CHECK": "1"` 关闭。
 - **校验与覆盖流程**：下载会校验压缩包 SHA-256 摘要并落盘验证 `release-manifest.json` 全部文件哈希；主窗口退出后由 `jav-sub.exe` 再次复核全部暂存文件哈希后原子覆盖程序文件、替换 `jav-sub.exe` 并清理 `tmp/updates/`，完整保留 `.venv`、`.python/`、`models/`、`config/`、`outputs/` 与 `cache/`。
+- **语音识别模型可选更新**：程序内置推荐的 MOSS 主模型与音频投影（`mmproj`）SHA-256，并在右上角版本号弹窗中提供手动「检查模型更新」入口。本机已有完整旧权重时保持可用不强制重下；触发更新时会固定同一 HF 提交按需差量下载变化文件、逐文件校验 SHA-256（远端新版本额外执行 CUDA 试加载）后再原子切换活动清单 `models/.asr_active_manifest.json`。自定义仓库、文件名或显式路径时自动跳过更新提示。
 
 ## API 翻译
 
