@@ -216,14 +216,16 @@ def pick_native_videos() -> list[str]:
     return [str(Path(p).resolve()) for p in parsed if isinstance(p, str) and p.strip()]
 
 
-def pick_native_folder() -> list[str]:
+def pick_native_directory(title: str = "选择文件夹") -> str:
     if os.name != "nt":
-        return []
+        return ""
+    safe_title = title.replace("'", "''")
     script = (
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
         "Add-Type -AssemblyName System.Windows.Forms; "
         "$dlg = New-Object System.Windows.Forms.FolderBrowserDialog; "
-        "$dlg.Description = '选择包含视频文件的文件夹'; "
+        f"$dlg.Description = '{safe_title}'; "
+        "$dlg.UseDescriptionForTitle = $true; "
         "if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { "
         "  $dlg.SelectedPath "
         "}"
@@ -237,6 +239,38 @@ def pick_native_folder() -> list[str]:
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
     )
     selected = res.stdout.strip()
+    return str(Path(selected).resolve()) if selected else ""
+
+
+def pick_native_folder() -> list[str]:
+    selected = pick_native_directory("选择包含视频文件的文件夹")
     if not selected:
         return []
     return scan_video_folder(Path(selected))
+
+
+def resolve_dropped_video_paths(raw_paths: list[str]) -> list[str]:
+    """Expand dropped files and folders into resolved supported video file paths."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_paths:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        try:
+            p = Path(text).expanduser().resolve()
+        except OSError:
+            continue
+        candidates: list[str]
+        if p.is_dir():
+            candidates = scan_video_folder(p)
+        elif p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS:
+            candidates = [str(p)]
+        else:
+            continue
+        for item in candidates:
+            key = item.lower()
+            if key not in seen:
+                seen.add(key)
+                found.append(item)
+    return found

@@ -280,19 +280,39 @@ def extract_audio_16k_wav(
 
 
 def load_wav_16k_float32(wav_path: Path | str) -> np.ndarray:
-    """Load a 16 kHz mono WAV file into a 1-D float32 array in [-1, 1]."""
-    import soundfile as sf
+    """Load a PCM WAV file into a 1-D 16 kHz float32 array in [-1, 1] using stdlib wave."""
+    with wave.open(str(wav_path), "rb") as wf:
+        channels = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        rate = wf.getframerate()
+        nframes = wf.getnframes()
+        raw = wf.readframes(nframes)
 
-    audio, rate = sf.read(str(wav_path), dtype="float32", always_2d=False)
-    arr = np.asarray(audio, dtype=np.float32)
-    if arr.ndim == 2:
-        arr = arr.mean(axis=1, dtype=np.float32)
-    if arr.ndim != 1:
-        raise ValueError(f"Unsupported audio array shape: {arr.shape}")
-    if rate != 16000:
-        from scipy.signal import resample_poly
-        import math
+    if not raw or channels <= 0 or rate <= 0:
+        return np.zeros(0, dtype=np.float32)
 
-        g = math.gcd(16000, int(rate))
-        arr = resample_poly(arr, 16000 // g, int(rate) // g).astype(np.float32, copy=False)
+    if sampwidth == 2:
+        arr = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+    elif sampwidth == 1:
+        arr = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+    elif sampwidth == 4:
+        arr = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
+    elif sampwidth == 3:
+        b = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3)
+        padded = np.zeros((b.shape[0], 4), dtype=np.uint8)
+        padded[:, 1:4] = b
+        arr = padded.view("<i4").reshape(-1).astype(np.float32) / 2147483648.0
+    else:
+        raise ValueError(f"Unsupported WAV sample width: {sampwidth}")
+
+    if channels > 1:
+        frame_count = arr.size // channels
+        arr = arr[: frame_count * channels].reshape(frame_count, channels).mean(axis=1, dtype=np.float32)
+
+    if rate != 16000 and arr.size > 1:
+        n_out = max(1, int(round(arr.size * 16000.0 / float(rate))))
+        x_old = np.arange(arr.size, dtype=np.float64)
+        x_new = np.linspace(0.0, float(arr.size - 1), n_out, dtype=np.float64)
+        arr = np.interp(x_new, x_old, arr).astype(np.float32)
+
     return np.ascontiguousarray(arr, dtype=np.float32)

@@ -7,6 +7,8 @@ to the Python standard library so it runs before `.venv` exists.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import ctypes
 import hashlib
 import json
 import os
@@ -33,7 +35,7 @@ ROOT = (
     else Path(__file__).resolve().parent
 )
 
-USER_AGENT = "jav-sub/1.1.1"
+USER_AGENT = "jav-sub/1.1.2"
 GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/jaykwok/jav-sub/releases/latest"
 PYPI_UV_JSON_URL = "https://pypi.org/pypi/uv/json"
 PYPI_PROBE_HOST_URL = "https://pypi.org/simple/"
@@ -56,11 +58,8 @@ REQUIRED_IMPORTS = (
     "numpy",
     "opencc",
     "psutil",
-    "scipy",
-    "soundfile",
     "uvicorn",
     "webview",
-    "xxhash",
 )
 RETIRED_SITE_PACKAGES = ("torch", "torchcodec", "transformers", "accelerate")
 RETIRED_MODEL_PATTERNS = ("qwen3-asr", "ctc_aligner")
@@ -68,11 +67,197 @@ FORBIDDEN_UPDATE_ROOTS = frozenset(
     {".venv", ".python", "models", "config", "outputs", "cache", "logs", "tmp", ".git"}
 )
 ALLOWED_RELEASE_HOSTS = ("github.com", "githubusercontent.com", "githubassets.com")
-CLI_PASSTHROUGH_SUBCOMMANDS = frozenset({"run", "config"})
+CLI_PASSTHROUGH_SUBCOMMANDS = frozenset({"run", "doctor", "config"})
 
 _SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 _VERSION_LINE_RE = re.compile(r'^\s*version\s*=\s*"([^"]+)"', re.M)
 _SHA256_HEX_RE = re.compile(r"\b([a-fA-F0-9]{64})\b")
+_ALLOCATED_CONSOLE = False
+_DEVNULL_STREAM_IDS: set[int] = set()
+_CON_STREAMS: list[Any] = []
+
+
+def _no_window_kwargs() -> dict[str, Any]:
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {}
+
+
+def _child_console_kwargs() -> dict[str, Any]:
+    """Forward active console or redirected pipe handles to child CLI processes."""
+    kw: dict[str, Any] = {}
+    for name, stream in (("stdin", sys.stdin), ("stdout", sys.stdout), ("stderr", sys.stderr)):
+        if stream is not None:
+            try:
+                stream.fileno()
+            except Exception:
+                continue
+            kw[name] = stream
+    if os.name == "nt":
+        try:
+            if not ctypes.windll.kernel32.GetConsoleWindow():
+                kw.update(_no_window_kwargs())
+        except Exception:
+            pass
+    return kw
+
+
+def _is_missing_stream(stream: Any) -> bool:
+    return stream is None or id(stream) in _DEVNULL_STREAM_IDS
+
+
+def _bind_devnull_if_missing() -> None:
+    if sys.stdout is None:
+        fh = open(os.devnull, "w", encoding="utf-8", errors="replace")
+        _DEVNULL_STREAM_IDS.add(id(fh))
+        sys.stdout = fh
+    if sys.stderr is None:
+        fh = open(os.devnull, "w", encoding="utf-8", errors="replace")
+        _DEVNULL_STREAM_IDS.add(id(fh))
+        sys.stderr = fh
+
+
+def _bind_console_streams() -> None:
+    global _CON_STREAMS
+    try:
+        ctypes.windll.kernel32.SetConsoleOutputCP(65001)
+        ctypes.windll.kernel32.SetConsoleCP(65001)
+    except Exception:
+        pass
+    if _is_missing_stream(sys.stdin):
+        try:
+            fh_in = open("CONIN$", "r", encoding="utf-8", errors="replace")
+            _CON_STREAMS.append(fh_in)
+            sys.stdin = fh_in
+        except OSError:
+            pass
+    if _is_missing_stream(sys.stdout):
+        try:
+            fh_out = open("CONOUT$", "w", encoding="utf-8", errors="replace")
+            _CON_STREAMS.append(fh_out)
+            sys.stdout = fh_out
+        except OSError:
+            pass
+    if _is_missing_stream(sys.stderr):
+        try:
+            fh_err = open("CONOUT$", "w", encoding="utf-8", errors="replace")
+            _CON_STREAMS.append(fh_err)
+            sys.stderr = fh_err
+        except OSError:
+            pass
+
+
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", ctypes.c_uint32),
+        ("cntUsage", ctypes.c_uint32),
+        ("th32ProcessID", ctypes.c_uint32),
+        ("th32DefaultHeapID", ctypes.c_void_p),
+        ("th32ModuleID", ctypes.c_uint32),
+        ("cntThreads", ctypes.c_uint32),
+        ("th32ParentProcessID", ctypes.c_uint32),
+        ("pcPriClassBase", ctypes.c_int32),
+        ("dwFlags", ctypes.c_uint32),
+        ("szExeFile", ctypes.c_wchar * 260),
+    ]
+
+
+def _ancestor_pids(max_depth: int = 4) -> list[int]:
+    """Walk parent PIDs so PyInstaller onefile child can attach to an ancestor CMD/PowerShell console."""
+    if os.name != "nt":
+        return []
+    k32 = ctypes.windll.kernel32
+    k32.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+    k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    k32.CloseHandle.restype = ctypes.c_int
+    snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+    if not snap or snap == ctypes.c_void_p(-1).value:
+        return []
+    parent_map: dict[int, int] = {}
+    try:
+        entry = _PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+        if k32.Process32FirstW(snap, ctypes.byref(entry)):
+            while True:
+                parent_map[int(entry.th32ProcessID)] = int(entry.th32ParentProcessID)
+                if not k32.Process32NextW(snap, ctypes.byref(entry)):
+                    break
+    finally:
+        k32.CloseHandle(snap)
+    ancestors: list[int] = []
+    cur = os.getpid()
+    seen: set[int] = {cur}
+    for _ in range(max_depth):
+        ppid = parent_map.get(cur, 0)
+        if not ppid or ppid in seen:
+            break
+        ancestors.append(ppid)
+        seen.add(ppid)
+        cur = ppid
+    return ancestors
+
+
+def _attach_parent_console_if_needed() -> bool:
+    if os.name != "nt":
+        return True
+    if not _is_missing_stream(sys.stdout) and not _is_missing_stream(sys.stderr):
+        return True
+    try:
+        k32 = ctypes.windll.kernel32
+        # Try direct parent first (-1), then ancestor PIDs (PyInstaller onefile spawns a console-less outer bootloader).
+        for target_pid in (0xFFFFFFFF, *_ancestor_pids(4)):
+            if k32.AttachConsole(ctypes.c_uint32(target_pid)):
+                _bind_console_streams()
+                return True
+    except Exception:
+        pass
+    _bind_devnull_if_missing()
+    return False
+
+
+def _ensure_interactive_console() -> bool:
+    global _ALLOCATED_CONSOLE
+    if os.name != "nt":
+        return True
+    if not _is_missing_stream(sys.stdout) and not _is_missing_stream(sys.stderr):
+        return True
+    if _attach_parent_console_if_needed():
+        return True
+    try:
+        if ctypes.windll.kernel32.AllocConsole():
+            _ALLOCATED_CONSOLE = True
+            _bind_console_streams()
+            return True
+    except Exception:
+        pass
+    _bind_devnull_if_missing()
+    return False
+
+
+def _release_allocated_console() -> None:
+    global _ALLOCATED_CONSOLE, _CON_STREAMS
+    if not _ALLOCATED_CONSOLE or os.name != "nt":
+        return
+    for stream in _CON_STREAMS:
+        try:
+            stream.flush()
+        except Exception:
+            pass
+        try:
+            stream.close()
+        except Exception:
+            pass
+    _CON_STREAMS = []
+    sys.stdin = None
+    sys.stdout = None
+    sys.stderr = None
+    try:
+        ctypes.windll.kernel32.FreeConsole()
+    except Exception:
+        pass
+    _ALLOCATED_CONSOLE = False
+    _bind_devnull_if_missing()
 
 
 def read_local_version(base: Path = ROOT) -> str:
@@ -83,7 +268,7 @@ def read_local_version(base: Path = ROOT) -> str:
             return m.group(1).strip()
     except OSError:
         pass
-    return "1.1.1"
+    return "1.1.2"
 
 
 def parse_semver(raw: str) -> tuple[int, int, int] | None:
@@ -340,6 +525,14 @@ def venv_python_exe(base: Path = ROOT) -> Path:
     return base / ".venv" / "bin" / "python"
 
 
+def venv_pythonw_exe(base: Path = ROOT) -> Path:
+    if os.name == "nt":
+        pyw = base / ".venv" / "Scripts" / "pythonw.exe"
+        if pyw.is_file():
+            return pyw
+    return venv_python_exe(base)
+
+
 def verify_venv_imports(base: Path = ROOT) -> tuple[bool, str]:
     py = venv_python_exe(base)
     if not py.is_file():
@@ -356,6 +549,7 @@ def verify_venv_imports(base: Path = ROOT) -> tuple[bool, str]:
             capture_output=True,
             text=True,
             timeout=25,
+            **_no_window_kwargs(),
         )
         if res.returncode == 0:
             return (True, "")
@@ -461,6 +655,7 @@ def sync_environment(
     proxy_url: str = "",
     reinstall: bool = False,
     yes: bool = False,
+    stdout_to_stderr: bool = False,
 ) -> None:
     if reinstall:
         shutil.rmtree(base / ".venv", ignore_errors=True)
@@ -478,9 +673,12 @@ def sync_environment(
         for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
             env[k] = proxy_url
 
-    print("正在同步 Python 运行环境（约 120 MB，支持断点续传）...", flush=True)
+    print("正在同步 Python 运行环境（约 75 MB，支持断点续传）...", flush=True)
     cmd = [str(uv_exe), "sync", "--frozen", "--no-dev"]
-    res = subprocess.run(cmd, cwd=str(base), env=env)
+    sync_kw = _child_console_kwargs()
+    if stdout_to_stderr and "stderr" in sync_kw:
+        sync_kw["stdout"] = sync_kw["stderr"]
+    res = subprocess.run(cmd, cwd=str(base), env=env, **sync_kw)
     if res.returncode != 0:
         raise RuntimeError(f"uv sync 执行失败 (退出码 {res.returncode})")
 
@@ -519,6 +717,7 @@ def active_other_window_exists(base: Path = ROOT) -> bool:
                 ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
                 capture_output=True,
                 text=True,
+                **_no_window_kwargs(),
             )
             if str(pid) in probe.stdout:
                 return True
@@ -809,13 +1008,19 @@ def run_doctor(base: Path, *, proxy_url: str, yes: bool) -> int:
         sync_environment(base, proxy_url=proxy_url, yes=yes)
     py = venv_python_exe(base)
     if py.is_file():
-        return subprocess.call([str(py), str(base / "launcher.py"), "doctor"], cwd=str(base))
+        return subprocess.call(
+            [str(py), str(base / "launcher.py"), "doctor"],
+            cwd=str(base),
+            **_child_console_kwargs(),
+        )
     return 0
 
 
 def _configure_utf8_stdio() -> None:
     os.environ.setdefault("PYTHONIOENCODING", "utf-8")
     os.environ.setdefault("PYTHONUTF8", "1")
+    if FROZEN:
+        _attach_parent_console_if_needed()
     for stream in (sys.stdout, sys.stderr):
         reconf = getattr(stream, "reconfigure", None)
         if callable(reconf):
@@ -836,8 +1041,17 @@ def main(argv: list[str] | None = None) -> int:
         cfg = read_saved_config(ROOT)
         proxy = resolve_effective_proxy("", cfg)
         if not environment_is_current(ROOT):
-            sync_environment(ROOT, proxy_url=proxy, yes=True)
-        return subprocess.call([str(venv_python_exe(ROOT)), str(ROOT / "launcher.py"), *raw_args], cwd=str(ROOT))
+            _ensure_interactive_console()
+            if "--json" in raw_args:
+                with contextlib.redirect_stdout(sys.stderr):
+                    sync_environment(ROOT, proxy_url=proxy, yes=True, stdout_to_stderr=True)
+            else:
+                sync_environment(ROOT, proxy_url=proxy, yes=True)
+        return subprocess.call(
+            [str(venv_python_exe(ROOT)), str(ROOT / "launcher.py"), *raw_args],
+            cwd=str(ROOT),
+            **_child_console_kwargs(),
+        )
 
     parser = argparse.ArgumentParser(prog="jav-sub", description="jav-sub 启动与安装引导器")
     parser.add_argument("--update", action="store_true", help="检查并在线升级到最新稳定版")
@@ -850,9 +1064,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(raw_args)
 
     try:
+        if (ROOT / "tmp" / "updates" / PENDING_UPDATE_NAME).is_file():
+            _ensure_interactive_console()
         if apply_pending_update_if_present(ROOT) == "applied":
             if args.install_only:
                 return 0
+            _release_allocated_console()
             return relaunch_clean_executable(ROOT, raw_args)
 
         sweep_upgrade_leftovers(ROOT)
@@ -863,35 +1080,62 @@ def main(argv: list[str] | None = None) -> int:
             os.environ["JAV_SUB_CLI_PROXY"] = proxy
 
         if args.update:
+            _ensure_interactive_console()
             rc = run_cli_online_update(ROOT, proxy_url=proxy, yes=args.yes)
             if rc == 0 and not args.install_only and FROZEN:
+                _release_allocated_console()
                 return relaunch_clean_executable(ROOT, [a for a in raw_args if a != "--update"])
             return rc
 
         if args.doctor:
+            _ensure_interactive_console()
             rc = run_doctor(ROOT, proxy_url=proxy, yes=args.yes)
             if rc != 0 or args.install_only:
                 return rc
 
         if args.reinstall or not environment_is_current(ROOT):
+            _ensure_interactive_console()
             sync_environment(ROOT, proxy_url=proxy, reinstall=args.reinstall, yes=args.yes)
 
         if args.install_only:
             return 0
 
-        launcher_args = ["--keep-console"] if args.keep_console else []
-        rc = subprocess.call(
-            [str(venv_python_exe(ROOT)), str(ROOT / "launcher.py"), *launcher_args],
-            cwd=str(ROOT),
-        )
+        if args.keep_console:
+            _ensure_interactive_console()
+            rc = subprocess.call(
+                [str(venv_python_exe(ROOT)), str(ROOT / "launcher.py"), "--keep-console"],
+                cwd=str(ROOT),
+                **_child_console_kwargs(),
+            )
+        else:
+            _release_allocated_console()
+            rc = subprocess.call(
+                [str(venv_pythonw_exe(ROOT)), str(ROOT / "launcher.py")],
+                cwd=str(ROOT),
+                **_no_window_kwargs(),
+            )
         if rc == RESTART_FOR_UPDATE_EXIT_CODE:
+            _ensure_interactive_console()
             if apply_pending_update_if_present(ROOT) == "applied":
+                _release_allocated_console()
                 return relaunch_clean_executable(ROOT, raw_args)
             return 0
+        if rc != 0 and FROZEN:
+            _ensure_interactive_console()
+            print(
+                f"\n[jav-sub 启动失败] 主程序异常退出（退出码 {rc}）。"
+                "请查看 logs\\ 目录日志，或双击 jav-sub-cli.cmd 进行环境自检。",
+                file=sys.stderr,
+                flush=True,
+            )
+            if not args.yes and (_ALLOCATED_CONSOLE or (sys.stdin and sys.stdin.isatty())):
+                print("按回车键关闭窗口...", end="", flush=True)
+                sys.stdin.readline()
         return rc
     except Exception as exc:
+        _ensure_interactive_console()
         print(f"\n[jav-sub 启动错误] {exc}", file=sys.stderr, flush=True)
-        if FROZEN and not args.yes and sys.stdin and sys.stdin.isatty():
+        if FROZEN and not args.yes and (_ALLOCATED_CONSOLE or (sys.stdin and sys.stdin.isatty())):
             print("按回车键关闭窗口...", end="", flush=True)
             sys.stdin.readline()
         return 1

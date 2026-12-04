@@ -128,6 +128,10 @@ def _hide_console_window_if_requested(keep_console: bool) -> None:
 def _configure_utf8_stdio() -> None:
     os.environ.setdefault("PYTHONIOENCODING", "utf-8")
     os.environ.setdefault("PYTHONUTF8", "1")
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8", errors="replace")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8", errors="replace")
     for stream in (sys.stdout, sys.stderr):
         reconf = getattr(stream, "reconfigure", None)
         if callable(reconf):
@@ -221,15 +225,49 @@ def main(argv: list[str] | None = None) -> int:
         else:
             try:
                 import webview
+                from webview.dom import DOMEventHandler
 
                 icon_path = paths.root / "src" / "assets" / "images" / "icon.ico"
+
+                class _WindowApi:
+                    def set_title(self, title: str) -> None:
+                        cleaned = str(title or "jav-sub").strip() or "jav-sub"
+                        win.set_title(cleaned[:120])
+
                 win = webview.create_window(
                     "jav-sub",
                     url,
                     width=1180,
                     height=780,
                     min_size=(940, 620),
+                    js_api=_WindowApi(),
                 )
+
+                def _bind_native_drop() -> None:
+                    def _on_drop(ev: dict[str, object]) -> None:
+                        dt = ev.get("dataTransfer")
+                        files = dt.get("files") if isinstance(dt, dict) else None
+                        dropped = [
+                            str(f.get("pywebviewFullPath") or "").strip()
+                            for f in (files or [])
+                            if isinstance(f, dict) and f.get("pywebviewFullPath")
+                        ]
+                        if dropped:
+                            payload = json.dumps(dropped, ensure_ascii=False)
+                            win.evaluate_js(
+                                f"window.__javSubHandleNativeDrop && window.__javSubHandleNativeDrop({payload})"
+                            )
+
+                    try:
+                        win.dom.document.events.drop += DOMEventHandler(
+                            _on_drop,
+                            prevent_default=True,
+                            stop_propagation=True,
+                        )
+                    except Exception:
+                        logging.getLogger(__name__).debug("Failed to bind native drop handler", exc_info=True)
+
+                win.events.loaded += _bind_native_drop
                 window_ref.append(win)
                 _hide_console_window_if_requested(keep_console)
                 webview.start(icon=str(icon_path) if icon_path.is_file() else None)

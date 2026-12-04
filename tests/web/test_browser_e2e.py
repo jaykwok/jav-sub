@@ -244,6 +244,11 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
     import web.app as web_app_mod
 
     monkeypatch.setattr(web_app_mod, "pick_native_videos", lambda: [str(sample_video)])
+    monkeypatch.setattr(
+        web_app_mod,
+        "fetch_available_models",
+        lambda *_a, **_kw: ["deepseek/deepseek-v4-flash", "openai/gpt-5.2-mini"],
+    )
 
     restarted = threading.Event()
     app = create_app(
@@ -384,27 +389,92 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                     assert zh_label == "繁體中文"
                     seg_zh_label = await _eval("document.querySelector('#mode-segmented [data-mode=\"zh\"]').textContent")
                     assert seg_zh_label == "繁體中文"
+                    assert await _eval("document.getElementById('translation-summary-tag').textContent") == "本地 · 繁中"
 
-                    # Verify Apple 3-way segmented control, theme toggle, and collapsible log drawer.
+                    # Verify Apple 3-way segmented control, theme toggle, 4-item context menu, and collapsible log drawer.
+                    await _eval("document.querySelector('#mode-segmented [data-mode=\"ja_only\"]').click()")
+                    assert await _eval("document.getElementById('translation-summary-tag').textContent") == "仅日文 · 已跳过"
                     await _eval("document.querySelector('#mode-segmented [data-mode=\"bilingual\"]').click()")
                     assert await _eval("document.getElementById('r-mode').value") == "bilingual"
                     await _eval("document.querySelector('#mode-segmented [data-mode=\"zh\"]').click()")
                     assert await _eval("document.getElementById('r-mode').value") == "zh"
 
+                    t0 = await _eval("document.documentElement.dataset.theme || 'light'")
                     await _eval("document.getElementById('btn-theme-toggle').click()")
-                    assert await _eval("document.documentElement.dataset.theme") == "dark"
+                    t1 = await _eval("document.documentElement.dataset.theme || 'light'")
+                    assert t1 != t0
+                    sun_disp = await _eval("getComputedStyle(document.getElementById('icon-theme-sun')).display")
+                    moon_disp = await _eval("getComputedStyle(document.getElementById('icon-theme-moon')).display")
+                    if t1 == "dark":
+                        assert sun_disp != "none" and moon_disp == "none"
+                    else:
+                        assert sun_disp == "none" and moon_disp != "none"
                     await _eval("document.getElementById('btn-theme-toggle').click()")
-                    assert await _eval("document.documentElement.dataset.theme || 'light'") == "light"
+                    t2 = await _eval("document.documentElement.dataset.theme || 'light'")
+                    assert t2 == t0
+
+                    # Verify selecting a model from combobox marks translation settings dirty.
+                    await _eval(
+                        "(() => {"
+                        "  const b = document.getElementById('translation-backend');"
+                        "  b.value = 'openai'; b.dispatchEvent(new Event('change', {bubbles:true}));"
+                        "  const k = document.getElementById('api-key');"
+                        "  k.value = 'sk-e2e-test'; k.dispatchEvent(new Event('input', {bubbles:true}));"
+                        "})()"
+                    )
+                    await _eval("document.getElementById('btn-fetch-models').click()")
+                    await asyncio.sleep(0.3)
+                    assert await _eval("document.getElementById('btn-save-translation').classList.contains('btn-save-dirty')") is False
+                    await _eval(
+                        "(() => {"
+                        "  const li = Array.from(document.querySelectorAll('#api-model-list li')).find(x => x.textContent === 'openai/gpt-5.2-mini');"
+                        "  li.dispatchEvent(new MouseEvent('mousedown', {bubbles:true, cancelable:true}));"
+                        "})()"
+                    )
+                    assert await _eval("document.getElementById('api-model').value") == "openai/gpt-5.2-mini"
+                    assert await _eval("document.getElementById('btn-save-translation').classList.contains('btn-save-dirty')") is True
+                    # Switch back to local llamacpp and save cleanly for subsequent assertions.
+                    await _eval(
+                        "(() => {"
+                        "  const b = document.getElementById('translation-backend');"
+                        "  b.value = 'llamacpp'; b.dispatchEvent(new Event('change', {bubbles:true}));"
+                        "  document.getElementById('btn-save-translation').click();"
+                        "})()"
+                    )
+                    await asyncio.sleep(0.3)
+                    assert await _eval("document.getElementById('btn-save-translation').classList.contains('btn-save-dirty')") is False
+
+                    # Verify 4-item input context menu (Cut/Copy/Paste/Select All).
+                    ctx_labels = await _eval(
+                        "(() => {"
+                        "  const el = document.getElementById('api-glossary');"
+                        "  el.dispatchEvent(new MouseEvent('contextmenu', {bubbles:true, cancelable:true, clientX:20, clientY:20}));"
+                        "  const btns = Array.from(document.querySelectorAll('.ctx-paste-menu button')).map(b => b.textContent);"
+                        "  document.body.click();"
+                        "  return btns;"
+                        "})()"
+                    )
+                    assert ctx_labels == ["剪切", "复制", "粘贴", "全选"]
 
                     await _eval("document.getElementById('btn-log-toggle').click()")
                     assert await _eval("document.getElementById('log-pane').classList.contains('is-collapsed')") is True
                     await _eval("document.getElementById('btn-log-toggle').click()")
                     assert await _eval("document.getElementById('log-pane').classList.contains('is-collapsed')") is False
 
-                    # Click drop-zone (mocked native picker adds sample-a.mp4), then submit job.
+                    # Click drop-zone -> remove single pending item -> re-add -> submit with dirty glossary auto-flush.
+                    await _eval("document.getElementById('drop-zone').click()")
+                    await asyncio.sleep(0.25)
+                    assert await _eval("document.querySelectorAll('.pending-remove-btn').length") == 1
+                    await _eval("document.querySelector('.pending-remove-btn').click()")
+                    assert await _eval("document.getElementById('btn-submit').disabled") is True
                     await _eval("document.getElementById('drop-zone').click()")
                     await asyncio.sleep(0.25)
                     assert await _eval("document.getElementById('btn-submit').disabled") is False
+                    await _eval(
+                        "const g = document.getElementById('api-glossary');"
+                        "g.value = 'テスト-测试'; g.dispatchEvent(new Event('input', {bubbles:true}));"
+                    )
+                    assert await _eval("document.getElementById('btn-save-translation').classList.contains('btn-save-dirty')") is True
                     await _eval("document.getElementById('btn-submit').click()")
 
                     for _ in range(40):
@@ -413,6 +483,9 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                             break
                         await asyncio.sleep(0.1)
                     assert await _eval("document.querySelectorAll('.status-pill.done').length") == 1
+                    assert await _eval("document.getElementById('btn-save-translation').classList.contains('btn-save-dirty')") is False
+                    assert "本地" in str(await _eval("document.querySelector('.job-meta-tag').textContent"))
+                    assert "耗时 --" in str(await _eval("document.querySelector('.job-detail').textContent"))
 
                     # Verify opt-in ASR model update notice appears in sidebar & version pill, then dismisses cleanly.
                     for _ in range(40):

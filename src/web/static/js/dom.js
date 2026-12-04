@@ -88,21 +88,30 @@ export function initLogControls() {
 
 export function initThemeToggle() {
   const btn = byId('btn-theme-toggle');
+  const iconSun = byId('icon-theme-sun');
+  const iconMoon = byId('icon-theme-moon');
   const applyTheme = (theme) => {
-    if (theme === 'dark') {
+    const isDark = theme === 'dark';
+    if (isDark) {
       document.documentElement.dataset.theme = 'dark';
     } else {
       delete document.documentElement.dataset.theme;
     }
+    if (iconSun) iconSun.toggleAttribute('hidden', !isDark);
+    if (iconMoon) iconMoon.toggleAttribute('hidden', isDark);
   };
+  let initial = 'light';
   try {
     const saved = localStorage.getItem('jav_sub.theme');
     if (saved === 'dark' || saved === 'light') {
-      applyTheme(saved);
+      initial = saved;
+    } else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+      initial = 'dark';
     }
   } catch {
     // Ignore storage access errors
   }
+  applyTheme(initial);
   if (!btn) return;
   btn.addEventListener('click', () => {
     const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
@@ -132,6 +141,7 @@ export function createModelCombobox(inputEl, listEl, onSelect) {
       li.addEventListener('mousedown', (ev) => {
         ev.preventDefault();
         inputEl.value = modelId;
+        inputEl.dispatchEvent(new Event('input', { bubbles: true }));
         listEl.hidden = true;
         if (onSelect) onSelect(modelId);
       });
@@ -172,6 +182,9 @@ export function initInputPasteContextMenu() {
     }
   };
   document.addEventListener('click', closeMenu);
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') closeMenu();
+  });
   document.addEventListener('contextmenu', (ev) => {
     const target = ev.target;
     if (!(target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) || target.disabled || target.readOnly) {
@@ -179,28 +192,62 @@ export function initInputPasteContextMenu() {
     }
     ev.preventDefault();
     closeMenu();
+    const start = target.selectionStart ?? 0;
+    const end = target.selectionEnd ?? 0;
+    const hasSelection = end > start;
+    const selectedText = hasSelection ? target.value.slice(start, end) : '';
+
     const menu = document.createElement('div');
     menu.className = 'ctx-paste-menu';
-    menu.style.left = `${Math.min(ev.clientX, window.innerWidth - 110)}px`;
-    menu.style.top = `${Math.min(ev.clientY, window.innerHeight - 48)}px`;
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.textContent = '粘贴';
-    btn.addEventListener('click', async () => {
-      closeMenu();
+    menu.style.left = `${Math.min(ev.clientX, window.innerWidth - 120)}px`;
+    menu.style.top = `${Math.min(ev.clientY, window.innerHeight - 132)}px`;
+
+    const addAction = (label, disabled, handler) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = label;
+      btn.disabled = disabled;
+      btn.addEventListener('click', async () => {
+        closeMenu();
+        await handler();
+      });
+      menu.appendChild(btn);
+    };
+
+    addAction('剪切', !hasSelection, async () => {
+      try {
+        await navigator.clipboard.writeText(selectedText);
+        target.setRangeText('', start, end, 'start');
+        target.dispatchEvent(new Event('input', { bubbles: true }));
+      } catch {
+        showToast('无法写入剪贴板，请使用 Ctrl+X', 'warn');
+      }
+    });
+    addAction('复制', !hasSelection, async () => {
+      try {
+        await navigator.clipboard.writeText(selectedText);
+      } catch {
+        showToast('无法写入剪贴板，请使用 Ctrl+C', 'warn');
+      }
+    });
+    addAction('粘贴', false, async () => {
       try {
         const clip = await navigator.clipboard.readText();
         if (clip) {
-          const start = target.selectionStart ?? target.value.length;
-          const end = target.selectionEnd ?? target.value.length;
-          target.setRangeText(clip, start, end, 'end');
+          const s = target.selectionStart ?? target.value.length;
+          const e = target.selectionEnd ?? target.value.length;
+          target.setRangeText(clip, s, e, 'end');
           target.dispatchEvent(new Event('input', { bubbles: true }));
         }
       } catch {
         showToast('无法读取剪贴板，请使用 Ctrl+V 粘贴', 'warn');
       }
     });
-    menu.appendChild(btn);
+    addAction('全选', !target.value.length, async () => {
+      target.focus();
+      target.select();
+    });
+
     document.body.appendChild(menu);
     activeMenu = menu;
   });

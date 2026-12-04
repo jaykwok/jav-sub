@@ -200,6 +200,7 @@ class PipelineRunner:
                         run_id,
                         status="done",
                         subtitle_cue_count=cue_count,
+                        duration_s=elapsed,
                         generation_dir=str(existing_gen),
                     )
                     self._emit_terminal(done_rec)
@@ -328,6 +329,7 @@ class PipelineRunner:
                     run_id,
                     status="export_failed",
                     subtitle_cue_count=published.cue_count,
+                    duration_s=elapsed,
                     generation_dir=str(published.generation_dir),
                     error_code="EXPORT_FAILED",
                     error_message=published.export_error,
@@ -351,6 +353,7 @@ class PipelineRunner:
                 run_id,
                 status="done",
                 subtitle_cue_count=published.cue_count,
+                duration_s=elapsed,
                 generation_dir=str(published.generation_dir),
             )
             self._emit_terminal(rec)
@@ -371,6 +374,7 @@ class PipelineRunner:
                 job_id,
                 run_id,
                 status="cancelled",
+                duration_s=elapsed,
                 error_code="CANCELLED",
                 error_message="任务已取消",
             )
@@ -396,6 +400,7 @@ class PipelineRunner:
                 job_id,
                 run_id,
                 status="failed",
+                duration_s=elapsed,
                 error_code=code,
                 error_message=user_msg,
             )

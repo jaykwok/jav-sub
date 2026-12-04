@@ -23,6 +23,27 @@ def test_build_setup_ps1_is_strictly_ascii() -> None:
     assert not non_ascii, "packaging/build_setup.ps1 must stay strictly ASCII for PowerShell 5.1"
 
 
+def test_windowless_spec_and_cli_rescue_wrapper(tmp_path: Path) -> None:
+    spec_text = (REPO_ROOT / "packaging" / "jav-sub-setup.spec").read_text(encoding="utf-8")
+    assert "console=False" in spec_text
+
+    cmd_path = REPO_ROOT / "packaging" / "jav-sub-cli.cmd"
+    assert cmd_path.is_file()
+    raw = cmd_path.read_bytes()
+    assert not [b for b in raw if b > 127], "packaging/jav-sub-cli.cmd must stay strictly ASCII"
+
+    if sys.platform == "win32":
+        scripts = tmp_path / ".venv" / "Scripts"
+        scripts.mkdir(parents=True)
+        py = scripts / "python.exe"
+        pyw = scripts / "pythonw.exe"
+        py.write_bytes(b"")
+        assert bootstrap.venv_pythonw_exe(tmp_path) == py
+        pyw.write_bytes(b"")
+        assert bootstrap.venv_pythonw_exe(tmp_path) == pyw
+        assert "creationflags" in bootstrap._no_window_kwargs()
+
+
 def test_retired_offline_bundle_files_stay_removed() -> None:
     for retired in (
         "packaging/build_windows.ps1",
@@ -78,3 +99,106 @@ def test_all_src_python_modules_parse_and_avoid_sandbox_systemexit_hooks() -> No
         source = py_file.read_text(encoding="utf-8")
         ast.parse(source, filename=str(py_file))
         assert "safe-delete hook" not in source, f"Agent trace found in {py_file}"
+
+
+def test_resolve_dropped_video_paths_expands_folders_and_filters_extensions(tmp_path: Path) -> None:
+    from web.security import resolve_dropped_video_paths
+
+    sub = tmp_path / "batch"
+    sub.mkdir()
+    v1 = tmp_path / "sample-a.mp4"
+    v2 = sub / "sample-b.mkv"
+    ignored = sub / "readme.txt"
+    v1.write_bytes(b"a")
+    v2.write_bytes(b"b")
+    ignored.write_text("hi", encoding="utf-8")
+
+    resolved = resolve_dropped_video_paths([str(v1), str(sub), str(ignored), str(v1)])
+    assert resolved == [str(v1.resolve()), str(v2.resolve())]
+
+
+def test_cli_cmd_propagates_nonzero_exit_code_and_bootstrap_doctor_and_gui_failure(
+    monkeypatch, capsys, tmp_path: Path
+) -> None:
+    import json
+    import shutil
+    import subprocess
+
+    # 1. Cold-start `doctor --json` keeps stdout pure JSON while setup progress goes to stderr
+    assert "doctor" in bootstrap.CLI_PASSTHROUGH_SUBCOMMANDS
+    calls: list[list[str]] = []
+    synced_stderr_flag: list[bool] = []
+    monkeypatch.setattr(bootstrap, "ROOT", tmp_path)
+    monkeypatch.setattr(bootstrap, "environment_is_current", lambda _base: False)
+
+    def _fake_sync(*_a, **kw) -> None:
+        synced_stderr_flag.append(bool(kw.get("stdout_to_stderr")))
+        print("sync progress line")
+
+    def _fake_call(cmd, **_kw) -> int:
+        calls.append(list(cmd))
+        print('{"ok": true}')
+        return 0
+
+    monkeypatch.setattr(bootstrap, "sync_environment", _fake_sync)
+    monkeypatch.setattr(bootstrap, "_ensure_interactive_console", lambda: True)
+    monkeypatch.setattr(bootstrap.subprocess, "call", _fake_call)
+    assert bootstrap.main(["doctor", "--json"]) == 0
+    captured = capsys.readouterr()
+    assert synced_stderr_flag == [True]
+    assert json.loads(captured.out) == {"ok": True}
+    assert "sync progress line" in captured.err
+    assert calls and calls[0][-2:] == ["doctor", "--json"]
+
+    # 2. Frozen GUI non-zero exit reports to stderr even with --yes (without blocking on stdin)
+    console_calls: list[bool] = []
+    monkeypatch.setattr(bootstrap, "FROZEN", True)
+    monkeypatch.setattr(bootstrap, "environment_is_current", lambda _base: True)
+    monkeypatch.setattr(bootstrap, "_attach_parent_console_if_needed", lambda: False)
+    monkeypatch.setattr(bootstrap, "_ensure_interactive_console", lambda: console_calls.append(True) or True)
+    monkeypatch.setattr(bootstrap, "_release_allocated_console", lambda: None)
+    monkeypatch.setattr(bootstrap.subprocess, "call", lambda *_a, **_kw: 23)
+    assert bootstrap.main(["--yes"]) == 23
+    err_out = capsys.readouterr().err
+    assert len(console_calls) == 1
+    assert "23" in err_out
+
+    # 3. jav-sub-cli.cmd propagates non-zero exit codes & routes `doctor` through bootstrapper
+    if sys.platform == "win32":
+        app_dir = tmp_path / "cmd_test"
+        scripts = app_dir / ".venv" / "Scripts"
+        scripts.mkdir(parents=True)
+        shutil.copy2(REPO_ROOT / "packaging" / "jav-sub-cli.cmd", app_dir / "jav-sub-cli.cmd")
+        shutil.copy2(sys.executable, scripts / "python.exe")
+        pyvenv_cfg = Path(sys.executable).resolve().parent.parent / "pyvenv.cfg"
+        if pyvenv_cfg.is_file():
+            shutil.copy2(pyvenv_cfg, app_dir / ".venv" / "pyvenv.cfg")
+        (app_dir / "launcher.py").write_text("import sys; sys.exit(7)\n", encoding="utf-8")
+        (app_dir / "bootstrap.py").write_text("import sys; sys.exit(2)\n", encoding="utf-8")
+
+        r_venv = subprocess.run(
+            ["cmd", "/c", str(app_dir / "jav-sub-cli.cmd"), "config"],
+            cwd=str(app_dir),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert r_venv.returncode == 7
+
+        r_doc = subprocess.run(
+            ["cmd", "/c", str(app_dir / "jav-sub-cli.cmd"), "doctor"],
+            cwd=str(app_dir),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert r_doc.returncode == 2
+
+        r_boot = subprocess.run(
+            ["cmd", "/c", str(app_dir / "jav-sub-cli.cmd"), "--bad-flag"],
+            cwd=str(app_dir),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert r_boot.returncode == 2

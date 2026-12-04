@@ -131,6 +131,8 @@ foreach ($Item in @("launcher.py", "pyproject.toml", "uv.lock")) {
 }
 Copy-Item -LiteralPath (Join-Path $Root "packaging/setup-readme.txt") `
     -Destination (Join-Path $Payload "README.txt") -Force
+Copy-Item -LiteralPath (Join-Path $Root "packaging/jav-sub-cli.cmd") `
+    -Destination (Join-Path $Payload "jav-sub-cli.cmd") -Force
 
 $SrcDestination = Join-Path $Payload "src"
 $SrcRoot = (Resolve-Path -LiteralPath (Join-Path $Root "src")).Path

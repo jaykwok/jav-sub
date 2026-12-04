@@ -25,7 +25,7 @@ from core.settings import ConfigSnapshot
 
 logger = logging.getLogger(__name__)
 
-USER_AGENT = "jav-sub/1.1.1"
+USER_AGENT = "jav-sub/1.1.2"
 PINNED_LLAMACPP_VERSION = "v1.1.0"
 PINNED_LLAMACPP_ABI_TAG = "b12774"
 REQUIRED_GGML_DLLS = ("ggml.dll", "ggml-base.dll", "ggml-cuda.dll", "llama.dll")

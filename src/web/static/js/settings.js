@@ -177,6 +177,8 @@ export function initSettingsController() {
   const targetLangSel = byId('api-target-lang');
   const glossaryInput = byId('api-glossary');
   const btnSave = byId('btn-save-translation');
+  const translationSummaryTag = byId('translation-summary-tag');
+  const modeSel = byId('r-mode');
 
   const proxyEnabled = byId('proxy-enabled');
   const proxyProto = byId('proxy-protocol');
@@ -194,13 +196,37 @@ export function initSettingsController() {
     const isApi = backendSel.value === 'openai';
     openaiBox.hidden = !isApi;
     llamaBox.hidden = isApi;
+    syncTranslationSummary();
+  }
+
+  function syncDirtyUi() {
+    const hasDirty = dirtyFields.size > 0;
+    btnSave.classList.toggle('btn-save-dirty', hasDirty);
+    btnSave.textContent = hasDirty ? '保存翻译设置（未保存）' : '保存翻译设置';
+  }
+
+  function syncTranslationSummary() {
+    if (!translationSummaryTag) return;
+    if (modeSel && modeSel.value === 'ja_only') {
+      translationSummaryTag.textContent = '仅日文 · 已跳过';
+      translationSummaryTag.dataset.on = 'off';
+      return;
+    }
+    const engineLabel = backendSel.value === 'openai' ? 'API' : '本地';
+    const langMap = { '简体中文': '简中', '繁體中文': '繁中', English: 'EN' };
+    const langShort = langMap[targetLangSel.value] || targetLangSel.value || '简中';
+    translationSummaryTag.textContent = `${engineLabel} · ${langShort}`;
+    translationSummaryTag.dataset.on = 'on';
   }
 
   function updateProxyUiState() {
     const on = Boolean(proxyEnabled.checked);
-    const hasEndpoint = Boolean(proxyHost.value.trim() && proxyPort.value.trim());
+    const host = proxyHost.value.trim();
+    const port = proxyPort.value.trim();
+    const hasEndpoint = Boolean(host && port);
     proxyTag.dataset.on = on && hasEndpoint ? 'on' : 'off';
-    proxyTag.textContent = on && hasEndpoint ? `${proxyProto.value}://${proxyHost.value.trim()}:${proxyPort.value.trim()}` : '未启用';
+    proxyTag.textContent = on && hasEndpoint ? `${proxyProto.value} :${port}` : '未启用';
+    proxyTag.title = on && hasEndpoint ? `${proxyProto.value}://${host}:${port}` : '未启用网络代理';
     proxyProto.disabled = testingProxy;
     proxyHost.disabled = testingProxy;
     proxyPort.disabled = testingProxy;
@@ -214,12 +240,22 @@ export function initSettingsController() {
   }
 
   for (const el of [backendSel, apiKeyInput, baseUrlInput, modelInput, effortSel, workersInput, targetLangSel, glossaryInput]) {
-    el.addEventListener('input', () => dirtyFields.add(el.id));
-    el.addEventListener('change', () => dirtyFields.add(el.id));
+    const markDirty = () => {
+      dirtyFields.add(el.id);
+      syncDirtyUi();
+    };
+    el.addEventListener('input', markDirty);
+    el.addEventListener('change', markDirty);
   }
 
   backendSel.addEventListener('change', syncBackendVisibility);
-  targetLangSel.addEventListener('change', () => syncSubtitleModeLabels(targetLangSel.value));
+  targetLangSel.addEventListener('change', () => {
+    syncSubtitleModeLabels(targetLangSel.value);
+    syncTranslationSummary();
+  });
+  if (modeSel) {
+    modeSel.addEventListener('change', syncTranslationSummary);
+  }
 
   btnShowKey.addEventListener('click', () => {
     apiKeyInput.type = apiKeyInput.type === 'password' ? 'text' : 'password';
@@ -321,6 +357,7 @@ export function initSettingsController() {
     }
     const { data } = await requestJson('/api/settings', { method: 'POST', body: payload });
     dirtyFields.clear();
+    syncDirtyUi();
     apiKeyInput.value = '';
     applyLoadedSettings(data);
     await refreshModelRequirements(false);
@@ -373,6 +410,8 @@ export function initSettingsController() {
       proxyEnabled.checked = Boolean(data.proxy_enabled);
       updateProxyUiState();
     }
+    syncTranslationSummary();
+    syncDirtyUi();
   }
 
   return {
@@ -381,6 +420,11 @@ export function initSettingsController() {
       const { data } = await requestJson('/api/settings');
       applyLoadedSettings(data);
       void refreshModelRequirements(true);
+    },
+    async flushIfDirty() {
+      if (dirtyFields.size > 0) {
+        await saveTranslationSettings(false);
+      }
     },
     getMaxWorkers() {
       return Math.max(1, Math.min(64, Number(workersInput.value || 4)));

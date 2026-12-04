@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""Build `jav-sub.exe` as a lightweight stdlib console launcher."""
+"""Build `jav-sub.exe` as a lightweight stdlib windowless GUI launcher."""
 
 from pathlib import Path
 
@@ -74,7 +74,7 @@ exe = EXE(
     strip=False,
     upx=False,
     runtime_tmpdir=None,
-    console=True,
+    console=False,
     icon=_icon_path(),
     disable_windowed_traceback=False,
     argv_emulation=False,

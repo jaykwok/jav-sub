@@ -415,3 +415,56 @@ def test_reconcile_seam_segments_repairs_sliced_speech_and_guards_ambiguous_case
         left_sep, right_sep, seam_merged, cut_s=cut, window_start_s=win_lo, window_end_s=win_hi
     )
     assert ok5 is False
+
+
+def test_load_wav_16k_float32_stdlib_mono_stereo_and_resample(tmp_path: Path) -> None:
+    from core.media import load_wav_16k_float32
+
+    # 1. 16 kHz mono PCM16
+    mono_p = tmp_path / "mono16k.wav"
+    mono_samples = np.array([0, 16384, -16384, 32767, -32768], dtype="<i2")
+    with wave.open(str(mono_p), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(mono_samples.tobytes())
+    arr = load_wav_16k_float32(mono_p)
+    assert arr.dtype == np.float32 and arr.shape == (5,)
+    assert arr[1] == pytest.approx(0.5, abs=1e-4)
+    assert arr[2] == pytest.approx(-0.5, abs=1e-4)
+    assert arr[4] == pytest.approx(-1.0, abs=1e-4)
+
+    # 2. 16 kHz stereo PCM16 downmix
+    stereo_p = tmp_path / "stereo16k.wav"
+    stereo_samples = np.array([16384, 0, -16384, 16384], dtype="<i2")
+    with wave.open(str(stereo_p), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(stereo_samples.tobytes())
+    arr_st = load_wav_16k_float32(stereo_p)
+    assert arr_st.shape == (2,)
+    assert arr_st[0] == pytest.approx(0.25, abs=1e-4)
+    assert arr_st[1] == pytest.approx(0.0, abs=1e-4)
+
+    # 3. 8 kHz mono resample fallback to 16 kHz
+    r8_p = tmp_path / "mono8k.wav"
+    t = np.linspace(0.0, 0.5, 4000, endpoint=False)
+    sig = (np.sin(2.0 * math.pi * 440.0 * t) * 16000.0).astype("<i2")
+    with wave.open(str(r8_p), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(8000)
+        wf.writeframes(sig.tobytes())
+    arr_rs = load_wav_16k_float32(r8_p)
+    assert arr_rs.dtype == np.float32 and arr_rs.shape == (8000,)
+    assert float(np.max(np.abs(arr_rs))) <= 1.0
+
+    # 4. Empty WAV
+    empty_p = tmp_path / "empty.wav"
+    with wave.open(str(empty_p), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"")
+    assert load_wav_16k_float32(empty_p).shape == (0,)

@@ -179,6 +179,8 @@ def test_pipeline_runner_end_to_end_and_failed_audio_retention(
     store.prepare_retry(jid, backend="llamacpp", target_lang="简体中文", max_workers=2)
     res_ok = runner.execute_job(jid)
     assert res_ok is not None and res_ok.status == "done" and res_ok.cue_count == 1
+    rec_after, _, _, _ = store.get_job(jid)
+    assert rec_after is not None and isinstance(rec_after["duration_s"], float) and rec_after["duration_s"] >= 0.0
     assert (tmp_path / "sample-a.srt").is_file()
     assert "你好" in (tmp_path / "sample-a.srt").read_text(encoding="utf-8")
     assert not (ws.jobs_tmp_dir / jid).exists()
@@ -251,10 +253,13 @@ def test_local_translator_adapts_sampling_and_budget_on_single_cue_truncation(
 
     monkeypatch.setattr(translator_mod, "call_llamacpp_chat", _fake_llama)
     translator = SubtitleTranslator(ws, gpu=translator_mod.GpuCoordinator())
+    shutdown_calls: list[bool] = []
     monkeypatch.setattr(translator.local_server, "ensure_running", lambda *_a, **_kw: fake_ep)
+    monkeypatch.setattr(translator.local_server, "shutdown", lambda: shutdown_calls.append(True) or True)
 
     out = translator.translate_cues(cues, snap)
     assert out == ["这是一句很长的测试台词。"]
+    assert len(shutdown_calls) == 1
     assert len(seen_calls) == 2
     assert seen_calls[0]["temperature"] == pytest.approx(0.7)
     assert seen_calls[0]["repeat_penalty"] == pytest.approx(1.05)
@@ -262,3 +267,34 @@ def test_local_translator_adapts_sampling_and_budget_on_single_cue_truncation(
     assert seen_calls[1]["repeat_penalty"] > seen_calls[0]["repeat_penalty"]
     assert seen_calls[1]["max_tokens"] > seen_calls[0]["max_tokens"]
     assert seen_calls[1]["max_tokens"] <= 4096 - 256
+
+
+def test_local_translator_unloads_llama_server_even_on_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from llm.local_server import LocalServerEndpoint
+    from llm.vram import LlamaVramPlan
+
+    ws = WorkspacePaths(tmp_path / "local_unload_err_ws")
+    ws.ensure_runtime_dirs()
+    snap = SettingsManager(ws).save({"TRANSLATION_BACKEND": "llamacpp"})
+    cues = [{"id": 0, "text": "テストです。"}]
+
+    fake_ep = LocalServerEndpoint(
+        base_url="http://127.0.0.1:19998",
+        model_path=tmp_path / "fake.gguf",
+        plan=LlamaVramPlan(4096, 1, 4096, 4, 2400, 5500.0),
+    )
+    translator = SubtitleTranslator(ws, gpu=translator_mod.GpuCoordinator())
+    shutdown_calls: list[bool] = []
+    monkeypatch.setattr(translator.local_server, "ensure_running", lambda *_a, **_kw: fake_ep)
+    monkeypatch.setattr(translator.local_server, "shutdown", lambda: shutdown_calls.append(True) or True)
+    monkeypatch.setattr(
+        translator_mod,
+        "call_llamacpp_chat",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+
+    with pytest.raises(RuntimeError, match="boom"):
+        translator.translate_cues(cues, snap)
+    assert len(shutdown_calls) == 1

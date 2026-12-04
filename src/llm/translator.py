@@ -145,28 +145,31 @@ class SubtitleTranslator:
                 cancel_event=cancel_event,
                 timeout_s=float(snapshot.get("LOCAL_BACKEND_WAIT_TIMEOUT_S", 600.0)),
             ):
-                endpoint = self.local_server.ensure_running(
-                    snapshot, cancel_event=cancel_event
-                )
-                self._execute_translation_and_repair(
-                    cues=cues,
-                    source_ctx=source_ctx,
-                    pending_ids=pending_ids,
-                    translations=translations,
-                    cache=cache,
-                    snapshot=snapshot,
-                    glossary_entries=glossary_entries,
-                    is_local=True,
-                    local_base_url=endpoint.base_url,
-                    workers=max(1, endpoint.plan.parallel),
-                    batch_size=int(snapshot.get("LLAMACPP_TRANSLATION_BATCH_SIZE", 32)),
-                    max_source_chars=int(snapshot.get("LLAMACPP_BATCH_MAX_SOURCE_CHARS", 2400)),
-                    focus_radius=endpoint.plan.focus_radius,
-                    focus_context_chars=endpoint.plan.focus_context_chars,
-                    ctx_per_slot=endpoint.plan.ctx_per_slot,
-                    cancel_event=cancel_event,
-                    on_stage=on_stage,
-                )
+                try:
+                    endpoint = self.local_server.ensure_running(
+                        snapshot, cancel_event=cancel_event
+                    )
+                    self._execute_translation_and_repair(
+                        cues=cues,
+                        source_ctx=source_ctx,
+                        pending_ids=pending_ids,
+                        translations=translations,
+                        cache=cache,
+                        snapshot=snapshot,
+                        glossary_entries=glossary_entries,
+                        is_local=True,
+                        local_base_url=endpoint.base_url,
+                        workers=max(1, endpoint.plan.parallel),
+                        batch_size=int(snapshot.get("LLAMACPP_TRANSLATION_BATCH_SIZE", 32)),
+                        max_source_chars=int(snapshot.get("LLAMACPP_BATCH_MAX_SOURCE_CHARS", 2400)),
+                        focus_radius=endpoint.plan.focus_radius,
+                        focus_context_chars=endpoint.plan.focus_context_chars,
+                        ctx_per_slot=endpoint.plan.ctx_per_slot,
+                        cancel_event=cancel_event,
+                        on_stage=on_stage,
+                    )
+                finally:
+                    self.local_server.shutdown()
         else:
             cfg_workers = int(
                 max_workers_override

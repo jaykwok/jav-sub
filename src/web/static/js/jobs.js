@@ -125,6 +125,125 @@ const STATUS_TEXT = {
   export_failed: '导出失败',
 };
 
+let lastSyncedNativeTitle = '';
+
+function formatDuration(sec) {
+  if (sec === null || sec === undefined || Number.isNaN(Number(sec)) || Number(sec) < 0) {
+    return '--';
+  }
+  const s = Number(sec);
+  if (s < 60) return `${s.toFixed(1)}s`;
+  const totalSec = Math.round(s);
+  const mins = Math.floor(totalSec / 60);
+  const remSec = totalSec % 60;
+  if (mins < 60) return `${mins}m ${String(remSec).padStart(2, '0')}s`;
+  const hrs = Math.floor(mins / 60);
+  const remMin = mins % 60;
+  return `${hrs}h ${String(remMin).padStart(2, '0')}m`;
+}
+
+function formatJobMetaLabel(job) {
+  if (job.mode === 'ja_only') return '仅日文';
+  const modeLabel = job.mode === 'bilingual' ? '双语' : (job.target_lang || '译文');
+  const backendLabel = job.backend === 'openai' ? 'API' : '本地';
+  return `${modeLabel} · ${backendLabel}`;
+}
+
+function createJobCardSkeleton(jobId) {
+  const card = document.createElement('div');
+  card.className = 'job-card';
+  card.dataset.jobId = jobId;
+
+  const top = document.createElement('div');
+  top.className = 'job-card-top';
+  const titleWrap = document.createElement('div');
+  titleWrap.className = 'job-title-wrap';
+  const title = document.createElement('div');
+  title.className = 'job-title';
+  const metaTag = document.createElement('span');
+  metaTag.className = 'job-meta-tag';
+  titleWrap.append(title, metaTag);
+
+  const pill = document.createElement('span');
+  pill.className = 'status-pill';
+  top.append(titleWrap, pill);
+
+  const track = document.createElement('div');
+  track.className = 'progress-track';
+  const bar = document.createElement('div');
+  bar.className = 'progress-bar';
+  track.appendChild(bar);
+
+  const bottom = document.createElement('div');
+  bottom.className = 'job-card-bottom';
+  const detail = document.createElement('div');
+  detail.className = 'job-detail';
+  const actions = document.createElement('div');
+  actions.className = 'job-actions';
+  bottom.append(detail, actions);
+
+  card.append(top, track, bottom);
+  card._refs = { title, metaTag, pill, bar, detail, actions };
+  return card;
+}
+
+function populateJobActions(actionsEl, job, onRefreshNeeded) {
+  actionsEl.textContent = '';
+
+  if (job.status === 'done') {
+    const btnPlay = makeBtn('播放', 'btn-secondary', async () => {
+      try {
+        await requestJson('/api/open-video', { method: 'POST', body: { job_id: job.id } });
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    });
+    const btnFolder = makeBtn('打开文件夹', 'btn-secondary', async () => {
+      try {
+        await requestJson('/api/open-folder', { method: 'POST', body: { job_id: job.id } });
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    });
+    actionsEl.append(btnPlay, btnFolder);
+  }
+
+  if (job.status === 'failed' || job.status === 'cancelled' || job.status === 'export_failed') {
+    const retryLabel = job.status === 'export_failed' ? '重试导出' : '重试';
+    const btnRetry = makeBtn(retryLabel, 'btn-secondary', async () => {
+      try {
+        await requestJson(`/api/jobs/${encodeURIComponent(job.id)}/retry`, { method: 'POST' });
+        if (onRefreshNeeded) onRefreshNeeded();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    });
+    actionsEl.appendChild(btnRetry);
+  }
+
+  if (job.status === 'queued' || job.status === 'running') {
+    const btnCancel = makeBtn('取消', 'btn-danger-ghost', async () => {
+      try {
+        await requestJson(`/api/jobs/${encodeURIComponent(job.id)}`, { method: 'DELETE' });
+        if (onRefreshNeeded) onRefreshNeeded();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    });
+    actionsEl.appendChild(btnCancel);
+  } else if (job.status !== 'cancelling') {
+    const btnDel = makeBtn('删除', 'btn-ghost', async () => {
+      try {
+        await requestJson(`/api/jobs/${encodeURIComponent(job.id)}`, { method: 'DELETE' });
+        if (onRefreshNeeded) onRefreshNeeded();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    });
+    actionsEl.appendChild(btnDel);
+  }
+}
+
 export function renderJobsView(state, onRefreshNeeded) {
   const listEl = byId('job-list');
   const emptyEl = byId('empty-state');
@@ -138,112 +257,104 @@ export function renderJobsView(state, onRefreshNeeded) {
 
   emptyEl.hidden = jobs.length > 0;
   headerEl.hidden = jobs.length === 0;
+  const activeJobs = jobs.filter((j) => ['queued', 'running', 'cancelling'].includes(j.status));
   if (summaryEl) {
-    const activeCount = jobs.filter((j) => ['queued', 'running', 'cancelling'].includes(j.status)).length;
-    summaryEl.textContent = activeCount > 0 ? `${activeCount} 项进行中 · 共 ${jobs.length} 项` : `共 ${jobs.length} 项`;
+    summaryEl.textContent = activeJobs.length > 0 ? `${activeJobs.length} 项进行中 · 共 ${jobs.length} 项` : `共 ${jobs.length} 项`;
   }
 
-  listEl.textContent = '';
-  for (const job of jobs) {
-    const card = document.createElement('div');
-    card.className = 'job-card';
-    card.dataset.jobId = job.id;
+  // Reflect active progress in window title (and native pywebview window title when available).
+  if (typeof document !== 'undefined') {
+    let nextTitle = 'jav-sub';
+    const running = activeJobs.find((j) => j.status === 'running');
+    if (running) {
+      const rPct = Math.round(Math.max(0, Math.min(100, Number(running.progress || 0))));
+      nextTitle = `(${rPct}% · ${activeJobs.length}/${jobs.length}) jav-sub`;
+    } else if (activeJobs.length > 0) {
+      nextTitle = `(${activeJobs.length} 待处理) jav-sub`;
+    }
+    if (document.title !== nextTitle) {
+      document.title = nextTitle;
+    }
+    if (
+      lastSyncedNativeTitle !== nextTitle &&
+      typeof window !== 'undefined' &&
+      window.pywebview?.api?.set_title
+    ) {
+      try {
+        const res = window.pywebview.api.set_title(nextTitle);
+        lastSyncedNativeTitle = nextTitle;
+        if (res && typeof res.catch === 'function') {
+          res.catch(() => {
+            if (lastSyncedNativeTitle === nextTitle) lastSyncedNativeTitle = '';
+          });
+        }
+      } catch {
+        // Non-blocking native title sync
+      }
+    }
+  }
 
-    const top = document.createElement('div');
-    top.className = 'job-card-top';
-    const title = document.createElement('div');
-    title.className = 'job-title';
-    title.title = job.video_path || job.video_name;
+  // Index existing card DOM nodes by jobId for in-place patching (preserves progress transitions & clicks).
+  const existingCards = new Map();
+  for (const child of Array.from(listEl.children)) {
+    const jid = child.dataset && child.dataset.jobId;
+    if (jid) existingCards.set(jid, child);
+  }
+  const keepIds = new Set(jobs.map((j) => j.id));
+  for (const [jid, node] of existingCards.entries()) {
+    if (!keepIds.has(jid)) {
+      node.remove();
+      existingCards.delete(jid);
+    }
+  }
+
+  for (let i = 0; i < jobs.length; i += 1) {
+    const job = jobs[i];
+    let card = existingCards.get(job.id);
+    if (!card || !card._refs) {
+      card = createJobCardSkeleton(job.id);
+      existingCards.set(job.id, card);
+    }
+    const { title, metaTag, pill, bar, detail, actions } = card._refs;
+
+    title.title = job.video_path || job.video_name || '';
     title.textContent = job.video_name || job.id;
+    metaTag.textContent = formatJobMetaLabel(job);
 
-    const pill = document.createElement('span');
     pill.className = `status-pill ${job.status}`;
     pill.textContent = STATUS_TEXT[job.status] || job.status;
-    top.append(title, pill);
 
-    const track = document.createElement('div');
-    track.className = 'progress-track';
-    const bar = document.createElement('div');
-    bar.className = `progress-bar ${job.status === 'done' ? 'done' : job.status === 'failed' ? 'failed' : ''}`;
     const pct = job.status === 'done' ? 100 : Math.max(0, Math.min(100, Number(job.progress || 0)));
-    bar.style.width = `${pct}%`;
-    track.appendChild(bar);
+    const isIndeterminate = job.status === 'cancelling' || (job.status === 'running' && pct < 2);
+    const barTone = job.status === 'done' ? 'done' : job.status === 'failed' ? 'failed' : '';
+    bar.className = `progress-bar ${barTone}${isIndeterminate ? ' is-indeterminate' : ''}`.trim();
+    bar.style.width = isIndeterminate ? '100%' : `${pct}%`;
 
-    const bottom = document.createElement('div');
-    bottom.className = 'job-card-bottom';
-    const detail = document.createElement('div');
-    detail.className = 'job-detail';
-    if (job.status === 'failed' || job.status === 'export_failed') {
-      detail.classList.add('error-text');
+    const isError = job.status === 'failed' || job.status === 'export_failed';
+    detail.classList.toggle('error-text', isError);
+    if (isError) {
       detail.textContent = job.error || '处理失败';
     } else if (job.status === 'done') {
       const cues = job.subtitle_cue_count !== null && job.subtitle_cue_count !== undefined ? ` · 共 ${job.subtitle_cue_count} 条字幕` : '';
-      detail.textContent = `已完成${cues}`;
+      detail.textContent = `已完成${cues} · 耗时 ${formatDuration(job.duration_s)}`;
     } else if (job.status === 'cancelling') {
       detail.textContent = '正在安全停止当前阶段...';
+    } else if (job.status === 'running' && pct > 0) {
+      const label = job.stage_label || STATUS_TEXT[job.status] || '';
+      detail.textContent = `${label} · ${Math.round(pct)}%`;
     } else {
       detail.textContent = job.stage_label || STATUS_TEXT[job.status] || '';
     }
 
-    const actions = document.createElement('div');
-    actions.className = 'job-actions';
-
-    if (job.status === 'done') {
-      const btnPlay = makeBtn('播放', 'btn-secondary', async () => {
-        try {
-          await requestJson('/api/open-video', { method: 'POST', body: { job_id: job.id } });
-        } catch (err) {
-          showToast(err.message, 'error');
-        }
-      });
-      const btnFolder = makeBtn('打开文件夹', 'btn-secondary', async () => {
-        try {
-          await requestJson('/api/open-folder', { method: 'POST', body: { job_id: job.id } });
-        } catch (err) {
-          showToast(err.message, 'error');
-        }
-      });
-      actions.append(btnPlay, btnFolder);
+    if (card.dataset.renderedStatus !== job.status) {
+      populateJobActions(actions, job, onRefreshNeeded);
+      card.dataset.renderedStatus = job.status;
     }
 
-    if (job.status === 'failed' || job.status === 'cancelled' || job.status === 'export_failed') {
-      const retryLabel = job.status === 'export_failed' ? '重试导出' : '重试';
-      const btnRetry = makeBtn(retryLabel, 'btn-secondary', async () => {
-        try {
-          await requestJson(`/api/jobs/${encodeURIComponent(job.id)}/retry`, { method: 'POST' });
-          if (onRefreshNeeded) onRefreshNeeded();
-        } catch (err) {
-          showToast(err.message, 'error');
-        }
-      });
-      actions.appendChild(btnRetry);
+    const currentAtIdx = listEl.children[i];
+    if (currentAtIdx !== card) {
+      listEl.insertBefore(card, currentAtIdx || null);
     }
-
-    if (job.status === 'queued' || job.status === 'running') {
-      const btnCancel = makeBtn('取消', 'btn-danger-ghost', async () => {
-        try {
-          await requestJson(`/api/jobs/${encodeURIComponent(job.id)}`, { method: 'DELETE' });
-          if (onRefreshNeeded) onRefreshNeeded();
-        } catch (err) {
-          showToast(err.message, 'error');
-        }
-      });
-      actions.appendChild(btnCancel);
-    } else if (job.status !== 'cancelling') {
-      const btnDel = makeBtn('删除', 'btn-ghost', async () => {
-        try {
-          await requestJson(`/api/jobs/${encodeURIComponent(job.id)}`, { method: 'DELETE' });
-          if (onRefreshNeeded) onRefreshNeeded();
-        } catch (err) {
-          showToast(err.message, 'error');
-        }
-      });
-      actions.appendChild(btnDel);
-    }
-
-    bottom.append(detail, actions);
-    card.append(top, track, bottom);
-    listEl.appendChild(card);
   }
 }
 

@@ -1,50 +1,51 @@
-# Windows Release Packaging
+# Windows 发布包构建说明
 
-`jav-sub` ships as a lightweight Windows x64 ZIP archive (`jav-sub-windows-x64.zip`, ~100 MB) built from `packaging/build_setup.ps1`.
+`jav-sub` 通过 `packaging/build_setup.ps1` 构建轻量级 Windows x64 ZIP 发布包（`jav-sub-windows-x64.zip`，约 100 MB）。
 
-## CI and Release Gate
+## CI 与发版检查
 
-The `Windows checks` GitHub Actions workflow runs on every push to `main`, pull request, and manual trigger. It installs locked dependencies (`uv sync --locked`), verifies the MOSS GGML C struct ABI and absence of heavy ML frameworks, runs `ruff` and Node/PowerShell checks, smoke-builds `jav-sub.exe`, and executes the regression suite.
+GitHub Actions 的 `Windows checks` 工作流在每次推送 `main`、提交 PR 或手动触发时运行，依次检查锁定依赖（`uv sync --locked`）、MOSS GGML C 结构体 ABI、`ruff`、前端 JS 与 PowerShell 语法、`jav-sub.exe` 冒烟构建以及回归测试。
 
-Before publishing a release, ensure `Windows checks` passes on the exact source commit, then build from a clean working tree (`-RequireClean`) so `release-manifest.json` records `dirty: false` and `commit == HEAD`.
+正式发版前，需先确认对应提交的 `Windows checks` 全部通过，再在干净工作区下使用 `-RequireClean` 构建，确保 `release-manifest.json` 中的 `dirty` 为 `false` 且 `commit` 与 `HEAD` 一致。
 
-## Building the Release Archive
+## 构建发布包
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File packaging/build_setup.ps1 -Clean -RequireClean
 ```
 
-Outputs a verified release generation under `dist/release-assets/release-<timestamp>-<id>/`:
+构建产物输出在 `dist/release-assets/release-<时间戳>-<编号>/` 目录下，包含 3 个文件：
 
 - `jav-sub-windows-x64.zip`
 - `jav-sub-windows-x64.zip.sha256`
 - `release-manifest.json`
 
-### Payload Layout
+### 压缩包目录结构
 
-Inside `jav-sub-windows-x64.zip`, the top-level `jav-sub/` folder contains:
+`jav-sub-windows-x64.zip` 解压后顶层为 `jav-sub/`，包含：
 
-- `jav-sub.exe`: pure-stdlib bootstrapper and launcher compiled via `packaging/jav-sub-setup.spec`
-- `bin/`: bundled `ffmpeg.exe` and `ffprobe.exe` (static or shared build)
-- `launcher.py`, `pyproject.toml`, `uv.lock`, `src/`: application source and locked dependency manifest
-- `README.txt`: plain-text quickstart (`packaging/setup-readme.txt`)
-- `release-files.json`: complete payload file index used during upgrades to move retired source files into `tmp/upgrade-leftovers/`
+- `jav-sub.exe`：由 `packaging/jav-sub-setup.spec` 编译的纯标准库无黑窗 GUI 启动器与升级器（首次安装或出错时按需弹出控制台）
+- `jav-sub-cli.cmd`：命令行与双击自检抢救入口（`--doctor`、`--update`、`run` 等）
+- `bin/`：随包内置的 `ffmpeg.exe` 与 `ffprobe.exe`（及配套 DLL）
+- `launcher.py`、`pyproject.toml`、`uv.lock`、`src/`：应用源码与锁定依赖清单
+- `README.txt`：随包附带的使用说明（来自 `packaging/setup-readme.txt`）
+- `release-files.json`：发版文件索引，升级时用于将旧版废弃程序文件移至 `tmp/upgrade-leftovers/`
 
-Python (~120 MB locked `.venv`, no PyTorch), the pinned Windows x64 CUDA `llama.cpp` runtime (`models/runtime/llama-cpp/`, `v1.1.0` / `b12774` + `cudart`), and the GGUF weights (`MOSS-Transcribe-Diarize-JA-NSFW-BF16` and `Hy-MT3-7B-Q4_K_M`) are downloaded on demand on the user's machine and preserved across upgrades.
+Python 运行环境（约 75 MB 锁定 `.venv`）、Windows x64 CUDA `llama.cpp` 运行库（`models/runtime/llama-cpp/`，`b12774` + `cudart`）及 GGUF 模型权重（`MOSS-Transcribe-Diarize-JA-NSFW-BF16`、`Hy-MT3-7B-Q4_K_M`）均在用户本机按需下载，并在升级时自动保留。
 
-### Build Parameters
+### 常用构建参数
 
-- `-Clean`: clean PyInstaller analysis cache before building
-- `-RequireClean`: fail if `git status --porcelain` is non-empty
-- `-SkipArchive`: assemble and verify `dist/setup-payload/jav-sub` without creating the `.zip`
-- `-BundleUv`: optionally include `uv.exe` inside the payload
-- `-FfmpegExe` / `-FfprobeExe`: explicit binary paths when multiple FFmpeg installations exist
+- `-Clean`：构建前清理 PyInstaller 分析缓存
+- `-RequireClean`：工作区存在未提交改动时中止构建
+- `-SkipArchive`：仅组装并校验 `dist/setup-payload/jav-sub`，不生成 ZIP
+- `-BundleUv`：将 `uv.exe` 一并打入发布包
+- `-FfmpegExe` / `-FfprobeExe`：当本机存在多个 FFmpeg 时显式指定可执行文件路径
 
-Keep `packaging/build_setup.ps1` strictly ASCII-only for Windows PowerShell 5.1 compatibility.
+> 为兼容 Windows PowerShell 5.1，`packaging/build_setup.ps1` 须保持纯 ASCII 字符。
 
-## Verifying an Extracted Payload
+## 校验已解压目录
 
 ```powershell
 $env:PYTHONIOENCODING = "utf-8"
-uv run --no-sync python packaging/record_release_manifest.py --dist dist/setup-payload/jav-sub --verify dist/release-assets/release-<timestamp>-<id>/release-manifest.json
+uv run --no-sync python packaging/record_release_manifest.py --dist dist/setup-payload/jav-sub --verify dist/release-assets/release-<时间戳>-<编号>/release-manifest.json
 ```

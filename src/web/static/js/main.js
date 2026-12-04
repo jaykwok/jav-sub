@@ -34,13 +34,42 @@ function renderPendingQueue() {
   box.hidden = false;
   countEl.textContent = `待提交 ${pendingVideoPaths.length} 个视频`;
   listEl.textContent = '';
-  for (const p of pendingVideoPaths) {
+  pendingVideoPaths.forEach((p, idx) => {
     const li = document.createElement('li');
-    const name = p.split(/[\\/]/).pop() || p;
-    li.textContent = name;
+    li.className = 'pending-item';
     li.title = p;
+
+    const parts = p.split(/[\\/]/).filter(Boolean);
+    const name = parts.pop() || p;
+    const parent = parts.pop() || '';
+
+    const textWrap = document.createElement('span');
+    textWrap.className = 'pending-name-wrap';
+    const nameEl = document.createElement('span');
+    nameEl.className = 'pending-name';
+    nameEl.textContent = name;
+    textWrap.appendChild(nameEl);
+    if (parent) {
+      const parentEl = document.createElement('span');
+      parentEl.className = 'pending-parent';
+      parentEl.textContent = parent;
+      textWrap.appendChild(parentEl);
+    }
+
+    const rmBtn = document.createElement('button');
+    rmBtn.type = 'button';
+    rmBtn.className = 'pending-remove-btn';
+    rmBtn.title = `移除 ${name}`;
+    rmBtn.setAttribute('aria-label', `移除 ${name}`);
+    rmBtn.textContent = '×';
+    rmBtn.addEventListener('click', () => {
+      pendingVideoPaths.splice(idx, 1);
+      renderPendingQueue();
+    });
+
+    li.append(textWrap, rmBtn);
     listEl.appendChild(li);
-  }
+  });
 }
 
 function addVideoPaths(paths) {
@@ -78,6 +107,7 @@ async function fetchFullJobsSnapshot() {
 function initFilePickerAndSubmit(settingsCtrl) {
   const dropZone = byId('drop-zone');
   const btnFolder = byId('btn-add-folder');
+  const btnBrowseOutDir = byId('btn-browse-output-dir');
   const btnClearPending = byId('btn-clear-pending');
   const btnSubmit = byId('btn-submit');
   const modeSel = byId('r-mode');
@@ -89,6 +119,25 @@ function initFilePickerAndSubmit(settingsCtrl) {
     dropZone.classList.toggle('picking', busy);
     dropZone.setAttribute('aria-busy', busy ? 'true' : 'false');
     btnFolder.disabled = busy;
+    if (btnBrowseOutDir) btnBrowseOutDir.disabled = busy;
+  };
+
+  window.__javSubHandleNativeDrop = async (rawPaths) => {
+    dropZone.classList.remove('dragover');
+    if (!Array.isArray(rawPaths) || !rawPaths.length) return;
+    try {
+      const { data } = await requestJson('/api/resolve-dropped', {
+        method: 'POST',
+        body: { paths: rawPaths },
+      });
+      if (!(data.paths || []).length) {
+        showToast('拖入的内容中没有支持的视频文件', 'info');
+      } else {
+        addVideoPaths(data.paths);
+      }
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
   };
 
   dropZone.addEventListener('click', async () => {
@@ -114,6 +163,10 @@ function initFilePickerAndSubmit(settingsCtrl) {
   dropZone.addEventListener('drop', (ev) => {
     ev.preventDefault();
     dropZone.classList.remove('dragover');
+    if (window.pywebview) {
+      // Desktop WebView2 handles file/folder paths via pywebview DOM drop hook.
+      return;
+    }
     const files = Array.from(ev.dataTransfer?.files || []);
     const paths = files.map((f) => f.path || '').filter(Boolean);
     if (!paths.length) {
@@ -122,6 +175,24 @@ function initFilePickerAndSubmit(settingsCtrl) {
     }
     addVideoPaths(paths);
   });
+
+  if (btnBrowseOutDir) {
+    btnBrowseOutDir.addEventListener('click', async () => {
+      if (picking) return;
+      setPicking(true);
+      try {
+        const { data } = await requestJson('/api/pick-output-dir', { method: 'POST' });
+        if (data && data.path) {
+          outDirInput.value = data.path;
+          saveFormPreferences();
+        }
+      } catch (err) {
+        showToast(err.message, 'error');
+      } finally {
+        setPicking(false);
+      }
+    });
+  }
 
   btnFolder.addEventListener('click', async () => {
     if (picking) return;
@@ -166,6 +237,7 @@ function initFilePickerAndSubmit(settingsCtrl) {
     btnSubmit.disabled = true;
     saveFormPreferences();
     try {
+      await settingsCtrl.flushIfDirty();
       await requestJson('/api/jobs', {
         method: 'POST',
         body: {

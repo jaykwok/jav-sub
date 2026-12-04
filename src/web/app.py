@@ -36,8 +36,10 @@ from web.runtime import WebRuntime
 from web.security import (
     LocalOriginSecurityMiddleware,
     open_video_with_subtitle,
+    pick_native_directory,
     pick_native_folder,
     pick_native_videos,
+    resolve_dropped_video_paths,
     reveal_in_folder,
 )
 
@@ -73,6 +75,10 @@ class ProxyTestBody(BaseModel):
 
 class JobActionBody(BaseModel):
     job_id: str
+
+
+class DroppedPathsBody(BaseModel):
+    paths: list[str] = Field(default_factory=list)
 
 
 class AutoUpdateBody(BaseModel):
@@ -426,6 +432,16 @@ def create_app(
     @app.post("/api/pick-folder")
     async def api_pick_folder() -> dict[str, Any]:
         paths_list = await asyncio.to_thread(pick_native_folder)
+        return {"paths": paths_list}
+
+    @app.post("/api/pick-output-dir")
+    async def api_pick_output_dir() -> dict[str, Any]:
+        selected = await asyncio.to_thread(pick_native_directory, "选择字幕保存目录")
+        return {"path": selected}
+
+    @app.post("/api/resolve-dropped")
+    async def api_resolve_dropped(body: DroppedPathsBody) -> dict[str, Any]:
+        paths_list = await asyncio.to_thread(resolve_dropped_video_paths, body.paths)
         return {"paths": paths_list}
 
     @app.post("/api/open-video")

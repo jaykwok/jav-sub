@@ -113,6 +113,7 @@ class JobStore:
                     done_units INTEGER NOT NULL DEFAULT 0,
                     total_units INTEGER NOT NULL DEFAULT 0,
                     subtitle_cue_count INTEGER,
+                    duration_s REAL,
                     error_code TEXT NOT NULL DEFAULT '',
                     error_message TEXT NOT NULL DEFAULT '',
                     generation_dir TEXT NOT NULL DEFAULT '',
@@ -131,6 +132,16 @@ class JobStore:
                 );
                 """
             )
+            cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(jobs)").fetchall()
+            }
+            if "duration_s" not in cols:
+                try:
+                    self._conn.execute("ALTER TABLE jobs ADD COLUMN duration_s REAL")
+                except sqlite3.OperationalError as exc:
+                    if "duplicate column" not in str(exc).lower():
+                        raise
             row = self._conn.execute(
                 "SELECT int_val FROM meta WHERE key = 'revision'"
             ).fetchone()
@@ -584,6 +595,7 @@ class JobStore:
         *,
         status: str,
         subtitle_cue_count: int | None = None,
+        duration_s: float | None = None,
         generation_dir: str = "",
         error_code: str = "",
         error_message: str = "",
@@ -611,6 +623,7 @@ class JobStore:
                     UPDATE jobs
                        SET status = ?, stage = ?, stage_label = ?, progress_pct = ?,
                            subtitle_cue_count = COALESCE(?, subtitle_cue_count),
+                           duration_s = COALESCE(?, duration_s),
                            generation_dir = CASE WHEN ? != '' THEN ? ELSE generation_dir END,
                            error_code = ?, error_message = ?,
                            updated_at = ?, revision = ?
@@ -622,6 +635,7 @@ class JobStore:
                         label_map.get(status, status),
                         pct,
                         subtitle_cue_count,
+                        round(float(duration_s), 2) if duration_s is not None else None,
                         generation_dir,
                         generation_dir,
                         error_code,
@@ -692,6 +706,7 @@ class JobStore:
                            stage_label = '排队等待中',
                            progress_pct = CASE WHEN status = 'export_failed' THEN 96.0 ELSE 0.0 END,
                            done_units = 0, total_units = 0,
+                           duration_s = NULL,
                            backend = ?, target_lang = ?, max_workers = ?,
                            output_srt_path = ?, output_srt_norm = ?,
                            error_code = '', error_message = '',
@@ -803,6 +818,11 @@ class JobStore:
             "done_units": int(row["done_units"]),
             "total_units": int(row["total_units"]),
             "subtitle_cue_count": row["subtitle_cue_count"],
+            "duration_s": (
+                round(float(row["duration_s"]), 2)
+                if row["duration_s"] is not None
+                else None
+            ),
             "error_code": str(row["error_code"]),
             "error": str(row["error_message"]),
             "generation_dir": str(row["generation_dir"]),
