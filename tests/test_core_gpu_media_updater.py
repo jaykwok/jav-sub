@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -401,3 +402,367 @@ def test_asr_model_updater_paired_manifest_opt_in_dismiss_and_hf_precedence(
     assert st_custom["is_custom"] is True
     assert st_custom["update_available"] is False
     assert st_custom["show_sidebar_notice"] is False
+
+
+def _make_mock_release_fixture(
+    *,
+    version: str = "1.2.0",
+    bin_bytes: bytes = b"ffmpeg-v1-shared-dll",
+    light_override_files: dict[str, bytes] | None = None,
+    light_status: int = 200,
+    corrupt_light_sha: bool = False,
+    include_light_asset: bool = True,
+) -> tuple[Any, str, list[str]]:
+    import http.server
+    import io
+    import socket
+    import threading
+    import zipfile
+
+    from core.updater import (
+        UPDATE_ARCHIVE_NAME,
+        UPDATE_LIGHT_ARCHIVE_NAME,
+        UPDATE_LIGHT_SHA256_NAME,
+        UPDATE_SHA256_NAME,
+    )
+
+    files: dict[str, bytes] = {
+        "jav-sub.exe": f"exe-{version}".encode("utf-8"),
+        "launcher.py": f"# launcher {version}\n".encode("utf-8"),
+        "pyproject.toml": f'[project]\nname = "jav-sub"\nversion = "{version}"\n'.encode("utf-8"),
+        "uv.lock": b"version = 1\n",
+        "src/core/paths.py": f"# paths {version}\n".encode("utf-8"),
+        "bin/ffmpeg.exe": bin_bytes,
+    }
+    files[RELEASE_INDEX_NAME] = json.dumps(
+        {"schema": RELEASE_INDEX_SCHEMA, "files": sorted([*files.keys(), RELEASE_INDEX_NAME])}
+    ).encode("utf-8")
+
+    manifest_bytes = json.dumps(
+        {
+            "schema": RELEASE_MANIFEST_SCHEMA,
+            "git": {"commit": "1234567890abcdef", "dirty": False},
+            "dist_root": "jav-sub",
+            "files": [
+                {
+                    "path": rel,
+                    "root": "dist",
+                    "category": "binary" if rel.endswith(".exe") else "payload",
+                    "bytes": len(raw),
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                }
+                for rel, raw in sorted(files.items())
+            ],
+        }
+    ).encode("utf-8")
+
+    def _zip_dict(mapping: dict[str, bytes]) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for rel, raw in sorted(mapping.items()):
+                zf.writestr(f"jav-sub/{rel}", raw)
+        return buf.getvalue()
+
+    full_zip = _zip_dict(files)
+    full_sha = hashlib.sha256(full_zip).hexdigest()
+
+    light_map = (
+        light_override_files
+        if light_override_files is not None
+        else {k: v for k, v in files.items() if not k.startswith("bin/")}
+    )
+    light_zip = _zip_dict(light_map)
+    light_sha = ("0" * 64) if corrupt_light_sha else hashlib.sha256(light_zip).hexdigest()
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = int(s.getsockname()[1])
+    base = f"http://127.0.0.1:{port}"
+
+    assets: list[dict[str, Any]] = [
+        {
+            "name": UPDATE_ARCHIVE_NAME,
+            "browser_download_url": f"{base}/{UPDATE_ARCHIVE_NAME}",
+            "digest": f"sha256:{full_sha}",
+        },
+        {
+            "name": UPDATE_SHA256_NAME,
+            "browser_download_url": f"{base}/{UPDATE_SHA256_NAME}",
+        },
+        {
+            "name": UPDATE_MANIFEST_NAME,
+            "browser_download_url": f"{base}/{UPDATE_MANIFEST_NAME}",
+        },
+    ]
+    if include_light_asset:
+        assets.extend(
+            [
+                {
+                    "name": UPDATE_LIGHT_ARCHIVE_NAME,
+                    "browser_download_url": f"{base}/{UPDATE_LIGHT_ARCHIVE_NAME}",
+                    "digest": f"sha256:{light_sha}",
+                },
+                {
+                    "name": UPDATE_LIGHT_SHA256_NAME,
+                    "browser_download_url": f"{base}/{UPDATE_LIGHT_SHA256_NAME}",
+                },
+            ]
+        )
+
+    rel_json = json.dumps(
+        {
+            "tag_name": f"v{version}",
+            "draft": False,
+            "prerelease": False,
+            "html_url": f"{base}/release",
+            "body": f"v{version}",
+            "assets": assets,
+        }
+    ).encode("utf-8")
+
+    routes: dict[str, tuple[int, str, bytes]] = {
+        "/latest": (200, "application/json", rel_json),
+        f"/{UPDATE_ARCHIVE_NAME}": (200, "application/zip", full_zip),
+        f"/{UPDATE_SHA256_NAME}": (200, "text/plain", f"{full_sha}  {UPDATE_ARCHIVE_NAME}\n".encode("ascii")),
+        f"/{UPDATE_LIGHT_ARCHIVE_NAME}": (
+            light_status,
+            "application/zip" if light_status == 200 else "text/plain",
+            light_zip if light_status == 200 else b"missing",
+        ),
+        f"/{UPDATE_LIGHT_SHA256_NAME}": (
+            200,
+            "text/plain",
+            f"{light_sha}  {UPDATE_LIGHT_ARCHIVE_NAME}\n".encode("ascii"),
+        ),
+        f"/{UPDATE_MANIFEST_NAME}": (200, "application/json", manifest_bytes),
+    }
+    requested: list[str] = []
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            requested.append(self.path)
+            hit = routes.get(self.path)
+            if not hit:
+                self.send_response(404)
+                self.end_headers()
+                return
+            code, ctype, body = hit
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, _fmt: str, *_a: Any) -> None:
+            return
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), _Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return (srv, f"{base}/latest", requested)
+
+
+def _seed_install(root: Path, *, bin_bytes: bytes | None = b"ffmpeg-v1-shared-dll") -> WorkspacePaths:
+    ws = WorkspacePaths(root)
+    ws.ensure_runtime_dirs()
+    (ws.root / "pyproject.toml").write_text('[project]\nname = "jav-sub"\nversion = "1.1.0"\n', encoding="utf-8")
+    (ws.root / "jav-sub.exe").write_bytes(b"exe-1.1.0")
+    (ws.root / "launcher.py").write_text("# old\n", encoding="utf-8")
+    (ws.root / "src" / "core").mkdir(parents=True, exist_ok=True)
+    (ws.root / "src" / "core" / "paths.py").write_text("# old\n", encoding="utf-8")
+    (ws.root / "src" / "dead.py").write_text("# obsolete\n", encoding="utf-8")
+    if bin_bytes is not None:
+        (ws.root / "bin").mkdir(parents=True, exist_ok=True)
+        (ws.root / "bin" / "ffmpeg.exe").write_bytes(bin_bytes)
+    return ws
+
+
+def test_lightweight_update_web_and_cli_paths_and_fallbacks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import time
+
+    from core.updater import UPDATE_ARCHIVE_NAME, UPDATE_LIGHT_ARCHIVE_NAME, UpdateManager
+
+    def _run_web_upgrade(ws: WorkspacePaths, api_url: str) -> dict[str, Any]:
+        mgr = UpdateManager(paths=ws, release_api_url=api_url)
+        st = mgr.check_for_updates()
+        assert st["update_available"] is True
+        mgr.start_upgrade()
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            cur = mgr.status()
+            if cur["state"] in ("ready", "error", "available"):
+                return cur
+            time.sleep(0.03)
+        raise AssertionError(f"UpdateManager timed out: {mgr.status()}")
+
+    # 1. Web UI happy path: matching bin/ uses jav-sub-update.zip only (no full zip fetch)
+    #    and preserves local bin/ffmpeg.exe after hardlinked staging cleanup.
+    srv, url, reqs = _make_mock_release_fixture()
+    try:
+        ws = _seed_install(tmp_path / "w_ok")
+        st = _run_web_upgrade(ws, url)
+        assert st["state"] == "ready", st
+        assert f"/{UPDATE_LIGHT_ARCHIVE_NAME}" in reqs
+        assert f"/{UPDATE_ARCHIVE_NAME}" not in reqs
+        assert bootstrap.apply_pending_update_if_present(ws.root) == "applied"
+        assert (ws.root / "bin" / "ffmpeg.exe").read_bytes() == b"ffmpeg-v1-shared-dll"
+        assert (ws.root / "src" / "core" / "paths.py").read_text(encoding="utf-8") == "# paths 1.2.0\n"
+        assert (ws.root / "jav-sub.exe").read_bytes() == b"exe-1.2.0"
+        assert not (ws.root / "src" / "dead.py").exists()
+    finally:
+        srv.shutdown()
+
+    # 2. Web UI: changed bin/ skips light archive and downloads full archive directly.
+    srv, url, reqs = _make_mock_release_fixture(bin_bytes=b"ffmpeg-v2-upgraded")
+    try:
+        ws = _seed_install(tmp_path / "w_bin_diff", bin_bytes=b"ffmpeg-v1-old")
+        st = _run_web_upgrade(ws, url)
+        assert st["state"] == "ready", st
+        assert f"/{UPDATE_LIGHT_ARCHIVE_NAME}" not in reqs
+        assert f"/{UPDATE_ARCHIVE_NAME}" in reqs
+        assert bootstrap.apply_pending_update_if_present(ws.root) == "applied"
+        assert (ws.root / "bin" / "ffmpeg.exe").read_bytes() == b"ffmpeg-v2-upgraded"
+    finally:
+        srv.shutdown()
+
+    # 3. Web UI: HTTP 404 on light archive falls back to full archive.
+    srv, url, reqs = _make_mock_release_fixture(light_status=404)
+    try:
+        ws = _seed_install(tmp_path / "w_404")
+        st = _run_web_upgrade(ws, url)
+        assert st["state"] == "ready", st
+        assert f"/{UPDATE_LIGHT_ARCHIVE_NAME}" in reqs
+        assert f"/{UPDATE_ARCHIVE_NAME}" in reqs
+    finally:
+        srv.shutdown()
+
+    # 4. Web UI: light archive missing a manifest-declared file falls back to full archive.
+    srv, url, reqs = _make_mock_release_fixture(
+        light_override_files={"launcher.py": b"# incomplete\n"}
+    )
+    try:
+        ws = _seed_install(tmp_path / "w_mismatch")
+        st = _run_web_upgrade(ws, url)
+        assert st["state"] == "ready", st
+        assert f"/{UPDATE_LIGHT_ARCHIVE_NAME}" in reqs
+        assert f"/{UPDATE_ARCHIVE_NAME}" in reqs
+    finally:
+        srv.shutdown()
+
+    # 5. Web UI: light archive SHA-256 mismatch aborts WITHOUT downloading full archive.
+    srv, url, reqs = _make_mock_release_fixture(corrupt_light_sha=True)
+    try:
+        ws = _seed_install(tmp_path / "w_bad_sha")
+        st = _run_web_upgrade(ws, url)
+        assert st["state"] == "error"
+        assert "SHA-256" in st["message"]
+        assert f"/{UPDATE_LIGHT_ARCHIVE_NAME}" in reqs
+        assert f"/{UPDATE_ARCHIVE_NAME}" not in reqs
+    finally:
+        srv.shutdown()
+
+    # 6. CLI `--update` parity: happy light path, 404 fallback, mismatch fallback, and SHA-256 abort.
+    srv, url, reqs = _make_mock_release_fixture()
+    try:
+        ws = _seed_install(tmp_path / "c_ok")
+        monkeypatch.setattr(bootstrap, "GITHUB_LATEST_RELEASE_URL", url)
+        assert bootstrap.run_cli_online_update(ws.root, yes=True) == 0
+        assert f"/{UPDATE_LIGHT_ARCHIVE_NAME}" in reqs
+        assert f"/{UPDATE_ARCHIVE_NAME}" not in reqs
+        assert (ws.root / "bin" / "ffmpeg.exe").read_bytes() == b"ffmpeg-v1-shared-dll"
+        assert (ws.root / "src" / "core" / "paths.py").read_text(encoding="utf-8") == "# paths 1.2.0\n"
+    finally:
+        srv.shutdown()
+
+    srv, url, reqs = _make_mock_release_fixture(light_status=404)
+    try:
+        ws = _seed_install(tmp_path / "c_404")
+        monkeypatch.setattr(bootstrap, "GITHUB_LATEST_RELEASE_URL", url)
+        assert bootstrap.run_cli_online_update(ws.root, yes=True) == 0
+        assert f"/{UPDATE_LIGHT_ARCHIVE_NAME}" in reqs
+        assert f"/{UPDATE_ARCHIVE_NAME}" in reqs
+    finally:
+        srv.shutdown()
+
+    srv, url, reqs = _make_mock_release_fixture(
+        light_override_files={"launcher.py": b"# incomplete\n"}
+    )
+    try:
+        ws = _seed_install(tmp_path / "c_mismatch")
+        monkeypatch.setattr(bootstrap, "GITHUB_LATEST_RELEASE_URL", url)
+        assert bootstrap.run_cli_online_update(ws.root, yes=True) == 0
+        assert f"/{UPDATE_LIGHT_ARCHIVE_NAME}" in reqs
+        assert f"/{UPDATE_ARCHIVE_NAME}" in reqs
+    finally:
+        srv.shutdown()
+
+    srv, url, reqs = _make_mock_release_fixture(corrupt_light_sha=True)
+    try:
+        ws = _seed_install(tmp_path / "c_bad_sha")
+        monkeypatch.setattr(bootstrap, "GITHUB_LATEST_RELEASE_URL", url)
+        with pytest.raises(RuntimeError, match="SHA-256"):
+            bootstrap.run_cli_online_update(ws.root, yes=True)
+        assert f"/{UPDATE_LIGHT_ARCHIVE_NAME}" in reqs
+        assert f"/{UPDATE_ARCHIVE_NAME}" not in reqs
+    finally:
+        srv.shutdown()
+
+    # 7. CLI overlay failure midway MUST keep pending-update.json + staged files for recovery.
+    srv, url, reqs = _make_mock_release_fixture()
+    try:
+        ws = _seed_install(tmp_path / "c_resume")
+        monkeypatch.setattr(bootstrap, "GITHUB_LATEST_RELEASE_URL", url)
+        real_write = bootstrap.write_bytes_atomic
+        tripped = {"done": False}
+
+        def _flaky_write(path: Path, data: bytes) -> None:
+            if path.name == "uv.lock" and path.parent == ws.root and not tripped["done"]:
+                tripped["done"] = True
+                raise PermissionError("simulated lock on uv.lock")
+            real_write(path, data)
+
+        monkeypatch.setattr(bootstrap, "write_bytes_atomic", _flaky_write)
+        with pytest.raises(PermissionError):
+            bootstrap.run_cli_online_update(ws.root, yes=True)
+        monkeypatch.setattr(bootstrap, "write_bytes_atomic", real_write)
+        assert (ws.root / "tmp" / "updates" / PENDING_UPDATE_FILE).is_file()
+        assert bootstrap.apply_pending_update_if_present(ws.root) == "applied"
+        assert (ws.root / "jav-sub.exe").read_bytes() == b"exe-1.2.0"
+    finally:
+        srv.shutdown()
+
+    # 8. Non-dict release-files.json inside light archive triggers clean fallback on both Web & CLI.
+    srv, url, reqs = _make_mock_release_fixture(
+        light_override_files={RELEASE_INDEX_NAME: b'["not-an-object"]'}
+    )
+    try:
+        ws = _seed_install(tmp_path / "w_list_idx")
+        st = _run_web_upgrade(ws, url)
+        assert st["state"] == "ready", st
+        assert f"/{UPDATE_ARCHIVE_NAME}" in reqs
+
+        reqs.clear()
+        ws_cli = _seed_install(tmp_path / "c_list_idx")
+        monkeypatch.setattr(bootstrap, "GITHUB_LATEST_RELEASE_URL", url)
+        assert bootstrap.run_cli_online_update(ws_cli.root, yes=True) == 0
+        assert f"/{UPDATE_ARCHIVE_NAME}" in reqs
+    finally:
+        srv.shutdown()
+
+    # 9. HTTP 200 empty .sha256 sidecar is rejected in CLI (not treated as missing 404).
+    srv, url, _reqs = _make_mock_release_fixture()
+    try:
+        base_url = url.rsplit("/latest", 1)[0]
+        orig_get = bootstrap.http_get_bytes
+        monkeypatch.setattr(
+            bootstrap,
+            "http_get_bytes",
+            lambda u, **kw: b"" if u.endswith(".sha256") else orig_get(u, **kw),
+        )
+        ws = _seed_install(tmp_path / "c_empty_sha")
+        monkeypatch.setattr(bootstrap, "GITHUB_LATEST_RELEASE_URL", f"{base_url}/latest")
+        with pytest.raises(RuntimeError, match=r"\.sha256"):
+            bootstrap.run_cli_online_update(ws.root, yes=True)
+    finally:
+        srv.shutdown()

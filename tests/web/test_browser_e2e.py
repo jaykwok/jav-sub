@@ -399,6 +399,32 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                     await _eval("document.querySelector('#mode-segmented [data-mode=\"zh\"]').click()")
                     assert await _eval("document.getElementById('r-mode').value") == "zh"
 
+                    # Verify vocalisation filter switch is first in #panel-translation, defaults OFF,
+                    # persists immediately, and updates #translation-summary-tag in zh and ja_only modes.
+                    assert await _eval("Boolean(document.querySelector('#panel-translation .collapsible-body > :first-child #filter-vocalisations'))") is True
+                    assert await _eval("document.getElementById('filter-vocalisations').checked") is False
+                    assert await _eval("document.getElementById('translation-summary-tag').textContent") == "本地 · 繁中"
+                    await _eval("document.getElementById('filter-vocalisations').click()")
+                    for _ in range(40):
+                        if await _eval("(async () => (await (await fetch('/api/settings')).json()).filter_vocalisations)()") is True:
+                            break
+                        await asyncio.sleep(0.05)
+                    assert await _eval("(async () => (await (await fetch('/api/settings')).json()).filter_vocalisations)()") is True
+                    assert await _eval("document.getElementById('filter-vocalisations').checked") is True
+                    assert await _eval("document.getElementById('translation-summary-tag').textContent") == "本地 · 繁中 · 过滤"
+                    await _eval("document.querySelector('#mode-segmented [data-mode=\"ja_only\"]').click()")
+                    assert await _eval("document.getElementById('translation-summary-tag').textContent") == "仅日文 · 过滤"
+                    assert await _eval("document.getElementById('translation-summary-tag').dataset.on") == "on"
+                    await _eval("document.querySelector('#mode-segmented [data-mode=\"zh\"]').click()")
+                    await _eval("document.getElementById('filter-vocalisations').click()")
+                    for _ in range(40):
+                        if await _eval("(async () => (await (await fetch('/api/settings')).json()).filter_vocalisations)()") is False:
+                            break
+                        await asyncio.sleep(0.05)
+                    assert await _eval("(async () => (await (await fetch('/api/settings')).json()).filter_vocalisations)()") is False
+                    assert await _eval("document.getElementById('filter-vocalisations').checked") is False
+                    assert await _eval("document.getElementById('translation-summary-tag').textContent") == "本地 · 繁中"
+
                     t0 = await _eval("document.documentElement.dataset.theme || 'light'")
                     await _eval("document.getElementById('btn-theme-toggle').click()")
                     t1 = await _eval("document.documentElement.dataset.theme || 'light'")

@@ -278,14 +278,17 @@ class PipelineRunner:
             shutil.rmtree(chunks_tmp_dir, ignore_errors=True)
 
             _report_stage(StageId.PLANNING_CUES.value, 0, 1)
+            filter_vocalisations = snapshot.filter_vocalisations
             cues = plan_source_cues(
                 raw_segments,
                 max_source_chars=int(snapshot.get("SUBTITLE_MAX_SOURCE_CHARS", 32)),
                 max_display_s=float(snapshot.get("SUBTITLE_MAX_DISPLAY_DURATION_S", 7.0)),
                 min_duration_s=float(snapshot.get("MIN_SUBTITLE_DURATION", 0.6)),
                 linger_s=float(snapshot.get("SUBTITLE_LINGER_S", 0.35)),
+                filter_vocalisations=filter_vocalisations,
             )
-            _log(f"原文断句完成：共规划 {len(cues)} 条字幕单元")
+            filter_note = "（已开启纯喘息/语气词过滤）" if filter_vocalisations else ""
+            _log(f"原文断句完成：共规划 {len(cues)} 条字幕单元{filter_note}")
 
             translations: list[str] | None = None
             if not skip_translation and cues:

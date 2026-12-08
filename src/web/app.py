@@ -60,6 +60,7 @@ class SettingsUpdateBody(BaseModel):
     TRANSLATION_MAX_WORKERS: int | None = Field(default=None, ge=1, le=64)
     TARGET_LANG: str | None = None
     TRANSLATION_GLOSSARY: str | None = None
+    SUBTITLE_FILTER_VOCALISATIONS: bool | None = None
     PROXY_ENABLED: bool | None = None
     PROXY_PROTOCOL: str | None = None
     PROXY_HOST: str | None = None
@@ -184,6 +185,7 @@ def create_app(
             "max_workers": int(snap.get("TRANSLATION_MAX_WORKERS", 4)),
             "target_lang": snap.target_lang,
             "glossary": snap.glossary,
+            "filter_vocalisations": snap.filter_vocalisations,
             "proxy_enabled": bool(host and port),
             "proxy_protocol": snap.get("PROXY_PROTOCOL", "http"),
             "proxy_host": host,
@@ -222,6 +224,10 @@ def create_app(
             updates["TARGET_LANG"] = body.TARGET_LANG.strip()
         if body.TRANSLATION_GLOSSARY is not None:
             updates["TRANSLATION_GLOSSARY"] = body.TRANSLATION_GLOSSARY.strip()
+        if body.SUBTITLE_FILTER_VOCALISATIONS is not None:
+            updates["SUBTITLE_FILTER_VOCALISATIONS"] = (
+                "1" if body.SUBTITLE_FILTER_VOCALISATIONS else "0"
+            )
         if body.HF_ENDPOINT is not None:
             updates["HF_ENDPOINT"] = body.HF_ENDPOINT.strip()
 

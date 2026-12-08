@@ -88,7 +88,18 @@ def test_release_index_manifest_and_zip_archive_roundtrip(tmp_path: Path) -> Non
     gen_dir = archive_release(payload, out_dir, man_path, archive_name="jav-sub-windows-x64.zip")
     assert (gen_dir / "jav-sub-windows-x64.zip").is_file()
     assert (gen_dir / "jav-sub-windows-x64.zip.sha256").is_file()
+    assert (gen_dir / "jav-sub-update.zip").is_file()
+    assert (gen_dir / "jav-sub-update.zip.sha256").is_file()
     assert (gen_dir / "release-manifest.json").is_file()
+
+    import zipfile
+
+    with zipfile.ZipFile(gen_dir / "jav-sub-update.zip", "r") as zf:
+        light_names = sorted(zf.namelist())
+    assert not any("/bin/" in name.lower() for name in light_names)
+    assert "jav-sub/jav-sub.exe" in light_names
+    assert "jav-sub/src/core/paths.py" in light_names
+    assert "jav-sub/release-files.json" in light_names
 
 
 def test_all_src_python_modules_parse_and_avoid_sandbox_systemexit_hooks() -> None:

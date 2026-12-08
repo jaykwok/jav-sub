@@ -123,6 +123,7 @@ SETTINGS_SPECS: tuple[SettingSpec, ...] = (
     SettingSpec("MIN_SUBTITLE_DURATION", "float", "0.6", minimum=0.1, maximum=5.0),
     SettingSpec("SUBTITLE_LINGER_S", "float", "0.35", minimum=0.0, maximum=3.0),
     SettingSpec("SUBTITLE_READING_CPS", "float", "7.0", minimum=2.0, maximum=25.0, clamp=False),
+    SettingSpec("SUBTITLE_FILTER_VOCALISATIONS", "bool", "0", ui_writable=True),
     # Translation settings
     SettingSpec(
         "TRANSLATION_BACKEND",
@@ -390,6 +391,10 @@ class ConfigSnapshot:
     @property
     def glossary(self) -> str:
         return str(self.get("TRANSLATION_GLOSSARY", ""))
+
+    @property
+    def filter_vocalisations(self) -> bool:
+        return bool(self.get("SUBTITLE_FILTER_VOCALISATIONS", False))
 
     def with_overrides(self, **overrides: Any) -> ConfigSnapshot:
         merged_raw = dict(self._raw)

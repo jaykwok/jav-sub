@@ -14,10 +14,12 @@ GitHub Actions 的 `Windows checks` 工作流在每次推送 `main`、提交 PR 
 powershell -ExecutionPolicy Bypass -File packaging/build_setup.ps1 -Clean -RequireClean
 ```
 
-构建产物输出在 `dist/release-assets/release-<时间戳>-<编号>/` 目录下，包含 3 个文件：
+构建产物输出在 `dist/release-assets/release-<时间戳>-<编号>/` 目录下，包含 5 个文件（发版时需一并上传至 GitHub Release）：
 
-- `jav-sub-windows-x64.zip`
+- `jav-sub-windows-x64.zip`（完整安装包，供首次安装及回退）
 - `jav-sub-windows-x64.zip.sha256`
+- `jav-sub-update.zip`（轻量更新包，不含 `bin/`，供本机 FFmpeg 一致的在线升级）
+- `jav-sub-update.zip.sha256`
 - `release-manifest.json`
 
 ### 压缩包目录结构

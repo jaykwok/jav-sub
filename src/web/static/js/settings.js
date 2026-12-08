@@ -179,6 +179,7 @@ export function initSettingsController() {
   const btnSave = byId('btn-save-translation');
   const translationSummaryTag = byId('translation-summary-tag');
   const modeSel = byId('r-mode');
+  const filterVocCheckbox = byId('filter-vocalisations');
 
   const proxyEnabled = byId('proxy-enabled');
   const proxyProto = byId('proxy-protocol');
@@ -191,6 +192,7 @@ export function initSettingsController() {
   const combobox = createModelCombobox(modelInput, modelList);
   let dirtyFields = new Set();
   let testingProxy = false;
+  let savingFilterVoc = false;
 
   function syncBackendVisibility() {
     const isApi = backendSel.value === 'openai';
@@ -207,15 +209,18 @@ export function initSettingsController() {
 
   function syncTranslationSummary() {
     if (!translationSummaryTag) return;
+    const filterOn = Boolean(filterVocCheckbox && filterVocCheckbox.checked);
     if (modeSel && modeSel.value === 'ja_only') {
-      translationSummaryTag.textContent = '仅日文 · 已跳过';
-      translationSummaryTag.dataset.on = 'off';
+      translationSummaryTag.textContent = filterOn ? '仅日文 · 过滤' : '仅日文 · 已跳过';
+      translationSummaryTag.dataset.on = filterOn ? 'on' : 'off';
       return;
     }
     const engineLabel = backendSel.value === 'openai' ? 'API' : '本地';
     const langMap = { '简体中文': '简中', '繁體中文': '繁中', English: 'EN' };
     const langShort = langMap[targetLangSel.value] || targetLangSel.value || '简中';
-    translationSummaryTag.textContent = `${engineLabel} · ${langShort}`;
+    translationSummaryTag.textContent = filterOn
+      ? `${engineLabel} · ${langShort} · 过滤`
+      : `${engineLabel} · ${langShort}`;
     translationSummaryTag.dataset.on = 'on';
   }
 
@@ -256,6 +261,31 @@ export function initSettingsController() {
   if (modeSel) {
     modeSel.addEventListener('change', syncTranslationSummary);
   }
+
+  filterVocCheckbox.addEventListener('change', async () => {
+    const nextVal = Boolean(filterVocCheckbox.checked);
+    savingFilterVoc = true;
+    filterVocCheckbox.disabled = true;
+    try {
+      const { data } = await requestJson('/api/settings', {
+        method: 'POST',
+        body: { SUBTITLE_FILTER_VOCALISATIONS: nextVal },
+      });
+      filterVocCheckbox.checked = Boolean(data.filter_vocalisations);
+      syncTranslationSummary();
+      showToast(
+        filterVocCheckbox.checked ? '已开启纯喘息 / 语气词过滤' : '已关闭纯喘息 / 语气词过滤',
+        'ok'
+      );
+    } catch (err) {
+      filterVocCheckbox.checked = !nextVal;
+      syncTranslationSummary();
+      showToast(err.message, 'error');
+    } finally {
+      savingFilterVoc = false;
+      filterVocCheckbox.disabled = false;
+    }
+  });
 
   btnShowKey.addEventListener('click', () => {
     apiKeyInput.type = apiKeyInput.type === 'password' ? 'text' : 'password';
@@ -401,6 +431,10 @@ export function initSettingsController() {
     }
     if (!dirtyFields.has('api-glossary')) {
       glossaryInput.value = formatGlossaryForTextarea(data.glossary || '');
+    }
+
+    if (!savingFilterVoc) {
+      filterVocCheckbox.checked = Boolean(data.filter_vocalisations);
     }
 
     if (!testingProxy) {

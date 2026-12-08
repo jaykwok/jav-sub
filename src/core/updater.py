@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import shutil
+import tempfile
 import threading
 import zipfile
 from datetime import datetime, timezone
@@ -28,6 +29,8 @@ logger = logging.getLogger(__name__)
 GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/jaykwok/jav-sub/releases/latest"
 UPDATE_ARCHIVE_NAME = "jav-sub-windows-x64.zip"
 UPDATE_SHA256_NAME = "jav-sub-windows-x64.zip.sha256"
+UPDATE_LIGHT_ARCHIVE_NAME = "jav-sub-update.zip"
+UPDATE_LIGHT_SHA256_NAME = "jav-sub-update.zip.sha256"
 UPDATE_MANIFEST_NAME = "release-manifest.json"
 RELEASE_MANIFEST_SCHEMA = "release_manifest_v2"
 RELEASE_INDEX_NAME = "release-files.json"
@@ -89,26 +92,36 @@ def validate_safe_relpath(rel_path: str) -> str:
     return "/".join(parts)
 
 
-def verify_staged_manifest(staged_dir: Path, manifest: dict[str, Any]) -> list[str]:
-    if manifest.get("schema") != RELEASE_MANIFEST_SCHEMA:
-        raise ValueError(f"更新清单 schema 不匹配：{manifest.get('schema')!r}")
+def _is_bin_relpath(rel_path: str) -> bool:
+    return rel_path.lower().startswith("bin/")
+
+
+def _stream_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(1024 * 1024):
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def _parse_asset_digest(asset: dict[str, Any]) -> str:
+    digest_field = str(asset.get("digest") or "")
+    if digest_field.startswith("sha256:"):
+        return digest_field.split("sha256:", 1)[1].strip().lower()
+    return ""
+
+
+def _validate_manifest_header(manifest: dict[str, Any]) -> list[dict[str, Any]]:
+    if not isinstance(manifest, dict) or manifest.get("schema") != RELEASE_MANIFEST_SCHEMA:
+        raise ValueError(
+            f"更新清单 schema 不匹配：{manifest.get('schema') if isinstance(manifest, dict) else type(manifest).__name__!r}"
+        )
     git_meta = manifest.get("git")
     if git_meta is not None:
         if not isinstance(git_meta, dict) or bool(git_meta.get("dirty")):
             raise ValueError("拒绝安装来自未提交脏工作区的发行包")
         if "commit" in git_meta and not str(git_meta.get("commit") or "").strip():
             raise ValueError("发行清单缺少有效的源码 commit 标识")
-
-    index_path = staged_dir / RELEASE_INDEX_NAME
-    if not index_path.is_file():
-        raise ValueError("更新包缺少 release-files.json 文件索引")
-    index_data = json.loads(index_path.read_text(encoding="utf-8"))
-    if index_data.get("schema") != RELEASE_INDEX_SCHEMA:
-        raise ValueError("release-files.json schema 无效")
-    raw_files = index_data.get("files")
-    if not isinstance(raw_files, list) or not raw_files:
-        raise ValueError("release-files.json 文件列表为空")
-    indexed_files = [validate_safe_relpath(str(item)) for item in raw_files]
 
     dist_entries = [
         entry
@@ -117,6 +130,82 @@ def verify_staged_manifest(staged_dir: Path, manifest: dict[str, Any]) -> list[s
     ]
     if not dist_entries:
         raise ValueError("release-manifest.json 不包含任何 dist 载荷条目")
+    return dist_entries
+
+
+def _local_bin_matches_manifest(
+    install_root: Path,
+    manifest: dict[str, Any],
+    *,
+    cancel_ev: threading.Event | None = None,
+) -> list[tuple[str, str]] | None:
+    """Return verified ``(rel_path, sha256)`` list for `bin/*` if all match locally."""
+    dist_entries = _validate_manifest_header(manifest)
+    bin_entries: list[tuple[str, str]] = []
+    root_resolved = install_root.resolve()
+
+    for entry in dist_entries:
+        rel = validate_safe_relpath(str(entry.get("path") or ""))
+        if not _is_bin_relpath(rel):
+            continue
+        sha = str(entry.get("sha256") or "").strip().lower()
+        if len(sha) != 64:
+            return None
+        bin_entries.append((rel, sha))
+
+    if not bin_entries:
+        return None
+
+    for rel, expected_sha in bin_entries:
+        if cancel_ev is not None and cancel_ev.is_set():
+            raise JobCancelledError("已取消更新")
+        candidate = install_root / Path(*rel.split("/"))
+        try:
+            if candidate.is_symlink() or not candidate.is_file():
+                return None
+            if not candidate.resolve().is_relative_to(root_resolved):
+                return None
+            if _stream_sha256(candidate) != expected_sha:
+                return None
+        except OSError:
+            return None
+    return bin_entries
+
+
+def _hydrate_staged_bin(
+    install_root: Path,
+    stage_dir: Path,
+    bin_entries: list[tuple[str, str]],
+) -> None:
+    """Populate `stage_dir/bin/*` from verified local files (hardlink preferred)."""
+    for rel, _sha in bin_entries:
+        src = install_root / Path(*rel.split("/"))
+        dest = stage_dir / Path(*rel.split("/"))
+        if dest.exists() or dest.is_symlink():
+            raise ValueError(f"轻量更新包意外包含 bin 文件：{rel}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.link(src, dest)
+        except OSError:
+            with src.open("rb") as fin, dest.open("wb") as fout:
+                shutil.copyfileobj(fin, fout, length=1024 * 1024)
+                fout.flush()
+                os.fsync(fout.fileno())
+
+
+def verify_staged_manifest(staged_dir: Path, manifest: dict[str, Any]) -> list[str]:
+    dist_entries = _validate_manifest_header(manifest)
+
+    index_path = staged_dir / RELEASE_INDEX_NAME
+    if not index_path.is_file():
+        raise ValueError("更新包缺少 release-files.json 文件索引")
+    index_data = json.loads(index_path.read_text(encoding="utf-8"))
+    if not isinstance(index_data, dict) or index_data.get("schema") != RELEASE_INDEX_SCHEMA:
+        raise ValueError("release-files.json schema 无效")
+    raw_files = index_data.get("files")
+    if not isinstance(raw_files, list) or not raw_files:
+        raise ValueError("release-files.json 文件列表为空")
+    indexed_files = [validate_safe_relpath(str(item)) for item in raw_files]
 
     expected_by_path: dict[str, str] = {}
     for entry in dist_entries:
@@ -128,7 +217,7 @@ def verify_staged_manifest(staged_dir: Path, manifest: dict[str, Any]) -> list[s
         fpath = staged_dir / Path(*rel.split("/"))
         if not fpath.is_file():
             raise ValueError(f"更新包缺失清单声明的文件：{rel}")
-        actual = hashlib.sha256(fpath.read_bytes()).hexdigest().lower()
+        actual = _stream_sha256(fpath)
         if actual != sha:
             raise ValueError(f"文件 SHA-256 校验失败：{rel}")
 
@@ -179,6 +268,9 @@ class UpdateManager:
             "html_url": "",
             "download_url": "",
             "sha256_url": "",
+            "light_download_url": "",
+            "light_sha256_url": "",
+            "light_expected_sha256": "",
             "manifest_url": "",
             "expected_sha256": "",
         }
@@ -270,14 +362,12 @@ class UpdateManager:
             }
             zip_asset = assets.get(UPDATE_ARCHIVE_NAME) or {}
             sha_asset = assets.get(UPDATE_SHA256_NAME) or {}
+            light_zip_asset = assets.get(UPDATE_LIGHT_ARCHIVE_NAME) or {}
+            light_sha_asset = assets.get(UPDATE_LIGHT_SHA256_NAME) or {}
             man_asset = assets.get(UPDATE_MANIFEST_NAME) or {}
 
-            digest_field = str(zip_asset.get("digest") or "")
-            digest_sha = (
-                digest_field.split("sha256:", 1)[1].strip().lower()
-                if digest_field.startswith("sha256:")
-                else ""
-            )
+            digest_sha = _parse_asset_digest(zip_asset)
+            light_digest_sha = _parse_asset_digest(light_zip_asset)
 
             available = remote_tuple > current_tuple
             with self._lock:
@@ -295,6 +385,9 @@ class UpdateManager:
                     html_url=str(data.get("html_url") or ""),
                     download_url=str(zip_asset.get("browser_download_url") or ""),
                     sha256_url=str(sha_asset.get("browser_download_url") or ""),
+                    light_download_url=str(light_zip_asset.get("browser_download_url") or ""),
+                    light_sha256_url=str(light_sha_asset.get("browser_download_url") or ""),
+                    light_expected_sha256=light_digest_sha,
                     manifest_url=str(man_asset.get("browser_download_url") or ""),
                     expected_sha256=digest_sha,
                 )
@@ -331,6 +424,8 @@ class UpdateManager:
             dl_url = str(self._state.get("download_url") or "")
             man_url = str(self._state.get("manifest_url") or "")
             sha_url = str(self._state.get("sha256_url") or "")
+            light_dl_url = str(self._state.get("light_download_url") or "")
+            light_sha_url = str(self._state.get("light_sha256_url") or "")
             if not dl_url or not man_url:
                 raise AppError("MISSING_RELEASE_ASSETS", "该发行版缺少完整的升级压缩包或校验清单。")
             cancel_ev = threading.Event()
@@ -342,11 +437,79 @@ class UpdateManager:
 
         threading.Thread(
             target=self._run_download_and_stage,
-            args=(dl_url, sha_url, man_url, cancel_ev),
+            args=(dl_url, sha_url, man_url, cancel_ev, light_dl_url, light_sha_url),
             name="self-updater",
             daemon=True,
         ).start()
         return self.status()
+
+    def _download_archive_and_verify_sha(
+        self,
+        client: httpx.Client,
+        url: str,
+        dest_path: Path,
+        expected_sha: str,
+        *,
+        label: str,
+        cancel_ev: threading.Event,
+    ) -> None:
+        hasher = hashlib.sha256()
+        with client.stream("GET", url) as resp:
+            resp.raise_for_status()
+            total = int(resp.headers.get("Content-Length") or 0)
+            got = 0
+            with dest_path.open("wb") as fh:
+                for chunk in resp.iter_bytes(chunk_size=512 * 1024):
+                    if cancel_ev.is_set():
+                        raise JobCancelledError("已取消下载更新")
+                    fh.write(chunk)
+                    hasher.update(chunk)
+                    got += len(chunk)
+                    pct = round(min(88.0, (got * 85.0 / total) + 3.0), 1) if total > 0 else 50.0
+                    got_mb = got / (1024 * 1024)
+                    size_txt = (
+                        f"{got_mb:.1f} / {total / (1024 * 1024):.1f} MB"
+                        if total > 0
+                        else f"{got_mb:.1f} MB"
+                    )
+                    with self._lock:
+                        self._state["progress"] = pct
+                        self._state["message"] = f"正在下载{label} ({size_txt})..."
+                    self._emit()
+                fh.flush()
+                os.fsync(fh.fileno())
+
+        if hasher.hexdigest().lower() != expected_sha:
+            raise ValueError(f"{label} SHA-256 校验失败")
+
+    @staticmethod
+    def _resolve_archive_sha(
+        client: httpx.Client,
+        sha_url: str,
+        digest_sha: str,
+        *,
+        label: str,
+        ignore_404: bool = False,
+    ) -> str:
+        sidecar_sha = ""
+        if sha_url:
+            try:
+                sha_resp = client.get(sha_url)
+                sha_resp.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                if ignore_404 and exc.response.status_code == 404:
+                    sha_resp = None
+                else:
+                    raise
+            if sha_resp is not None:
+                m = _SHA256_RE.search(sha_resp.text)
+                if not m:
+                    raise ValueError(f"{label} .sha256 校验文件格式无效")
+                sidecar_sha = m.group(1).lower()
+
+        if sidecar_sha and digest_sha and sidecar_sha != digest_sha:
+            raise ValueError(f"{label} GitHub 资产摘要与 .sha256 文件不一致")
+        return sidecar_sha or digest_sha
 
     def _run_download_and_stage(
         self,
@@ -354,19 +517,32 @@ class UpdateManager:
         sha_url: str,
         man_url: str,
         cancel_ev: threading.Event,
+        light_dl_url: str = "",
+        light_sha_url: str = "",
     ) -> None:
         snap = self.settings.current()
         updates_dir = self.paths.updates_tmp_dir
-        stage_dir = updates_dir / "staged"
         zip_path = updates_dir / UPDATE_ARCHIVE_NAME
+        light_zip_path = updates_dir / UPDATE_LIGHT_ARCHIVE_NAME
+        active_stage_dir: Path | None = None
         try:
-            for u in (dl_url, man_url, *( [sha_url] if sha_url else [] )):
+            urls_to_check = [dl_url, man_url]
+            for opt in (sha_url, light_dl_url, light_sha_url):
+                if opt:
+                    urls_to_check.append(opt)
+            for u in urls_to_check:
                 if not is_allowed_release_url(u):
                     raise ValueError(f"不受信任的更新资源地址：{u}")
 
             shutil.rmtree(updates_dir, ignore_errors=True)
             updates_dir.mkdir(parents=True, exist_ok=True)
 
+            with self._lock:
+                digest_sha = str(self._state.get("expected_sha256") or "")
+                light_digest_sha = str(self._state.get("light_expected_sha256") or "")
+                target_version = str(self._state.get("latest_version") or "")
+
+            indexed_files: list[str] | None = None
             with httpx.Client(
                 proxy=snap.proxy_url or None,
                 timeout=httpx.Timeout(120.0, connect=20.0),
@@ -378,59 +554,111 @@ class UpdateManager:
                 man_resp.raise_for_status()
                 manifest_bytes = man_resp.content
                 manifest = json.loads(manifest_bytes.decode("utf-8"))
+                _validate_manifest_header(manifest)
 
-                sidecar_sha = ""
-                if sha_url:
-                    sha_resp = client.get(sha_url)
-                    sha_resp.raise_for_status()
-                    m = _SHA256_RE.search(sha_resp.text)
-                    if not m:
-                        raise ValueError(".zip.sha256 校验文件格式无效")
-                    sidecar_sha = m.group(1).lower()
+                bin_entries: list[tuple[str, str]] | None = None
+                if light_dl_url:
+                    with self._lock:
+                        self._state["progress"] = 2.0
+                        self._state["message"] = "正在校验本地 FFmpeg 组件..."
+                    self._emit()
+                    bin_entries = _local_bin_matches_manifest(
+                        self.paths.root, manifest, cancel_ev=cancel_ev
+                    )
 
-                with self._lock:
-                    digest_sha = str(self._state.get("expected_sha256") or "")
-                    target_version = str(self._state.get("latest_version") or "")
-                if sidecar_sha and digest_sha and sidecar_sha != digest_sha:
-                    raise ValueError("GitHub 资产摘要与 .sha256 文件不一致")
-                expected_sha = sidecar_sha or digest_sha
-                if not expected_sha:
-                    raise ValueError("缺少压缩包 SHA-256 摘要，拒绝升级")
-
-                hasher = hashlib.sha256()
-                with client.stream("GET", dl_url) as resp:
-                    resp.raise_for_status()
-                    total = int(resp.headers.get("Content-Length") or 0)
-                    got = 0
-                    with zip_path.open("wb") as fh:
-                        for chunk in resp.iter_bytes(chunk_size=512 * 1024):
-                            if cancel_ev.is_set():
-                                raise JobCancelledError("已取消下载更新")
-                            fh.write(chunk)
-                            hasher.update(chunk)
-                            got += len(chunk)
-                            pct = round(min(88.0, (got * 85.0 / total) + 3.0), 1) if total > 0 else 50.0
+                if light_dl_url and bin_entries:
+                    light_expected_sha = self._resolve_archive_sha(
+                        client,
+                        light_sha_url,
+                        light_digest_sha,
+                        label="轻量更新包",
+                        ignore_404=True,
+                    )
+                    if light_expected_sha:
+                        light_downloaded = False
+                        try:
+                            self._download_archive_and_verify_sha(
+                                client,
+                                light_dl_url,
+                                light_zip_path,
+                                light_expected_sha,
+                                label="轻量更新包",
+                                cancel_ev=cancel_ev,
+                            )
+                            light_downloaded = True
+                        except httpx.HTTPStatusError as exc:
+                            if exc.response.status_code != 404:
+                                raise
+                            light_zip_path.unlink(missing_ok=True)
+                            logger.info("Lightweight update archive returned 404; falling back to full archive.")
                             with self._lock:
-                                self._state["progress"] = pct
-                                self._state["message"] = f"正在下载更新包 ({got / (1024 * 1024):.1f} MB)..."
+                                self._state["progress"] = 3.0
+                                self._state["message"] = "轻量更新包不可用，改用完整更新包..."
                             self._emit()
-                        fh.flush()
-                        os.fsync(fh.fileno())
 
-                if hasher.hexdigest().lower() != expected_sha:
-                    raise ValueError("更新压缩包 SHA-256 校验失败")
+                        if light_downloaded:
+                            if cancel_ev.is_set():
+                                raise JobCancelledError("已取消更新")
+                            with self._lock:
+                                self._state["progress"] = 92.0
+                                self._state["message"] = "正在解压轻量更新包并校验全部文件哈希..."
+                            self._emit()
+                            light_stage_dir = Path(
+                                tempfile.mkdtemp(prefix="staged-light-", dir=str(updates_dir))
+                            )
+                            try:
+                                _extract_update_zip_safely(light_zip_path, light_stage_dir)
+                                light_zip_path.unlink(missing_ok=True)
+                                _hydrate_staged_bin(self.paths.root, light_stage_dir, bin_entries)
+                                indexed_files = verify_staged_manifest(light_stage_dir, manifest)
+                                active_stage_dir = light_stage_dir
+                            except (ValueError, zipfile.BadZipFile) as exc:
+                                light_zip_path.unlink(missing_ok=True)
+                                shutil.rmtree(light_stage_dir, ignore_errors=True)
+                                logger.warning(
+                                    "Lightweight update archive failed manifest check (%s); falling back to full archive.",
+                                    exc,
+                                )
+                                with self._lock:
+                                    self._state["progress"] = 3.0
+                                    self._state["message"] = "轻量更新包与清单不匹配，改用完整更新包..."
+                                self._emit()
 
-            if cancel_ev.is_set():
-                raise JobCancelledError("已取消更新")
+                if indexed_files is None:
+                    expected_sha = self._resolve_archive_sha(
+                        client,
+                        sha_url,
+                        digest_sha,
+                        label="完整更新包",
+                        ignore_404=False,
+                    )
+                    if not expected_sha:
+                        raise ValueError("缺少压缩包 SHA-256 摘要，拒绝升级")
 
-            with self._lock:
-                self._state["progress"] = 92.0
-                self._state["message"] = "正在解压并校验全部文件哈希..."
-            self._emit()
+                    self._download_archive_and_verify_sha(
+                        client,
+                        dl_url,
+                        zip_path,
+                        expected_sha,
+                        label="完整更新包",
+                        cancel_ev=cancel_ev,
+                    )
 
-            _extract_update_zip_safely(zip_path, stage_dir)
-            zip_path.unlink(missing_ok=True)
-            indexed_files = verify_staged_manifest(stage_dir, manifest)
+                    if cancel_ev.is_set():
+                        raise JobCancelledError("已取消更新")
+
+                    with self._lock:
+                        self._state["progress"] = 92.0
+                        self._state["message"] = "正在解压并校验全部文件哈希..."
+                    self._emit()
+
+                    full_stage_dir = Path(
+                        tempfile.mkdtemp(prefix="staged-full-", dir=str(updates_dir))
+                    )
+                    _extract_update_zip_safely(zip_path, full_stage_dir)
+                    zip_path.unlink(missing_ok=True)
+                    indexed_files = verify_staged_manifest(full_stage_dir, manifest)
+                    active_stage_dir = full_stage_dir
 
             ok, reason = self._can_apply()
             if not ok:
@@ -449,7 +677,7 @@ class UpdateManager:
                     {
                         "schema": "pending_update_v2",
                         "version": target_version,
-                        "staged_dir": "staged",
+                        "staged_dir": active_stage_dir.name if active_stage_dir is not None else "staged",
                         "manifest_file": UPDATE_MANIFEST_NAME,
                         "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
                         "files": indexed_files,

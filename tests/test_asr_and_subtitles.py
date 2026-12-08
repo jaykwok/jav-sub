@@ -468,3 +468,202 @@ def test_load_wav_16k_float32_stdlib_mono_stereo_and_resample(tmp_path: Path) ->
         wf.setframerate(16000)
         wf.writeframes(b"")
     assert load_wav_16k_float32(empty_p).shape == (0,)
+
+
+def test_vocalisation_classifier_allowlist_and_exclusions() -> None:
+    from subtitles.vocalisation import classify_vocalisation_text
+
+    # Explicit moan core (single, elongated, wave-dash, glottal, reduplicated, compound, exclamatory)
+    for txt in ("あ", "あー", "あぁ～", "あぁっ!", "うぅ", "んっ", "はぁ", "は〜", "は～", "はっ", "ふぅ", "ふっ", "ひぃっ", "あん", "あっあー", "はぁはぁ", "ふぅふぅ", "おほっ"):
+        label, count = classify_vocalisation_text(txt)
+        assert label == "moan_core" and count == 1, f"{txt!r} -> {(label, count)}"
+
+    assert classify_vocalisation_text("あー、あー、あー。") == ("moan_core", 3)
+    assert classify_vocalisation_text("あ、うん") == ("moan_core", 2)
+
+    # Separate soft exclamation `お / おー / おお`
+    for txt in ("お", "おー", "おお", "おっ"):
+        assert classify_vocalisation_text(txt) == ("moan_o", 1)
+
+    # Backchannels / nasal humming (`うん`, `おん`, `え`)
+    for txt in ("うん", "うん。", "おん", "うぅん"):
+        assert classify_vocalisation_text(txt) == ("un", 1)
+    assert classify_vocalisation_text("うん、うん") == ("un", 2)
+    for txt in ("え", "えー", "えぇ"):
+        assert classify_vocalisation_text(txt) == ("e", 1)
+
+    # Questions must ALWAYS be preserved.
+    for txt in ("え?", "え？", "うん?", "ん？", "あ?", "いい?"):
+        assert classify_vocalisation_text(txt)[0] == "question"
+
+    # Real dialogue words, hesitation `うーん`, climax stem `イッ/いっ`, laughter, and cross-vowel `あう` must stay "other".
+    for txt in (
+        "はい",
+        "いい",
+        "あーいい",
+        "あ、はい",
+        "おい",
+        "おう",
+        "へー",
+        "うーん",
+        "う〜ん",
+        "う～ん",
+        "おーん",
+        "お〜ん",
+        "いえいえ",
+        "イエーイ!",
+        "イッ",
+        "いっ",
+        "あう",
+        "は",
+        "ふ",
+        "はは",
+        "ははは",
+        "ふふ",
+        "あはは",
+        "えへへ",
+        "うふふ",
+        "気持ちいい",
+        "あー、気持ちいい",
+        "あ" * 30,
+    ):
+        assert classify_vocalisation_text(txt)[0] == "other", f"Unexpected match for {txt!r}"
+
+
+def test_plan_source_cues_vocalisation_filter_default_off_and_runs_dense_rules() -> None:
+    # Default MUST remain OFF so raw transcripts stay untouched.
+    moan_chain = [
+        {"start": 10.0, "end": 10.2, "speaker": "S01", "text": "あー"},
+        {"start": 11.5, "end": 11.7, "speaker": "S02", "text": "うん"},
+        {"start": 13.0, "end": 13.2, "speaker": "S01", "text": "おん"},
+        {"start": 14.5, "end": 14.7, "speaker": "S02", "text": "あぁ"},
+    ]
+    raw_default = plan_source_cues(moan_chain)
+    assert len(raw_default) == 4
+    assert plan_source_cues(moan_chain, filter_vocalisations=True) == []
+
+    # Gap > 8.0s breaks a run so isolated utterances stay intact in sparse dialogue.
+    sparse_dialogue = [
+        {"start": 0.0, "end": 1.0, "speaker": "S01", "text": "これどう思う?"},
+        {"start": 1.5, "end": 1.8, "speaker": "S02", "text": "あー"},
+        {"start": 20.0, "end": 20.3, "speaker": "S02", "text": "おー"},
+        {"start": 40.0, "end": 40.3, "speaker": "S02", "text": "あー"},
+    ]
+    kept_sparse = plan_source_cues(sparse_dialogue, filter_vocalisations=True)
+    assert [c["text"] for c in kept_sparse] == ["これどう思う?", "あー", "おー", "あー"]
+
+    # Question-answer guard: `うん` within <=3.5s after `？` is preserved even right before a moan chain.
+    qa_before_moans = [
+        {"start": 0.0, "end": 1.2, "speaker": "S02", "text": "いいですか?"},
+        {"start": 1.8, "end": 2.0, "speaker": "S01", "text": "うん"},
+        {"start": 3.0, "end": 3.2, "speaker": "S01", "text": "あぁ"},
+        {"start": 4.2, "end": 4.4, "speaker": "S01", "text": "うん"},
+        {"start": 5.5, "end": 5.7, "speaker": "S01", "text": "あぁ"},
+    ]
+    qa_out = plan_source_cues(qa_before_moans, filter_vocalisations=True)
+    assert [c["text"] for c in qa_out] == ["いいですか?", "うん"]
+
+    # Pure `うん`/`え` runs require >=4 AND same speaker.
+    pure_un_3 = [
+        {"start": i * 1.5, "end": i * 1.5 + 0.2, "speaker": "S01", "text": "うん"}
+        for i in range(3)
+    ]
+    assert len(plan_source_cues(pure_un_3, filter_vocalisations=True)) == 3
+
+    pure_un_4_diff_spk = [
+        {"start": i * 1.5, "end": i * 1.5 + 0.2, "speaker": f"S0{(i % 2) + 1}", "text": "うん"}
+        for i in range(4)
+    ]
+    assert len(plan_source_cues(pure_un_4_diff_spk, filter_vocalisations=True)) == 4
+
+    pure_un_4_same = [
+        {"start": i * 1.5, "end": i * 1.5 + 0.2, "speaker": "S01", "text": "おん"}
+        for i in range(4)
+    ]
+    assert plan_source_cues(pure_un_4_same, filter_vocalisations=True) == []
+
+    pure_e_4_same = [
+        {"start": i * 1.5, "end": i * 1.5 + 0.2, "speaker": "S01", "text": "え"}
+        for i in range(4)
+    ]
+    assert plan_source_cues(pure_e_4_same, filter_vocalisations=True) == []
+
+    # Single-cue >=3 repeated tokens and 2-cue >=4 tokens drop; isolated 2-token stays.
+    assert plan_source_cues(
+        [{"start": 1.0, "end": 2.5, "speaker": "S01", "text": "あー、あー、あー。"}],
+        filter_vocalisations=True,
+    ) == []
+    assert plan_source_cues(
+        [
+            {"start": 1.0, "end": 2.0, "speaker": "S01", "text": "あー、あー"},
+            {"start": 3.0, "end": 4.0, "speaker": "S01", "text": "あー、あー"},
+        ],
+        filter_vocalisations=True,
+    ) == []
+    assert len(
+        plan_source_cues(
+            [{"start": 1.0, "end": 1.8, "speaker": "S01", "text": "あ、うん"}],
+            filter_vocalisations=True,
+        )
+    ) == 1
+
+    # High-density ±30s window drops isolated `moan_core` near a dropped run,
+    # while keeping isolated `おー`, laughter, climax `イッ`, and real lines.
+    dense_scene = [
+        {"start": 100.0, "end": 100.2, "speaker": "S01", "text": "あー"},
+        {"start": 101.0, "end": 101.2, "speaker": "S01", "text": "あー"},
+        {"start": 102.0, "end": 102.2, "speaker": "S01", "text": "あー"},
+        {"start": 106.0, "end": 107.0, "speaker": "S01", "text": "気持ちいい"},
+        {"start": 107.1, "end": 107.3, "speaker": "S01", "text": "あ"},      # isolated moan_core -> dropped!
+        {"start": 108.5, "end": 109.2, "speaker": "S02", "text": "おー"},    # isolated moan_o -> kept!
+        {"start": 110.0, "end": 110.4, "speaker": "S01", "text": "イッ"},    # climax stem -> kept!
+        {"start": 111.0, "end": 111.5, "speaker": "S01", "text": "ふふ"},    # laugh -> kept!
+    ]
+    dense_out = plan_source_cues(dense_scene, filter_vocalisations=True, linger_s=0.35)
+    assert [c["text"] for c in dense_out] == ["気持ちいい", "おー", "イッ", "ふふ"]
+    # Because filtering runs BEFORE linger clamping, "気持ちいい" keeps its full +0.35s linger
+    # instead of being truncated by the removed 107.1s "あ".
+    assert dense_out[0]["end"] == pytest.approx(107.35, abs=0.01)
+
+    # Sentence-split clause fragments and non-monotonic overlaps are handled safely.
+    from subtitles.vocalisation import filter_vocalisation_cues
+
+    non_mono = [
+        {"start": 50.0, "end": 50.2, "speaker": "S01", "text": "あー", "continues_from_previous": True, "continues_into_next": False},
+        {"start": 52.0, "end": 52.2, "speaker": "S01", "text": "あー"},
+        {"start": 51.0, "end": 51.2, "speaker": "S01", "text": "あー"},
+        {"start": 53.0, "end": 53.2, "speaker": "S01", "text": "あー"},
+    ]
+    nm_out = filter_vocalisation_cues(non_mono)
+    assert len(nm_out) == 1 and nm_out[0]["continues_from_previous"] is True
+
+    # Out-of-order overlapping split cues far apart (>8s) must NOT merge via negative gap.
+    far_non_mono = [
+        {"start": 0.0, "end": 1.0, "speaker": "S01", "text": "長い前置き。"},
+        {"start": 21.8, "end": 22.0, "speaker": "S01", "text": "あ。"},
+        {"start": 2.0, "end": 2.2, "speaker": "S02", "text": "うん"},
+        {"start": 4.0, "end": 4.2, "speaker": "S02", "text": "え"},
+    ]
+    assert len(filter_vocalisation_cues(far_non_mono)) == 4
+
+    # Unknown speakers ("" or "UNK") must NOT be treated as the same speaker.
+    for unk_spk in ("", "UNK", "unk"):
+        unk_un = [
+            {"start": i * 1.5, "end": i * 1.5 + 0.2, "speaker": unk_spk, "text": "うん"}
+            for i in range(4)
+        ]
+        assert len(plan_source_cues(unk_un, filter_vocalisations=True)) == 4
+
+    # Question-answer guard survives a brief intervening sound within <=3.5s, and drops the rest.
+    qa_interleaved = [
+        {"start": 0.0, "end": 1.0, "speaker": "S02", "text": "いいですか？"},
+        {"start": 1.5, "end": 1.7, "speaker": "S01", "text": "あ"},
+        {"start": 2.4, "end": 2.6, "speaker": "S01", "text": "うん"},
+        {"start": 3.5, "end": 3.7, "speaker": "S01", "text": "あ"},
+        {"start": 4.5, "end": 4.7, "speaker": "S01", "text": "あ"},
+        {"start": 5.5, "end": 5.7, "speaker": "S01", "text": "あ"},
+    ]
+    assert [c["text"] for c in plan_source_cues(qa_interleaved, filter_vocalisations=True)] == [
+        "いいですか？",
+        "うん",
+    ]

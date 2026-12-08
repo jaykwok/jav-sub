@@ -113,6 +113,21 @@ def test_web_api_settings_readiness_and_job_routes_over_asgi(tmp_path: Path) -> 
             assert saved["translation_backend"] == "openai"
             assert saved["has_api_key"] is True
             assert saved["api_key_preview"] == "sk-a...5678"
+            assert saved["filter_vocalisations"] is False
+
+            # Toggle vocalisation filter ON then OFF via /api/settings.
+            r_voc_on = await client.post(
+                "/api/settings",
+                json={"SUBTITLE_FILTER_VOCALISATIONS": True},
+            )
+            assert r_voc_on.status_code == 200
+            assert r_voc_on.json()["filter_vocalisations"] is True
+            r_voc_off = await client.post(
+                "/api/settings",
+                json={"SUBTITLE_FILTER_VOCALISATIONS": False},
+            )
+            assert r_voc_off.status_code == 200
+            assert r_voc_off.json()["filter_vocalisations"] is False
 
             # In OpenAI mode, local Hy-MT3 model is no longer required.
             r_req2 = await client.get("/api/model-requirements?probe_cuda=false")

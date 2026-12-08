@@ -35,7 +35,7 @@ ROOT = (
     else Path(__file__).resolve().parent
 )
 
-USER_AGENT = "jav-sub/1.1.2"
+USER_AGENT = "jav-sub/1.1.3"
 GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/jaykwok/jav-sub/releases/latest"
 PYPI_UV_JSON_URL = "https://pypi.org/pypi/uv/json"
 PYPI_PROBE_HOST_URL = "https://pypi.org/simple/"
@@ -46,6 +46,8 @@ RELEASE_MANIFEST_NAME = "release-manifest.json"
 RELEASE_MANIFEST_SCHEMA = "release_manifest_v2"
 UPDATE_ARCHIVE_NAME = "jav-sub-windows-x64.zip"
 UPDATE_SHA256_NAME = "jav-sub-windows-x64.zip.sha256"
+UPDATE_LIGHT_ARCHIVE_NAME = "jav-sub-update.zip"
+UPDATE_LIGHT_SHA256_NAME = "jav-sub-update.zip.sha256"
 PENDING_UPDATE_NAME = "pending-update.json"
 INSTALL_STAMP_FILE = ".jav-sub-env-stamp.json"
 RESTART_FOR_UPDATE_EXIT_CODE = 42
@@ -268,7 +270,7 @@ def read_local_version(base: Path = ROOT) -> str:
             return m.group(1).strip()
     except OSError:
         pass
-    return "1.1.2"
+    return "1.1.3"
 
 
 def parse_semver(raw: str) -> tuple[int, int, int] | None:
@@ -798,8 +800,11 @@ def _verify_staged_against_manifest(staged_dir: Path, manifest_path: Path) -> li
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if manifest.get("schema") != RELEASE_MANIFEST_SCHEMA:
         raise ValueError("升级清单 schema 不匹配")
-    index_data = json.loads((staged_dir / RELEASE_INDEX_NAME).read_text(encoding="utf-8"))
-    if index_data.get("schema") != RELEASE_INDEX_SCHEMA:
+    index_path = staged_dir / RELEASE_INDEX_NAME
+    if not index_path.is_file():
+        raise ValueError("更新包缺少 release-files.json 文件索引")
+    index_data = json.loads(index_path.read_text(encoding="utf-8"))
+    if not isinstance(index_data, dict) or index_data.get("schema") != RELEASE_INDEX_SCHEMA:
         raise ValueError("release-files.json schema 无效")
     files = [str(f).replace("\\", "/").strip("/") for f in (index_data.get("files") or [])]
     if not files:
@@ -816,12 +821,20 @@ def _verify_staged_against_manifest(staged_dir: Path, manifest_path: Path) -> li
     ]
     if not dist_entries:
         raise ValueError("升级清单缺少 dist 条目")
+    expected_paths: set[str] = set()
     for entry in dist_entries:
-        rel = str(entry.get("path") or "")
+        rel = str(entry.get("path") or "").replace("\\", "/").strip("/")
         expected = str(entry.get("sha256") or "").lower()
+        expected_paths.add(rel.lower())
         fpath = staged_dir / Path(*rel.split("/"))
         if not fpath.is_file() or sha256_file(fpath).lower() != expected:
             raise ValueError(f"暂存更新文件哈希校验未通过: {rel}")
+    for path in staged_dir.rglob("*"):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(staged_dir).as_posix().lower()
+        if rel not in expected_paths:
+            raise ValueError(f"暂存更新包含未登记的额外文件: {rel}")
     return files
 
 
@@ -853,6 +866,13 @@ def apply_pending_update_if_present(base: Path = ROOT) -> str:
         shutil.rmtree(updates_dir, ignore_errors=True)
         return "none"
 
+    manifest_obj = json.loads(manifest_path.read_text(encoding="utf-8"))
+    expected_by_rel = {
+        str(e.get("path") or "").replace("\\", "/").strip("/").lower(): str(e.get("sha256") or "").lower()
+        for e in (manifest_obj.get("files") or [])
+        if isinstance(e, dict) and e.get("root") == "dist"
+    }
+
     print(f"正在应用新版本 v{meta.get('version', '')} ...", flush=True)
     exe_rel = "jav-sub.exe"
     non_exe = [f for f in files if f.lower() != exe_rel]
@@ -860,6 +880,16 @@ def apply_pending_update_if_present(base: Path = ROOT) -> str:
     for rel in non_exe:
         src = staged_dir / Path(*rel.split("/"))
         dst = base / Path(*rel.split("/"))
+        # Skip rewriting already-identical files (e.g. hardlinked/reused bin/* DLLs).
+        if dst.is_file() and not dst.is_symlink():
+            try:
+                if os.path.samefile(src, dst):
+                    continue
+            except OSError:
+                pass
+            exp_sha = expected_by_rel.get(rel.lower(), "")
+            if exp_sha and sha256_file(dst).lower() == exp_sha:
+                continue
         write_bytes_atomic(dst, src.read_bytes())
 
     staged_exe = staged_dir / exe_rel
@@ -880,6 +910,122 @@ def apply_pending_update_if_present(base: Path = ROOT) -> str:
     shutil.rmtree(updates_dir, ignore_errors=True)
     sweep_upgrade_leftovers(base)
     return "applied"
+
+
+def _extract_zip_to_stage_cli(zip_path: Path, stage_dir: Path) -> None:
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    root_resolved = stage_dir.resolve()
+    seen_casefold: set[str] = set()
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        infos = [i for i in zf.infolist() if not i.is_dir()]
+        if not infos:
+            raise ValueError("更新压缩包为空")
+        parts_all = [Path(i.filename.replace("\\", "/")).parts for i in infos]
+        strip_top = (
+            all(len(p) > 1 for p in parts_all)
+            and len({p[0].lower() for p in parts_all}) == 1
+            and parts_all[0][0].lower() == "jav-sub"
+        )
+        for info in infos:
+            mode = (info.external_attr >> 16) & 0o170000
+            if mode == 0o120000:
+                raise ValueError(f"更新压缩包不允许包含符号链接: {info.filename}")
+            parts = Path(info.filename.replace("\\", "/")).parts
+            if strip_top:
+                parts = parts[1:]
+            rel_p = "/".join(parts).strip("/")
+            top = rel_p.split("/", 1)[0].lower() if rel_p else ""
+            if not rel_p or top in FORBIDDEN_UPDATE_ROOTS or ".." in parts:
+                raise ValueError(f"不安全的压缩包路径: {rel_p}")
+            key = rel_p.lower()
+            if key in seen_casefold:
+                raise ValueError(f"更新压缩包存在大小写冲突路径: {rel_p}")
+            seen_casefold.add(key)
+            dest = (root_resolved / Path(*parts)).resolve()
+            if not dest.is_relative_to(root_resolved):
+                raise ValueError(f"不安全的压缩包路径: {rel_p}")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as src, dest.open("wb") as dst:
+                shutil.copyfileobj(src, dst, length=512 * 1024)
+                dst.flush()
+                os.fsync(dst.fileno())
+
+
+def _local_bin_matches_manifest_cli(base: Path, manifest: dict[str, Any]) -> list[tuple[str, str]] | None:
+    dist_entries = [
+        e for e in (manifest.get("files") or [])
+        if isinstance(e, dict) and e.get("root") == "dist"
+    ]
+    bin_entries: list[tuple[str, str]] = []
+    for entry in dist_entries:
+        rel = str(entry.get("path") or "").replace("\\", "/").strip("/")
+        if not rel.lower().startswith("bin/"):
+            continue
+        if ".." in rel.split("/"):
+            return None
+        sha = str(entry.get("sha256") or "").strip().lower()
+        if len(sha) != 64:
+            return None
+        bin_entries.append((rel, sha))
+    if not bin_entries:
+        return None
+    root_resolved = base.resolve()
+    for rel, expected_sha in bin_entries:
+        candidate = base / Path(*rel.split("/"))
+        try:
+            if candidate.is_symlink() or not candidate.is_file():
+                return None
+            if not candidate.resolve().is_relative_to(root_resolved):
+                return None
+            if sha256_file(candidate).lower() != expected_sha:
+                return None
+        except OSError:
+            return None
+    return bin_entries
+
+
+def _hydrate_staged_bin_cli(base: Path, stage_dir: Path, bin_entries: list[tuple[str, str]]) -> None:
+    for rel, _sha in bin_entries:
+        src = base / Path(*rel.split("/"))
+        dest = stage_dir / Path(*rel.split("/"))
+        if dest.exists() or dest.is_symlink():
+            raise ValueError(f"轻量更新包意外包含 bin 文件: {rel}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.link(src, dest)
+        except OSError:
+            with src.open("rb") as fin, dest.open("wb") as fout:
+                shutil.copyfileobj(fin, fout, length=1024 * 1024)
+                fout.flush()
+                os.fsync(fout.fileno())
+
+
+def _resolve_asset_sha_cli(
+    sha_url: str,
+    asset: dict[str, Any],
+    *,
+    proxy_url: str,
+    label: str,
+    ignore_404: bool = False,
+) -> str:
+    sidecar_sha = ""
+    if sha_url:
+        sha_txt: str | None = None
+        try:
+            sha_txt = http_get_bytes(sha_url, proxy_url=proxy_url, timeout=20).decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            if not (ignore_404 and exc.code == 404):
+                raise
+        if sha_txt is not None:
+            m = _SHA256_HEX_RE.search(sha_txt)
+            if not m:
+                raise RuntimeError(f"{label} .sha256 校验文件格式无效")
+            sidecar_sha = m.group(1).lower()
+    digest = str(asset.get("digest") or "")
+    digest_sha = digest.split("sha256:", 1)[1].strip().lower() if digest.startswith("sha256:") else ""
+    if sidecar_sha and digest_sha and sidecar_sha != digest_sha:
+        raise RuntimeError(f"{label} GitHub 资产摘要与 .sha256 文件不一致")
+    return sidecar_sha or digest_sha
 
 
 def run_cli_online_update(base: Path = ROOT, *, proxy_url: str = "", yes: bool = False) -> int:
@@ -913,8 +1059,12 @@ def run_cli_online_update(base: Path = ROOT, *, proxy_url: str = "", yes: bool =
             return 0
 
     assets = {str(a.get("name") or ""): a for a in (rel.get("assets") or []) if isinstance(a, dict)}
-    zip_url = str((assets.get(UPDATE_ARCHIVE_NAME) or {}).get("browser_download_url") or "")
+    zip_asset = assets.get(UPDATE_ARCHIVE_NAME) or {}
+    zip_url = str(zip_asset.get("browser_download_url") or "")
     sha_url = str((assets.get(UPDATE_SHA256_NAME) or {}).get("browser_download_url") or "")
+    light_asset = assets.get(UPDATE_LIGHT_ARCHIVE_NAME) or {}
+    light_url = str(light_asset.get("browser_download_url") or "")
+    light_sha_url = str((assets.get(UPDATE_LIGHT_SHA256_NAME) or {}).get("browser_download_url") or "")
     man_url = str((assets.get(RELEASE_MANIFEST_NAME) or {}).get("browser_download_url") or "")
     if not zip_url or not man_url:
         raise RuntimeError("新版本缺少升级压缩包或校验清单资产")
@@ -922,67 +1072,114 @@ def run_cli_online_update(base: Path = ROOT, *, proxy_url: str = "", yes: bool =
     updates_dir = base / "tmp" / "updates"
     shutil.rmtree(updates_dir, ignore_errors=True)
     updates_dir.mkdir(parents=True, exist_ok=True)
-
-    man_bytes = http_get_bytes(man_url, proxy_url=proxy_url, timeout=30)
-    expected_zip_sha = ""
-    if sha_url:
-        sha_txt = http_get_bytes(sha_url, proxy_url=proxy_url, timeout=20).decode("utf-8", errors="replace")
-        m = _SHA256_HEX_RE.search(sha_txt)
-        if m:
-            expected_zip_sha = m.group(1).lower()
-    if not expected_zip_sha:
-        digest = str((assets.get(UPDATE_ARCHIVE_NAME) or {}).get("digest") or "")
-        if digest.startswith("sha256:"):
-            expected_zip_sha = digest.split("sha256:", 1)[1].strip().lower()
-    if not expected_zip_sha:
-        raise RuntimeError("无法获取升级包 SHA-256 摘要")
-
-    print(f"正在下载 v{remote_ver} 更新包...", flush=True)
-    zip_bytes = http_get_bytes(zip_url, proxy_url=proxy_url, timeout=300)
-    if sha256_bytes(zip_bytes).lower() != expected_zip_sha:
-        shutil.rmtree(updates_dir, ignore_errors=True)
-        raise RuntimeError("升级压缩包 SHA-256 校验不匹配")
-
-    zip_path = updates_dir / UPDATE_ARCHIVE_NAME
-    write_bytes_atomic(zip_path, zip_bytes)
-    stage_dir = updates_dir / "staged"
-    stage_dir.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        infos = [i for i in zf.infolist() if not i.is_dir()]
-        parts_all = [Path(i.filename.replace("\\", "/")).parts for i in infos]
-        strip_top = (
-            bool(parts_all)
-            and all(len(p) > 1 for p in parts_all)
-            and len({p[0].lower() for p in parts_all}) == 1
-            and parts_all[0][0].lower() == "jav-sub"
-        )
-        for info in infos:
-            parts = Path(info.filename.replace("\\", "/")).parts
-            if strip_top:
-                parts = parts[1:]
-            rel_p = "/".join(parts)
-            dest = (stage_dir / Path(*parts)).resolve()
-            if not dest.is_relative_to(stage_dir.resolve()):
-                raise RuntimeError(f"不安全的压缩包路径: {rel_p}")
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            write_bytes_atomic(dest, zf.read(info))
-    zip_path.unlink(missing_ok=True)
-
     man_path = updates_dir / RELEASE_MANIFEST_NAME
-    write_bytes_atomic(man_path, man_bytes)
-    files = _verify_staged_against_manifest(stage_dir, man_path)
-    write_json_atomic(
-        updates_dir / PENDING_UPDATE_NAME,
-        {
-            "schema": "pending_update_v2",
-            "version": remote_ver,
-            "staged_dir": "staged",
-            "manifest_file": RELEASE_MANIFEST_NAME,
-            "manifest_sha256": sha256_bytes(man_bytes),
-            "files": files,
-        },
-    )
-    apply_pending_update_if_present(base)
+    active_stage_dir: Path | None = None
+
+    try:
+        man_bytes = http_get_bytes(man_url, proxy_url=proxy_url, timeout=30)
+        manifest = json.loads(man_bytes.decode("utf-8"))
+        if not isinstance(manifest, dict) or manifest.get("schema") != RELEASE_MANIFEST_SCHEMA:
+            raise RuntimeError("升级清单 schema 不匹配")
+        git_meta = manifest.get("git")
+        if git_meta is not None and (not isinstance(git_meta, dict) or bool(git_meta.get("dirty"))):
+            raise RuntimeError("拒绝安装来自未提交脏工作区的发行包")
+        if not any(
+            isinstance(e, dict) and e.get("root") == "dist"
+            for e in (manifest.get("files") or [])
+        ):
+            raise RuntimeError("升级清单缺少 dist 条目")
+        write_bytes_atomic(man_path, man_bytes)
+
+        files: list[str] | None = None
+        bin_entries: list[tuple[str, str]] | None = None
+        if light_url:
+            print("正在校验本地 FFmpeg 组件...", flush=True)
+            bin_entries = _local_bin_matches_manifest_cli(base, manifest)
+
+        if light_url and bin_entries:
+            light_expected_sha = _resolve_asset_sha_cli(
+                light_sha_url,
+                light_asset,
+                proxy_url=proxy_url,
+                label="轻量更新包",
+                ignore_404=True,
+            )
+            if light_expected_sha:
+                print(f"正在下载 v{remote_ver} 轻量更新包...", flush=True)
+                light_bytes: bytes | None = None
+                try:
+                    light_bytes = http_get_bytes(light_url, proxy_url=proxy_url, timeout=180)
+                except urllib.error.HTTPError as exc:
+                    if exc.code != 404:
+                        raise
+                    print("轻量更新包不可用 (404)，改用完整更新包...", flush=True)
+
+                if light_bytes is not None:
+                    if sha256_bytes(light_bytes).lower() != light_expected_sha:
+                        raise RuntimeError("轻量更新包 SHA-256 校验不匹配")
+                    light_zip_path = updates_dir / UPDATE_LIGHT_ARCHIVE_NAME
+                    write_bytes_atomic(light_zip_path, light_bytes)
+                    light_stage_dir = Path(
+                        tempfile.mkdtemp(prefix="staged-light-", dir=str(updates_dir))
+                    )
+                    try:
+                        _extract_zip_to_stage_cli(light_zip_path, light_stage_dir)
+                        light_zip_path.unlink(missing_ok=True)
+                        _hydrate_staged_bin_cli(base, light_stage_dir, bin_entries)
+                        files = _verify_staged_against_manifest(light_stage_dir, man_path)
+                        active_stage_dir = light_stage_dir
+                    except (ValueError, zipfile.BadZipFile) as exc:
+                        light_zip_path.unlink(missing_ok=True)
+                        shutil.rmtree(light_stage_dir, ignore_errors=True)
+                        print(f"轻量更新包与清单不匹配 ({exc})，改用完整更新包...", flush=True)
+
+        if files is None:
+            expected_zip_sha = _resolve_asset_sha_cli(
+                sha_url,
+                zip_asset,
+                proxy_url=proxy_url,
+                label="完整更新包",
+                ignore_404=False,
+            )
+            if not expected_zip_sha:
+                raise RuntimeError("无法获取升级包 SHA-256 摘要")
+
+            print(f"正在下载 v{remote_ver} 完整更新包...", flush=True)
+            zip_bytes = http_get_bytes(zip_url, proxy_url=proxy_url, timeout=300)
+            if sha256_bytes(zip_bytes).lower() != expected_zip_sha:
+                raise RuntimeError("完整更新包 SHA-256 校验不匹配")
+
+            zip_path = updates_dir / UPDATE_ARCHIVE_NAME
+            write_bytes_atomic(zip_path, zip_bytes)
+            full_stage_dir = Path(
+                tempfile.mkdtemp(prefix="staged-full-", dir=str(updates_dir))
+            )
+            _extract_zip_to_stage_cli(zip_path, full_stage_dir)
+            zip_path.unlink(missing_ok=True)
+            files = _verify_staged_against_manifest(full_stage_dir, man_path)
+            active_stage_dir = full_stage_dir
+
+        write_json_atomic(
+            updates_dir / PENDING_UPDATE_NAME,
+            {
+                "schema": "pending_update_v2",
+                "version": remote_ver,
+                "staged_dir": active_stage_dir.name if active_stage_dir is not None else "staged",
+                "manifest_file": RELEASE_MANIFEST_NAME,
+                "manifest_sha256": sha256_bytes(man_bytes),
+                "files": files,
+            },
+        )
+    except BaseException:
+        shutil.rmtree(updates_dir, ignore_errors=True)
+        raise
+
+    # Keep verified pending update files if overlay fails midway (e.g. locked file)
+    # so the next launch can resume and finish installing cleanly.
+    outcome = apply_pending_update_if_present(base)
+    if outcome != "applied":
+        raise RuntimeError(f"未能应用已暂存的更新 v{remote_ver}（状态: {outcome}）")
+
     print(f"已成功升级至 v{remote_ver}。", flush=True)
     return 0
 
