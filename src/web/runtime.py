@@ -100,7 +100,7 @@ class WebRuntime:
             )
         if snap.translation_backend == "llamacpp":
             start_llama_runtime_prefetch(self.paths, snap, self.event_bus)
-        self.model_updater.start_background_refresh()
+        self.model_updater.start_background_refresh(check_remote=True)
         self.updater.start_background_check_if_enabled()
 
     def shutdown(self) -> None:

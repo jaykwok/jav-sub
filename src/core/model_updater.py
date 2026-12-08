@@ -833,7 +833,9 @@ class AsrModelUpdateManager:
         self._lock = threading.Lock()
         self._cancel_event: threading.Event | None = None
         self._remote_candidate: AsrModelTargetSpec | None = None
+        self._remote_candidate_explicit: bool = False
         self._bg_refreshing: bool = False
+        self._bg_check_remote: bool = False
         self._state: dict[str, Any] = {
             "state": "idle",  # idle | checking | available | up_to_date | downloading | verifying | error
             "ready": False,
@@ -890,8 +892,10 @@ class AsrModelUpdateManager:
         with self._lock:
             return dict(self._state)
 
-    def start_background_refresh(self) -> None:
+    def start_background_refresh(self, *, check_remote: bool = False) -> None:
         with self._lock:
+            if check_remote:
+                self._bg_check_remote = True
             if self._bg_refreshing:
                 return
             self._bg_refreshing = True
@@ -904,11 +908,17 @@ class AsrModelUpdateManager:
     def _safe_bg_refresh(self) -> None:
         try:
             self.refresh_local_status(allow_compute_hash=True, emit=True)
+            with self._lock:
+                do_remote = self._bg_check_remote
+                self._bg_check_remote = False
+            if do_remote:
+                self.check_hf_latest(background=True)
         except Exception as exc:
             logger.debug("Background ASR model status refresh skipped: %s", exc)
         finally:
             with self._lock:
                 self._bg_refreshing = False
+                self._bg_check_remote = False
 
     def _evaluate_against_target(
         self,
@@ -1002,7 +1012,7 @@ class AsrModelUpdateManager:
         change_desc = _describe_changed_files(changed)
         dismissed = target.pair_key in dismissed_pairs
         target_rev_short = target.revision[:7]
-        if explicit_remote:
+        if target.source == "hf_latest":
             notice_summary = (
                 f"检测到 HF 新版语音识别模型（{change_desc}，约 {size_label}），当前本地版本仍可正常使用。"
             )
@@ -1059,6 +1069,7 @@ class AsrModelUpdateManager:
             if self._state["state"] in ("downloading", "verifying"):
                 return dict(self._state)
             remote = self._remote_candidate
+            remote_explicit = self._remote_candidate_explicit
 
         snap = self.settings.current()
         if is_custom_asr_model(snap):
@@ -1192,7 +1203,7 @@ class AsrModelUpdateManager:
                     active,
                     target,
                     dismissed_pairs,
-                    explicit_remote=(remote is not None),
+                    explicit_remote=(remote is not None and remote_explicit),
                 )
 
         with self._lock:
@@ -1204,20 +1215,34 @@ class AsrModelUpdateManager:
             self._emit()
         return snap_out
 
-    def check_hf_latest(self) -> dict[str, Any]:
-        """On-demand online check against HuggingFace for the latest default MOSS weights."""
+    def check_hf_latest(self, *, background: bool = False) -> dict[str, Any]:
+        """Check HuggingFace for the latest default MOSS weights.
+
+        When ``background=True``, runs silently: honors ``JAV_SUB_DISABLE_UPDATE_CHECK``
+        and prior dismissals, skips when local default weights are absent or customized,
+        keeps bundled status untouched if HF matches it or has no change, and ignores
+        network errors without entering ``error`` state.
+        """
         with self._lock:
             if self._state["state"] in ("downloading", "verifying"):
                 return dict(self._state)
 
         snap = self.settings.current()
+        if background and snap.get("JAV_SUB_DISABLE_UPDATE_CHECK", False):
+            return self.status()
         if is_custom_asr_model(snap):
+            if background:
+                return self.status()
             return self.refresh_local_status(allow_compute_hash=True, emit=True)
 
-        with self._lock:
-            self._state["state"] = "checking"
-            self._state["message"] = "正在检查 HuggingFace 最新模型权重..."
-        self._emit()
+        if background:
+            if inspect_local_asr_pair(self.paths, snap, allow_compute_hash=True) is None:
+                return self.status()
+        else:
+            with self._lock:
+                self._state["state"] = "checking"
+                self._state["message"] = "正在检查 HuggingFace 最新模型权重..."
+            self._emit()
 
         try:
             bundled = get_bundled_asr_spec()
@@ -1227,11 +1252,19 @@ class AsrModelUpdateManager:
                 model_file=bundled.model_file,
                 mmproj_file=bundled.mmproj_file,
             )
+            if background and remote.pair_key == bundled.pair_key:
+                return self.status()
+
             active = inspect_local_asr_pair(self.paths, snap, allow_compute_hash=True)
             if active is None:
+                if background:
+                    return self.status()
                 size_label = format_byte_size(remote.model_bytes + remote.mmproj_bytes)
                 with self._lock:
+                    if self._state["state"] in ("downloading", "verifying"):
+                        return dict(self._state)
                     self._remote_candidate = remote
+                    self._remote_candidate_explicit = True
                     self._state.update(
                         state="available",
                         ready=False,
@@ -1260,14 +1293,24 @@ class AsrModelUpdateManager:
                 active,
                 remote,
                 dismissed_pairs,
-                explicit_remote=True,
+                explicit_remote=not background,
             )
+            if background and not evaluated["update_available"]:
+                return self.status()
             with self._lock:
+                if self._state["state"] in ("downloading", "verifying"):
+                    return dict(self._state)
+                if background and self._remote_candidate_explicit:
+                    return dict(self._state)
                 self._remote_candidate = remote if evaluated["update_available"] else None
+                self._remote_candidate_explicit = (not background) and evaluated["update_available"]
                 self._state.update(evaluated)
             self._emit()
             return self.status()
         except Exception as exc:
+            if background:
+                logger.debug("Background HF ASR model update check skipped: %s", exc)
+                return self.status()
             with self._lock:
                 self._state["state"] = "error"
                 self._state["message"] = f"检查模型更新失败：{exc}"
@@ -1281,6 +1324,7 @@ class AsrModelUpdateManager:
             if not m_sha or not p_sha:
                 return dict(self._state)
             self._remote_candidate = None
+            self._remote_candidate_explicit = False
         dismissed = read_dismissed_asr_pairs(self.paths)
         dismissed.add(make_pair_key(m_sha, p_sha))
         save_dismissed_asr_pairs(self.paths, dismissed)
@@ -1401,6 +1445,7 @@ class AsrModelUpdateManager:
             )
             with self._lock:
                 self._remote_candidate = None
+                self._remote_candidate_explicit = False
                 self._state["state"] = "idle"
             self.refresh_local_status(allow_compute_hash=False, emit=False)
             with self._lock:

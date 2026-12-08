@@ -404,6 +404,138 @@ def test_asr_model_updater_paired_manifest_opt_in_dismiss_and_hf_precedence(
     assert st_custom["show_sidebar_notice"] is False
 
 
+def test_asr_model_background_hf_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+
+    from asr.moss_spec import DEFAULT_ASR_MMPROJ_FILE, DEFAULT_ASR_MODEL_FILE, DEFAULT_ASR_MODEL_REPO
+    from core import model_updater as mu_mod
+    from core.hub import repo_dir_slug
+    from core.settings import SettingsManager
+
+    sha = lambda b: hashlib.sha256(b).hexdigest()  # noqa: E731
+    bun_m, bun_p = b"bundled-model-v1", b"bundled-mmproj-v1"
+    hf_m = b"hf-newer-model-v2"
+    rev_bun, rev_hf = "a" * 40, "b" * 40
+
+    bundled_spec = mu_mod.AsrModelTargetSpec(
+        repo=DEFAULT_ASR_MODEL_REPO,
+        revision=rev_bun,
+        model_file=DEFAULT_ASR_MODEL_FILE,
+        mmproj_file=DEFAULT_ASR_MMPROJ_FILE,
+        model_sha256=sha(bun_m),
+        mmproj_sha256=sha(bun_p),
+        model_bytes=len(bun_m),
+        mmproj_bytes=len(bun_p),
+        source="bundled",
+    )
+    hf_same_spec = mu_mod.AsrModelTargetSpec(
+        repo=DEFAULT_ASR_MODEL_REPO,
+        revision=rev_bun,
+        model_file=DEFAULT_ASR_MODEL_FILE,
+        mmproj_file=DEFAULT_ASR_MMPROJ_FILE,
+        model_sha256=sha(bun_m),
+        mmproj_sha256=sha(bun_p),
+        model_bytes=len(bun_m),
+        mmproj_bytes=len(bun_p),
+        source="hf_latest",
+    )
+    hf_newer_spec = mu_mod.AsrModelTargetSpec(
+        repo=DEFAULT_ASR_MODEL_REPO,
+        revision=rev_hf,
+        model_file=DEFAULT_ASR_MODEL_FILE,
+        mmproj_file=DEFAULT_ASR_MMPROJ_FILE,
+        model_sha256=sha(hf_m),
+        mmproj_sha256=sha(bun_p),
+        model_bytes=len(hf_m),
+        mmproj_bytes=len(bun_p),
+        source="hf_latest",
+    )
+
+    remote_box: dict[str, Any] = {"spec": hf_newer_spec, "error": None, "calls": 0}
+
+    def _fake_fetch(*_a: Any, **_kw: Any) -> mu_mod.AsrModelTargetSpec:
+        remote_box["calls"] += 1
+        if remote_box["error"] is not None:
+            raise remote_box["error"]
+        return remote_box["spec"]
+
+    monkeypatch.setattr(mu_mod, "get_bundled_asr_spec", lambda: bundled_spec)
+    monkeypatch.setattr(mu_mod, "fetch_hf_asr_latest", _fake_fetch)
+
+    ws = WorkspacePaths(tmp_path / "bg_model_ws")
+    ws.ensure_runtime_dirs()
+    settings = SettingsManager(ws)
+    mgr = mu_mod.AsrModelUpdateManager(ws, settings)
+
+    # 1. No local weights yet -> skips remote HF call completely.
+    st_empty = mgr.check_hf_latest(background=True)
+    assert remote_box["calls"] == 0
+    assert st_empty["state"] == "idle"
+
+    # Seed local weights matching bundled spec.
+    local_dir = ws.models_dir / repo_dir_slug(DEFAULT_ASR_MODEL_REPO)
+    local_dir.mkdir(parents=True, exist_ok=True)
+    (local_dir / DEFAULT_ASR_MODEL_FILE).write_bytes(bun_m)
+    (local_dir / DEFAULT_ASR_MMPROJ_FILE).write_bytes(bun_p)
+    st_local = mgr.status(refresh=True, allow_compute_hash=True)
+    assert st_local["state"] == "up_to_date"
+    assert st_local["source"] == "bundled"
+
+    # 2. Auto-check disabled -> skips remote HF call completely.
+    settings.save({"JAV_SUB_DISABLE_UPDATE_CHECK": "1"})
+    st_disabled = mgr.check_hf_latest(background=True)
+    assert remote_box["calls"] == 0
+    assert st_disabled["state"] == "up_to_date"
+    settings.save({"JAV_SUB_DISABLE_UPDATE_CHECK": "0"})
+
+    # 3. Remote matches bundled -> leaves bundled status untouched.
+    remote_box["spec"] = hf_same_spec
+    st_same = mgr.check_hf_latest(background=True)
+    assert remote_box["calls"] == 1
+    assert st_same["state"] == "up_to_date"
+    assert st_same["source"] == "bundled"
+
+    # 4. Network error in background mode -> swallowed without entering error state.
+    remote_box["error"] = RuntimeError("offline timeout")
+    st_err = mgr.check_hf_latest(background=True)
+    assert remote_box["calls"] == 2
+    assert st_err["state"] == "up_to_date"
+    remote_box["error"] = None
+
+    # 5. Newer HF pair discovered via startup background refresh -> surfaces sidebar notice.
+    remote_box["spec"] = hf_newer_spec
+    mgr.start_background_refresh(check_remote=True)
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        st_bg = mgr.status()
+        if st_bg["source"] == "hf_latest" and st_bg["update_available"]:
+            break
+        time.sleep(0.02)
+    st_bg = mgr.status()
+    assert st_bg["state"] == "available"
+    assert st_bg["source"] == "hf_latest"
+    assert st_bg["update_available"] is True
+    assert st_bg["show_sidebar_notice"] is True
+    assert st_bg["changed_files"] == ["model"]
+    assert "HF" in st_bg["notice_summary"]
+
+    # 6. Dismiss is preserved across background re-checks and status(refresh=True),
+    #    while an explicit manual check re-surfaces the notice.
+    st_dismissed = mgr.dismiss_current_update()
+    assert st_dismissed["show_sidebar_notice"] is False
+
+    st_bg_again = mgr.check_hf_latest(background=True)
+    assert st_bg_again["update_available"] is True
+    assert st_bg_again["dismissed"] is True
+    assert st_bg_again["show_sidebar_notice"] is False
+    assert st_bg_again["can_update"] is True
+    assert mgr.status(refresh=True, allow_compute_hash=True)["show_sidebar_notice"] is False
+
+    st_manual = mgr.check_hf_latest()
+    assert st_manual["update_available"] is True
+    assert st_manual["show_sidebar_notice"] is True
+
+
 def _make_mock_release_fixture(
     *,
     version: str = "1.2.0",
