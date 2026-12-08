@@ -535,6 +535,24 @@ def test_asr_model_background_hf_check(tmp_path: Path, monkeypatch: pytest.Monke
     assert st_manual["update_available"] is True
     assert st_manual["show_sidebar_notice"] is True
 
+    # 7. Concurrent local refresh started before HF discovery must not overwrite newer HF state.
+    mgr_race = mu_mod.AsrModelUpdateManager(ws, settings)
+    orig_inspect = mu_mod.inspect_local_asr_pair
+    injected = {"done": False}
+
+    def _race_inspect(*args: Any, **kwargs: Any) -> Any:
+        pair = orig_inspect(*args, **kwargs)
+        if not injected["done"]:
+            injected["done"] = True
+            mgr_race.check_hf_latest(background=True)
+        return pair
+
+    monkeypatch.setattr(mu_mod, "inspect_local_asr_pair", _race_inspect)
+    st_stale = mgr_race.refresh_local_status(allow_compute_hash=True, emit=False)
+    assert st_stale["source"] == "hf_latest"
+    assert st_stale["update_available"] is True
+    assert mgr_race.status()["source"] == "hf_latest"
+
 
 def _make_mock_release_fixture(
     *,

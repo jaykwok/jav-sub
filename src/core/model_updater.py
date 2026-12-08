@@ -1209,6 +1209,11 @@ class AsrModelUpdateManager:
         with self._lock:
             if self._state["state"] in ("downloading", "verifying"):
                 return dict(self._state)
+            if not next_state["is_custom"] and (
+                self._remote_candidate is not remote
+                or self._remote_candidate_explicit != remote_explicit
+            ):
+                return dict(self._state)
             self._state.update(next_state)
             snap_out = dict(self._state)
         if emit:
