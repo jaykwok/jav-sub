@@ -916,3 +916,98 @@ def test_lightweight_update_web_and_cli_paths_and_fallbacks(
             bootstrap.run_cli_online_update(ws.root, yes=True)
     finally:
         srv.shutdown()
+
+
+def test_asr_model_updater_check_race_does_not_clobber_update_or_newer_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    import time
+
+    from asr.moss_spec import DEFAULT_ASR_MMPROJ_FILE, DEFAULT_ASR_MODEL_FILE, DEFAULT_ASR_MODEL_REPO
+    from core import model_updater as mu_mod
+    from core.settings import SettingsManager
+
+    ws = WorkspacePaths(tmp_path / "mu_race_ws")
+    ws.ensure_runtime_dirs()
+    mgr = mu_mod.AsrModelUpdateManager(ws, SettingsManager(ws))
+
+    def _spec(rev: str) -> mu_mod.AsrModelTargetSpec:
+        return mu_mod.AsrModelTargetSpec(
+            repo=DEFAULT_ASR_MODEL_REPO,
+            revision=rev,
+            model_file=DEFAULT_ASR_MODEL_FILE,
+            mmproj_file=DEFAULT_ASR_MMPROJ_FILE,
+            model_sha256="1" * 64,
+            mmproj_sha256="2" * 64,
+            model_bytes=10,
+            mmproj_bytes=10,
+            source="hf_latest",
+        )
+
+    monkeypatch.setattr(mu_mod, "get_bundled_asr_spec", lambda: _spec("a" * 40))
+    monkeypatch.setattr(mu_mod, "inspect_local_asr_pair", lambda *_a, **_kw: None)
+
+    # 1. A manual check timing out after start_update() must not reset downloading state or allow a second worker.
+    check_entered = threading.Event()
+    release_check = threading.Event()
+    dl_entered = threading.Event()
+    release_dl = threading.Event()
+    dl_starts: list[int] = []
+
+    def _slow_failing_fetch(*_a: Any, **_kw: Any) -> mu_mod.AsrModelTargetSpec:
+        check_entered.set()
+        release_check.wait(timeout=5.0)
+        raise TimeoutError("stale check timed out")
+
+    def _slow_download(*_a: Any, **_kw: Any) -> tuple[Path, Path]:
+        dl_starts.append(1)
+        dl_entered.set()
+        release_dl.wait(timeout=5.0)
+        raise mu_mod.JobCancelledError("stop")
+
+    monkeypatch.setattr(mu_mod, "fetch_hf_asr_latest", _slow_failing_fetch)
+    monkeypatch.setattr(mu_mod, "_download_and_stage_pair", _slow_download)
+
+    t_chk = threading.Thread(target=mgr.check_hf_latest)
+    t_chk.start()
+    assert check_entered.wait(timeout=5.0)
+
+    mgr.start_update()
+    assert dl_entered.wait(timeout=5.0)
+
+    release_check.set()
+    t_chk.join(timeout=5.0)
+    assert mgr.is_updating() is True
+    assert mgr.status()["state"] == "downloading"
+    mgr.start_update()
+    assert dl_starts == [1]
+
+    release_dl.set()
+    deadline = time.monotonic() + 5.0
+    while mgr.is_updating() and time.monotonic() < deadline:
+        time.sleep(0.02)
+
+    # 2. A slower earlier check completing after a newer check must not overwrite the newer revision.
+    first_entered = threading.Event()
+    release_first = threading.Event()
+    call_idx = 0
+
+    def _out_of_order_fetch(*_a: Any, **_kw: Any) -> mu_mod.AsrModelTargetSpec:
+        nonlocal call_idx
+        call_idx += 1
+        if call_idx == 1:
+            first_entered.set()
+            release_first.wait(timeout=5.0)
+            return _spec("c" * 40)
+        return _spec("d" * 40)
+
+    monkeypatch.setattr(mu_mod, "fetch_hf_asr_latest", _out_of_order_fetch)
+    t1 = threading.Thread(target=mgr.check_hf_latest)
+    t1.start()
+    assert first_entered.wait(timeout=5.0)
+    mgr.check_hf_latest()
+    assert mgr.status()["target_revision"] == "d" * 40
+    release_first.set()
+    t1.join(timeout=5.0)
+    assert mgr.status()["target_revision"] == "d" * 40

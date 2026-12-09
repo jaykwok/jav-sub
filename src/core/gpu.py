@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from core.errors import AppError, FatalCudaError, JobCancelledError
+from core.paths import no_window_kwargs as _no_window_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -28,12 +29,6 @@ class GpuDeviceInfo:
     free_mb: int
     used_mb: int
     driver_version: str = ""
-
-
-def _no_window_kwargs() -> dict[str, Any]:
-    if os.name == "nt":
-        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
-    return {}
 
 
 def find_nvidia_smi() -> str | None:

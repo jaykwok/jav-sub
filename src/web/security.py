@@ -15,7 +15,6 @@ from starlette.responses import JSONResponse, Response
 
 from core.media import VIDEO_EXTENSIONS
 
-LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 

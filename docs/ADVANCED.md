@@ -1,6 +1,6 @@
 # 进阶设置与排错
 
-[返回使用说明](../README.md) · [启动与下载](#启动与下载) · [API 翻译](#api-翻译) · [本地翻译](#本地翻译) · [显卡与取消](#显卡与取消) · [结果与恢复](#结果与恢复) · [配置校验](#配置校验) · [从源码运行](#从源码运行) · [反馈问题](#反馈问题)
+[返回使用说明](../README.md) · [启动与下载](#启动与下载) · [API 翻译](#api-翻译) · [本地翻译](#本地翻译) · [翻译风格与词表](#翻译风格与词表) · [显卡与取消](#显卡与取消) · [结果与恢复](#结果与恢复) · [配置校验](#配置校验) · [从源码运行](#从源码运行) · [反馈问题](#反馈问题)
 
 本文补充 README 未展开的参数设置、命令行用法、排错方法与源码运行步骤。初次使用建议先按 [快速开始](../README.md#快速开始) 测试一个短视频。
 
@@ -34,7 +34,7 @@
 
 ### 下载慢或连接失败
 
-首次启动时程序会测速并询问是否配置代理。安装完成后，也可在控制台左侧展开 **网络代理**，选择 `http`、`https` 或 `socks5`，填写主机与端口后开启开关，点击 **测试连接** 验证 Hugging Face 连通性。启动时也可直接通过命令行传入代理：
+首次启动时程序会测速并询问是否配置代理。安装完成后，也可在控制台左侧展开 **网络代理**，选择 `http`、`https` 或 `socks5`，填写主机与端口后开启开关，点击 **测试连接** 验证 Hugging Face 连通性；如需使用 Hugging Face 镜像站，可在 `config/config.json` 中设置 `HF_ENDPOINT`。启动时也可直接通过命令行传入代理：
 
 ```powershell
 .\jav-sub-cli.cmd --proxy http://127.0.0.1:7890
@@ -88,22 +88,30 @@ API 翻译与本地翻译均按批处理，遇到空译文、原文回显、假�
 
 - **共享 CUDA 运行库**：MOSS 语音识别与本地翻译共用 `./models/runtime/llama-cpp/` 下的官方 Windows x64 CUDA 13.5 运行库（`b12774` 及配套 `cudart` DLL，约 650 MB），缺失时自动下载。
 - **自适应显存**：首次本地翻译自动下载 `Hy-MT3-7B-Q4_K_M.gguf`（约 4.8 GB）。`LLAMACPP_CTX_SIZE` 与 `LLAMACPP_PARALLEL` 默认为 `auto`，启动时根据空闲显存自动选档（8 GB 显卡常用 `4096 × 2 槽`，10–16+ GB 显卡自动扩展至 `6144/8192 × 3–4 槽`），也可在 `config/config.json` 填写整数覆盖。
-- **离线覆盖**：如需手动提供运行库，可下载官方 Windows x64 CUDA 版解压到 `./models/runtime/llama-cpp/`，或在 `config/config.json` 设置 `"LLAMACPP_SERVER_PATH"`。
+- **离线覆盖**：如需手动提供运行库或权重，可将官方 Windows x64 CUDA 运行库解压到 `./models/runtime/llama-cpp/`（或在 `config/config.json` 设置 `LLAMACPP_SERVER_PATH`），并通过 `LLAMACPP_GGUF_PATH`（或 `LLAMACPP_MODEL_REPO` / `LLAMACPP_MODEL_FILE`）指定本地 GGUF 翻译模型。
+
+## 翻译风格与词表
+
+以下设置对 **本地翻译** 与 **API 翻译** 均生效。在控制台 **翻译设置** 中可直接切换 `默认（忠实口语）` / `色气` / `自定义` 风格，点击 **微调** 可调整对应项（持久化到 `config/config.json`）：
+
+- `TRANSLATION_STYLE`：自定义翻译风格提示词（最多 400 字，留空走默认忠实口语）；仅用于设定语气与口吻，勿填写删句或修改 JSON 格式的指令。
+- `TRANSLATION_TERM_MALE` / `TRANSLATION_TERM_FEMALE`：中文目标语言下的默认部位译词（默认 `肉棒` / `小穴`，最多 16 字）；自动覆盖常见平/片假名变体，留空则由模型按原文自译。
+- `TRANSLATION_CUSTOM_GLOSSARY`：自定义术语表，每行 `日文-译文`（也支持 `词1/词2-译文` 同义词合并写法），优先级高于默认部位译词。
 
 ## 显卡与取消
 
 ### CUDA 不可用或显存不足
 
-语音识别与本地翻译均使用 NVIDIA CUDA 加速，不支持 CPU 回退。语音识别最低需要 4 GB 显存（`ASR_MIN_PHYSICAL_VRAM_MB` 默认 `4096`），搭配本地 7B 翻译推荐 8 GB 及以上显存。
+语音识别与本地翻译均使用 NVIDIA CUDA 加速（驱动需支持 CUDA 13），不支持 CPU 回退。语音识别最低需要 4 GB 显存（`ASR_MIN_PHYSICAL_VRAM_MB` 默认 `4096`），搭配本地 7B 翻译推荐 8 GB 及以上显存。
 
 ### 语音识别与自定义模型
 
-长视频会自动在低能量停顿处按默认 180 秒上限分块识别，并结合原文句末与停顿边界整理字幕时间轴。常用高级配置项可在 `config/config.json` 中设置：
+长视频会自动在低能量停顿处按默认 180 秒目标上限分块识别（尾段过短时最多顺延 15% 合并，避免切出极短碎片），并结合原文句末与停顿边界整理字幕时间轴。常用高级配置项可在 `config/config.json` 中设置：
 
 - `ASR_MODEL_REPO` / `ASR_MODEL_FILE` / `ASR_MMPROJ_FILE`：切换默认语音识别仓库或文件名。
 - `ASR_GGUF_PATH` / `ASR_MMPROJ_PATH`：直接指定本地 GGUF 主模型与音频投影文件路径。
 - `ASR_MOSS_HOTWORDS`：补充人名、专有名词等识别热词。
-- `SUBTITLE_FILTER_VOCALISATIONS`：设为 `"1"` 开启纯喘息 / 语气词过滤（默认 `"0"` 关闭，也可在控制台左侧 **翻译设置** 中直接切换）；在断句与翻译前生效，规则阈值位于 `src/subtitles/vocalisation.py` 顶部常量。
+- `SUBTITLE_FILTER_VOCALISATIONS`：设为 `"1"` 开启纯喘息 / 语气词过滤（默认 `"0"` 关闭，也可在控制台左侧 **翻译设置** 中直接切换）；在分句后、翻译与排版前生效，规则阈值位于 `src/subtitles/vocalisation.py` 顶部常量。
 
 ### 取消任务与 GPU 释放
 
@@ -120,18 +128,21 @@ API 翻译与本地翻译均按批处理，遇到空译文、原文回显、假�
 除桌面窗口外，也可使用无头命令行批处理或自检（加 `--json` 输出结构化 JSON / JSONL）：
 
 ```powershell
-# 命令行生成字幕（--mode 支持 zh | bilingual | ja_only）
+# 命令行生成字幕（--mode 支持 zh | bilingual | ja_only；可选 --output-dir / --backend / --target-lang / --max-workers）
 .\jav-sub-cli.cmd run sample-a.mp4 --mode bilingual --json
 
 # 环境与模型状态自检
 .\jav-sub-cli.cmd doctor --json
 
-# 查看或校验配置
+# 查看、校验或修改配置
+.\jav-sub-cli.cmd config show --json
 .\jav-sub-cli.cmd config validate --json
+.\jav-sub-cli.cmd config set TARGET_LANG=繁體中文 SUBTITLE_FILTER_VOCALISATIONS=1
 ```
 
 Web 服务同时提供本地 HTTP 接口（仅监听本机地址）：
 
+- `GET /api/settings`、`POST /api/settings`：读取或保存界面可写配置（未知字段返回 HTTP 422）
 - `POST /api/jobs`：提交任务（输出路径冲突返回 HTTP 409）
 - `GET /api/jobs/{job_id}`：查询任务状态、进度与字幕条数（已删除返回 HTTP 410）
 - `POST /api/jobs/{job_id}/retry`：重试失败或导出失败任务
@@ -151,7 +162,7 @@ Web 服务同时提供本地 HTTP 接口（仅监听本机地址）：
 
 ## 配置校验
 
-`config/config.json` 使用标准 JSON 对象格式，未填写项使用默认值；同名进程环境变量优先于 `config/config.json`。若配置文件格式损坏，界面日志与 `doctor` 会明确提示错误，保存设置时不会覆盖损坏的原文件；数值越界时会自动修正并在日志中提示。
+`config/config.json` 使用标准 JSON 对象格式，未填写项使用默认值；同名进程环境变量优先于 `config/config.json`。若配置文件格式损坏，界面日志与 `doctor` 会明确提示错误，保存设置时不会覆盖损坏的原文件；数值越界或文本超长会自动修正并在日志中提示。保存设置时会自动清理已废弃的旧配置键，并拒绝写入未知配置项。
 
 ## 从源码运行
 

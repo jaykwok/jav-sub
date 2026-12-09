@@ -35,7 +35,7 @@ ROOT = (
     else Path(__file__).resolve().parent
 )
 
-USER_AGENT = "jav-sub/1.1.3"
+USER_AGENT = "jav-sub/1.1.4"
 GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/jaykwok/jav-sub/releases/latest"
 PYPI_UV_JSON_URL = "https://pypi.org/pypi/uv/json"
 PYPI_PROBE_HOST_URL = "https://pypi.org/simple/"
@@ -64,7 +64,6 @@ REQUIRED_IMPORTS = (
     "webview",
 )
 RETIRED_SITE_PACKAGES = ("torch", "torchcodec", "transformers", "accelerate")
-RETIRED_MODEL_PATTERNS = ("qwen3-asr", "ctc_aligner")
 FORBIDDEN_UPDATE_ROOTS = frozenset(
     {".venv", ".python", "models", "config", "outputs", "cache", "logs", "tmp", ".git"}
 )
@@ -270,7 +269,7 @@ def read_local_version(base: Path = ROOT) -> str:
             return m.group(1).strip()
     except OSError:
         pass
-    return "1.1.3"
+    return "1.1.4"
 
 
 def parse_semver(raw: str) -> tuple[int, int, int] | None:
@@ -631,24 +630,13 @@ def maybe_prompt_first_run_proxy(base: Path, *, yes: bool) -> str:
 
 
 def prune_retired_v1_artifacts_once(base: Path = ROOT) -> None:
-    """Clean retired v1.0.x PyTorch/Qwen3/CTC caches when syncing a new environment."""
-    shutil.rmtree(base / "cache" / "torch", ignore_errors=True)
+    """Clean retired v1.0.x PyTorch site-packages inside `.venv` without touching user `models/` or `cache/`."""
     site_pkgs = base / ".venv" / "Lib" / "site-packages"
     if site_pkgs.is_dir():
         for pkg in RETIRED_SITE_PACKAGES:
             shutil.rmtree(site_pkgs / pkg, ignore_errors=True)
             for dist_info in site_pkgs.glob(f"{pkg}-*.dist-info"):
                 shutil.rmtree(dist_info, ignore_errors=True)
-
-    models_dir = base / "models"
-    if models_dir.is_dir():
-        for child in list(models_dir.iterdir()):
-            low = child.name.lower()
-            if any(tok in low for tok in RETIRED_MODEL_PATTERNS):
-                if child.is_dir():
-                    shutil.rmtree(child, ignore_errors=True)
-                else:
-                    child.unlink(missing_ok=True)
 
 
 def sync_environment(

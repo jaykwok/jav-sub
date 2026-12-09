@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -17,6 +20,8 @@ from typing import Any
 
 import psutil
 from filelock import FileLock, Timeout
+
+from core.errors import JobCancelledError
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +53,7 @@ def read_app_version(root: Path | None = None) -> str:
             return match.group(1).strip()
     except OSError:
         pass
-    return "1.1.3"
+    return "1.1.4"
 
 
 @dataclass(frozen=True)
@@ -97,10 +102,6 @@ class WorkspacePaths:
     @property
     def web_db_path(self) -> Path:
         return self.web_cache_dir / "state.db"
-
-    @property
-    def legacy_jobs_json_path(self) -> Path:
-        return self.web_cache_dir / "jobs.json"
 
     @property
     def logs_dir(self) -> Path:
@@ -193,6 +194,30 @@ def write_text_atomic(path: Path, content: str, *, encoding: str = "utf-8") -> N
     write_bytes_atomic(path, content.encode(encoding))
 
 
+def no_window_kwargs() -> dict[str, Any]:
+    """Return `CREATE_NO_WINDOW` subprocess kwargs on Windows to avoid console flashes."""
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {}
+
+
+def sha256_file(
+    path: Path,
+    *,
+    chunk_size: int = 1024 * 1024,
+    cancel_event: threading.Event | None = None,
+    cancel_message: str = "任务已取消",
+) -> str:
+    """Stream lowercase hexadecimal SHA-256 of `path`, optionally polling `cancel_event`."""
+    hasher = hashlib.sha256()
+    with Path(path).open("rb") as fh:
+        while chunk := fh.read(chunk_size):
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCancelledError(cancel_message)
+            hasher.update(chunk)
+    return hasher.hexdigest().lower()
+
+
 def write_json_atomic(path: Path, payload: Any, *, indent: int = 2) -> None:
     text = json.dumps(payload, ensure_ascii=False, indent=indent) + "\n"
     write_text_atomic(path, text, encoding="utf-8")
@@ -263,7 +288,7 @@ class WorkspaceInstanceLock:
                 peers += 1
         return peers
 
-    def release(self, *, preserve_job_ids: set[str] | None = None) -> None:
+    def release(self, *, preserve_job_ids: set[str] | None = None, sweep_tmp: bool = True) -> None:
         if not self._acquired:
             return
         self._acquired = False
@@ -272,7 +297,7 @@ class WorkspaceInstanceLock:
             with lock:
                 self.slot_file.unlink(missing_ok=True)
                 alive = self._prune_dead_slots()
-                if alive == 0:
+                if alive == 0 and sweep_tmp:
                     self._sweep_disposable_tmp(preserve_job_ids=preserve_job_ids or set())
         except (Timeout, OSError):
             self.slot_file.unlink(missing_ok=True)

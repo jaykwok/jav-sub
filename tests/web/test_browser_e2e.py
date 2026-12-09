@@ -449,7 +449,14 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                         "})()"
                     )
                     await _eval("document.getElementById('btn-fetch-models').click()")
-                    await asyncio.sleep(0.3)
+                    for _ in range(40):
+                        fetched = await _eval(
+                            "!document.getElementById('btn-save-translation').classList.contains('btn-save-dirty')"
+                            " && document.querySelectorAll('#api-model-list li').length > 0"
+                        )
+                        if fetched:
+                            break
+                        await asyncio.sleep(0.1)
                     assert await _eval("document.getElementById('btn-save-translation').classList.contains('btn-save-dirty')") is False
                     await _eval(
                         "(() => {"
@@ -467,7 +474,91 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                         "  document.getElementById('btn-save-translation').click();"
                         "})()"
                     )
-                    await asyncio.sleep(0.3)
+                    for _ in range(40):
+                        if not await _eval("document.getElementById('btn-save-translation').classList.contains('btn-save-dirty')"):
+                            break
+                        await asyncio.sleep(0.1)
+                    assert await _eval("document.getElementById('btn-save-translation').classList.contains('btn-save-dirty')") is False
+
+                    # Verify collapsible translation style preset, tune panel, Chinese term visibility, and reset.
+                    assert await _eval("document.getElementById('translation-tune-panel').hidden") is True
+                    assert await _eval("document.getElementById('api-style-preset').value") == "default"
+                    await _eval(
+                        "(() => {"
+                        "  const s = document.getElementById('api-style-preset');"
+                        "  s.value = 'spicy'; s.dispatchEvent(new Event('change', {bubbles:true}));"
+                        "})()"
+                    )
+                    assert await _eval("document.getElementById('btn-save-translation').classList.contains('btn-save-dirty')") is True
+                    assert await _eval("document.getElementById('api-translation-style').value.includes('色气')") is True
+                    # Selecting 'custom' while collapsed auto-expands the tune panel; switching back auto-collapses it
+                    # even after style textarea blurs without typing (e.g. clicking back into the preset <select>).
+                    await _eval(
+                        "(() => {"
+                        "  const s = document.getElementById('api-style-preset');"
+                        "  s.value = 'custom'; s.dispatchEvent(new Event('change', {bubbles:true}));"
+                        "  document.getElementById('api-translation-style').blur();"
+                        "})()"
+                    )
+                    assert await _eval("document.getElementById('translation-tune-panel').hidden") is False
+                    assert await _eval("document.getElementById('api-style-preset').value") == "custom"
+                    await _eval(
+                        "(() => {"
+                        "  const s = document.getElementById('api-style-preset');"
+                        "  s.value = 'spicy'; s.dispatchEvent(new Event('change', {bubbles:true}));"
+                        "})()"
+                    )
+                    assert await _eval("document.getElementById('translation-tune-panel').hidden") is True
+                    # Same auto-collapse when switching from 'custom' back to 'default'.
+                    await _eval(
+                        "(() => {"
+                        "  const s = document.getElementById('api-style-preset');"
+                        "  s.value = 'custom'; s.dispatchEvent(new Event('change', {bubbles:true}));"
+                        "  s.value = 'default'; s.dispatchEvent(new Event('change', {bubbles:true}));"
+                        "})()"
+                    )
+                    assert await _eval("document.getElementById('translation-tune-panel').hidden") is True
+                    # Manually opening via '微调' stays open when switching presets.
+                    await _eval("document.getElementById('btn-toggle-style-tune').click()")
+                    assert await _eval("document.getElementById('translation-tune-panel').hidden") is False
+                    await _eval(
+                        "(() => {"
+                        "  const s = document.getElementById('api-style-preset');"
+                        "  s.value = 'custom'; s.dispatchEvent(new Event('change', {bubbles:true}));"
+                        "  s.value = 'spicy'; s.dispatchEvent(new Event('change', {bubbles:true}));"
+                        "})()"
+                    )
+                    assert await _eval("document.getElementById('translation-tune-panel').hidden") is False
+                    assert await _eval("document.getElementById('translation-terms-field').hidden") is False
+                    # Switching target language to English hides Chinese body-term inputs, then restore.
+                    await _eval(
+                        "(() => {"
+                        "  const lang = document.getElementById('api-target-lang');"
+                        "  lang.value = 'English'; lang.dispatchEvent(new Event('change', {bubbles:true}));"
+                        "})()"
+                    )
+                    assert await _eval("document.getElementById('translation-terms-field').hidden") is True
+                    await _eval(
+                        "(() => {"
+                        "  const lang = document.getElementById('api-target-lang');"
+                        "  lang.value = '繁體中文'; lang.dispatchEvent(new Event('change', {bubbles:true}));"
+                        "  const m = document.getElementById('api-term-male');"
+                        "  m.value = ''; m.dispatchEvent(new Event('input', {bubbles:true}));"
+                        "  const g = document.getElementById('api-glossary');"
+                        "  g.value = '田中-Tanaka'; g.dispatchEvent(new Event('input', {bubbles:true}));"
+                        "})()"
+                    )
+                    assert await _eval("document.getElementById('style-tune-dot').hidden") is False
+                    # Reset restores style and default body terms without clearing custom glossary.
+                    await _eval("document.getElementById('btn-reset-style').click()")
+                    assert await _eval("document.getElementById('api-style-preset').value") == "default"
+                    assert await _eval("document.getElementById('api-term-male').value") == "肉棒"
+                    assert await _eval("document.getElementById('api-glossary').value") == "田中-Tanaka"
+                    await _eval("document.getElementById('btn-save-translation').click()")
+                    for _ in range(40):
+                        if not await _eval("document.getElementById('btn-save-translation').classList.contains('btn-save-dirty')"):
+                            break
+                        await asyncio.sleep(0.1)
                     assert await _eval("document.getElementById('btn-save-translation').classList.contains('btn-save-dirty')") is False
 
                     # Verify 4-item input context menu (Cut/Copy/Paste/Select All).

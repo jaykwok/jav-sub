@@ -131,10 +131,6 @@ class PipelineRunner:
         )
         job_logger: logging.Logger | None = None
         log_handler: logging.FileHandler | None = None
-        if run_log_path is not None:
-            job_logger, log_handler = _create_job_logger(
-                run_log_path, f"jav_sub.job.{job_id}.{run_id}"
-            )
 
         def _log(msg: str, *, level: str = "info") -> None:
             if job_logger is not None:
@@ -185,6 +181,10 @@ class PipelineRunner:
         chunks_tmp_dir = job_tmp_dir / "chunks"
 
         try:
+            if run_log_path is not None:
+                job_logger, log_handler = _create_job_logger(
+                    run_log_path, f"jav_sub.job.{job_id}.{run_id}"
+                )
             # Fast-path export recovery if a verified generation already exists for this job.
             existing_gen_str = str(job.get("generation_dir") or "").strip()
             if existing_gen_str:

@@ -170,7 +170,7 @@
               </span>
             </summary>
             <div class="collapsible-body">
-              <div class="switch-row" title="开启后在断句与翻译前自动移除连续纯喘息/语气词刷屏及高密度喘息段内的孤立单音节叹息，保留疑问句、笑声、高潮词干与正常应答（对仅日文模式同样生效）">
+              <div class="switch-row" title="开启后在分句与初始时间分配后、翻译与排版前自动移除连续纯喘息/语气词刷屏及高密度喘息段内的孤立单音节叹息，保留疑问句、笑声、高潮词干与正常应答（对仅日文模式同样生效）">
                 <span>过滤纯喘息 / 语气词</span>
                 <label class="switch">
                   <input type="checkbox" id="filter-vocalisations">
@@ -247,10 +247,62 @@
                 </select>
               </label>
 
-              <label class="field" id="translation-glossary-field">
-                <span class="field-label">术语表（每行一条：日文-译文）</span>
-                <textarea id="api-glossary" rows="3" placeholder="ちんぽ-肉棒&#10;チンポ-肉棒"></textarea>
-              </label>
+              <div class="field" id="translation-style-field">
+                <label class="field-label" for="api-style-preset">翻译风格</label>
+                <div class="style-picker-row">
+                  <select id="api-style-preset">
+                    <option value="default" selected>默认（忠实口语）</option>
+                    <option value="spicy">色气</option>
+                    <option value="custom">自定义</option>
+                  </select>
+                  <button
+                    class="btn btn-secondary btn-sm style-tune-btn"
+                    id="btn-toggle-style-tune"
+                    type="button"
+                    aria-expanded="false"
+                    aria-controls="translation-tune-panel"
+                  >
+                    <span>微调</span>
+                    <span class="tune-dot" id="style-tune-dot" hidden aria-hidden="true"></span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="tune-panel" id="translation-tune-panel" hidden>
+                <div class="field">
+                  <div class="field-label-row">
+                    <label class="field-label" for="api-translation-style">风格提示词</label>
+                    <button class="link-reset-btn" id="btn-reset-style" type="button" hidden>恢复默认</button>
+                  </div>
+                  <textarea
+                    id="api-translation-style"
+                    rows="2"
+                    maxlength="400"
+                    placeholder="留空即默认忠实口语；勿写删句、合并或改格式要求"
+                  ></textarea>
+                </div>
+
+                <div class="field" id="translation-terms-field">
+                  <span class="field-label">默认部位译词</span>
+                  <div class="term-pair-grid">
+                    <label class="prefix-input">
+                      <span class="prefix-tag">男</span>
+                      <input type="text" id="api-term-male" maxlength="16" placeholder="自译" aria-label="男性默认部位译词">
+                    </label>
+                    <label class="prefix-input">
+                      <span class="prefix-tag">女</span>
+                      <input type="text" id="api-term-female" maxlength="16" placeholder="自译" aria-label="女性默认部位译词">
+                    </label>
+                  </div>
+                  <span class="hint-text">自动覆盖常见假名变体；留空由模型按原文自译。</span>
+                </div>
+
+                <label class="field" id="translation-glossary-field">
+                  <span class="field-label">自定义术语表（每行：日文-译文）</span>
+                  <textarea id="api-glossary" rows="3" placeholder="例：田中-Tanaka&#10;支持合并：词1/词2-译文"></textarea>
+                  <span class="hint-text">优先级高于默认部位译词。</span>
+                </label>
+              </div>
 
               <button class="btn btn-secondary btn-block" id="btn-save-translation" type="button">保存翻译设置</button>
             </div>

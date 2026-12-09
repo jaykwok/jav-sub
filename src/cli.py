@@ -15,7 +15,7 @@ from core.gpu import probe_nvidia_gpus
 from core.hub import check_gguf_ready, check_llama_runtime_ready
 from core.media import find_media_tool
 from core.model_updater import inspect_local_asr_pair
-from core.paths import WorkspacePaths, default_paths, read_app_version
+from core.paths import WorkspaceInstanceLock, WorkspacePaths, default_paths, read_app_version
 from core.settings import (
     SPEC_BY_KEY,
     VALID_SUBTITLE_MODES,
@@ -207,16 +207,22 @@ def run_cli(argv: list[str], *, paths: WorkspacePaths | None = None) -> int:
             lambda ev: print(ev.message, flush=True) if ev.kind == "log" and ev.message else None
         )
 
-    store = JobStore(ws.web_db_path)
-    runner = PipelineRunner(ws, settings, store, event_bus=bus)
-    cancel_ev = threading.Event()
-
+    instance_lock = WorkspaceInstanceLock(ws)
+    instance_lock.acquire()
+    store: JobStore | None = None
+    runner: PipelineRunner | None = None
     prev_sigint = signal.getsignal(signal.SIGINT)
-    signal.signal(signal.SIGINT, lambda *_a: cancel_ev.set())
 
     exit_code = 0
     results = []
     try:
+        store = JobStore(
+            ws.web_db_path,
+            recover_interrupted=instance_lock.active_peer_count() == 0,
+        )
+        runner = PipelineRunner(ws, settings, store, event_bus=bus)
+        cancel_ev = threading.Event()
+        signal.signal(signal.SIGINT, lambda *_a: cancel_ev.set())
         reqs = [
             NewJobRequest(
                 video_path=Path(v),
@@ -249,7 +255,17 @@ def run_cli(argv: list[str], *, paths: WorkspacePaths | None = None) -> int:
             sys.stdout.flush()
     finally:
         signal.signal(signal.SIGINT, prev_sigint)
-        runner.shutdown()
-        store.close()
+        failed_ids: set[str] = set()
+        can_sweep = False
+        if runner is not None:
+            runner.shutdown()
+        if store is not None:
+            try:
+                failed_ids = store.failed_job_ids()
+                can_sweep = True
+            except Exception:
+                pass
+            store.close()
+        instance_lock.release(preserve_job_ids=failed_ids, sweep_tmp=can_sweep)
 
     return exit_code

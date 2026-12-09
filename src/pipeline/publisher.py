@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import shutil
@@ -12,7 +11,13 @@ from pathlib import Path
 from typing import Any
 
 from core.errors import AppError
-from core.paths import WorkspacePaths, replace_atomically, write_bytes_atomic, write_json_atomic
+from core.paths import (
+    WorkspacePaths,
+    replace_atomically,
+    sha256_file as _sha256_file,
+    write_bytes_atomic,
+    write_json_atomic,
+)
 from subtitles.srt import build_srt_and_bilingual_records, write_bilingual_sidecar, write_srt_file
 
 GENERATION_MANIFEST_SCHEMA = "output_generation_v2"
@@ -24,14 +29,6 @@ class PublishedOutput:
     exported_srt_path: Path
     cue_count: int
     export_error: str = ""
-
-
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        while chunk := fh.read(512 * 1024):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def verify_generation_dir(gen_dir: Path) -> dict[str, Any] | None:

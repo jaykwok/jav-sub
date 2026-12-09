@@ -9,7 +9,13 @@ from pathlib import Path
 from typing import Any
 
 from core.paths import write_json_atomic
-from llm.prompt import PROMPT_VERSION, normalize_glossary_text
+from llm.prompt import (
+    PROMPT_VERSION,
+    normalize_glossary_text,
+    normalize_style_text,
+    normalize_term_text,
+)
+from subtitles.zh_style import is_chinese_target
 
 LLM_CACHE_SCHEMA = "llm_cue_cache_v2"
 
@@ -22,23 +28,38 @@ def build_film_cache_key(
     target_lang: str,
     glossary: str,
     reasoning_effort: str,
+    style: str = "",
+    term_male: str = "",
+    term_female: str = "",
 ) -> str:
     cue_digest = hashlib.blake2b(
         json.dumps(
-            [str(c.get("text", "")).strip() for c in cues],
+            [
+                [
+                    str(c.get("text", "")).strip(),
+                    bool(c.get("continues_from_previous")),
+                    bool(c.get("continues_into_next")),
+                ]
+                for c in cues
+            ],
             ensure_ascii=False,
             separators=(",", ":"),
         ).encode("utf-8"),
         digest_size=16,
-    ).hexdigest()
+    )
+    eff_lang = target_lang.strip()
+    zh_target = is_chinese_target(eff_lang)
     meta = {
         "schema": LLM_CACHE_SCHEMA,
         "prompt": PROMPT_VERSION,
-        "cue_digest": cue_digest,
+        "cue_digest": cue_digest.hexdigest(),
         "cue_count": len(cues),
         "backend": backend,
         "model": model_id,
-        "target_lang": target_lang.strip(),
+        "target_lang": eff_lang,
+        "style": normalize_style_text(style),
+        "term_male": normalize_term_text(term_male) if zh_target else "",
+        "term_female": normalize_term_text(term_female) if zh_target else "",
         "glossary": normalize_glossary_text(glossary),
         "effort": reasoning_effort if backend == "openai" else "local",
     }

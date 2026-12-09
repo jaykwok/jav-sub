@@ -11,6 +11,9 @@ from subtitles.zh_style import is_chinese_target
 
 PROMPT_VERSION = "v4.1"
 
+AUTO_MALE_TERM_ROOTS: tuple[str, ...] = ("ちんぽ", "チンポ", "ちんちん", "チンチン")
+AUTO_FEMALE_TERM_ROOTS: tuple[str, ...] = ("まんこ", "マンコ")
+
 # Fullwidth Hiragana (excluding ・ U+30FB and ー U+30FC), Fullwidth Katakana, Halfwidth Katakana.
 _KANA_CLASS = r"\u3041-\u3096\u309D-\u309F\u30A1-\u30FA\u30FD-\u30FF\uFF66-\uFF9F"
 _KANA_RE = re.compile(f"[{_KANA_CLASS}]")
@@ -31,13 +34,21 @@ _WRAP_QUOTE_PAIRS: tuple[tuple[str, str], ...] = (
     ("‘", "’"),
 )
 
+_FULL_TONE_DEFAULT = (
+    "语域和情绪强度跟随原句：露骨、粗俗或亲昵的原文如实表达，不净化不说教；"
+    "也不因为视频题材或场景自行加强语气、添加修饰或把普通对白色情化。"
+)
+_FULL_TONE_STYLED = (
+    "在不歪曲原文核心含义的前提下，语气、口吻与表达风格遵循本次任务中的风格要求；"
+    "日常普通对白保持自然通顺。"
+)
+
 _SYSTEM_PROMPT_FULL = (
     "你是专业日语字幕译者，目标语言是{target_lang}。\n"
     "优先级：原文含义完整准确 > 用户词汇表 > 原句语气与口吻 > 简洁和显示格式。\n"
     "保留否定、条件、程度、时间、数量以及谁对谁做什么；不为了缩短字幕省略关键信息。"
     "上下文只用于消歧与衔接，不补写原文没有的人物、动作、关系或确定性，不替 ASR 猜改原文。\n"
-    "语域和情绪强度跟随原句：露骨、粗俗或亲昵的原文如实表达，不净化不说教；"
-    "也不因为视频题材或场景自行加强语气、添加修饰或把普通对白色情化。\n"
+    "{tone_rule}\n"
     "你会收到聚焦上下文和本次 requested_ids。只输出 requested_ids 对应译文。\n"
     "要求：\n"
     "1. 使用自然口语。简洁以不丢信息为前提；16 字是排版的每行目标，不是每条译文的语义上限。"
@@ -58,9 +69,15 @@ _SYSTEM_PROMPT_FULL = (
     '最终 content 必须是完整 JSON 对象，形如 {{"translations":[{{"id":0,"text":"..."}}]}}，条数严格匹配本次任务，且不能为空。'
 )
 
+_COMPACT_TONE_DEFAULT = "保留否定、条件、施受关系和原句语气，不加戏，不猜改原文，不一律折叠真实重复。"
+_COMPACT_TONE_STYLED = (
+    "保留否定、条件、施受关系，不猜改原文，不一律折叠真实重复。"
+    "在不改变原意的前提下，语气与口吻遵循本次任务中的风格要求，日常普通对白保持自然通顺。"
+)
+
 _SYSTEM_PROMPT_COMPACT = (
     "你是日语字幕译者，目标语言是{target_lang}。含义完整准确优先于压缩和排版；"
-    "保留否定、条件、施受关系和原句语气，不加戏，不猜改原文，不一律折叠真实重复。"
+    "{tone_rule}"
     "有读音依据的人名按日语读音罗马音化，缺少依据保留原名。"
     "词汇表必须遵守；同一短句允许随语境变化。"
     "字幕已按日语原文断句，按 requested_ids 逐条翻译，不重分、不漏译、不重复、不改时间轴。"
@@ -78,6 +95,19 @@ class FormatRetryError(RuntimeError):
 class GlossaryEntry:
     source: str
     target: str
+    is_auto: bool = False
+
+
+def normalize_style_text(raw: str) -> str:
+    text = str(raw or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        return ""
+    lines = [ln.strip() for ln in text.split("\n") if ln.strip()]
+    return " ".join(lines)
+
+
+def normalize_term_text(raw: str) -> str:
+    return re.sub(r"\s+", " ", str(raw or "").replace("\r\n", "\n").replace("\r", "\n")).strip()
 
 
 def parse_glossary(raw: str) -> list[GlossaryEntry]:
@@ -95,17 +125,76 @@ def parse_glossary(raw: str) -> list[GlossaryEntry]:
         sep_match = re.search(r"\s*(?:->|=>|=|→|:|：|-)\s*", item)
         if sep_match is None:
             continue
-        src = item[: sep_match.start()].strip()
+        src_group = item[: sep_match.start()].strip()
         dst = item[sep_match.end() :].strip()
-        if src and dst and src not in seen:
-            seen.add(src)
-            entries.append(GlossaryEntry(source=src, target=dst))
+        if not dst:
+            continue
+        for src in re.split(r"\s*[/／]\s*", src_group):
+            src_clean = src.strip()
+            if src_clean and src_clean not in seen:
+                seen.add(src_clean)
+                entries.append(GlossaryEntry(source=src_clean, target=dst, is_auto=False))
     return entries
 
 
-def normalize_glossary_text(raw: str) -> str:
-    entries = parse_glossary(raw)
+def resolve_glossary_entries(
+    custom_glossary: str,
+    *,
+    target_lang: str,
+    term_male: str = "",
+    term_female: str = "",
+) -> list[GlossaryEntry]:
+    """Combine explicit user glossary entries with optional Chinese default body-term roots.
+
+    Explicit user entries always come first and override matching auto-expanded roots.
+    """
+    entries = parse_glossary(custom_glossary)
+    if not is_chinese_target(target_lang):
+        return entries
+
+    seen = {e.source for e in entries}
+    male = normalize_term_text(term_male)
+    female = normalize_term_text(term_female)
+    if male:
+        for root in AUTO_MALE_TERM_ROOTS:
+            if root not in seen:
+                seen.add(root)
+                entries.append(GlossaryEntry(source=root, target=male, is_auto=True))
+    if female:
+        for root in AUTO_FEMALE_TERM_ROOTS:
+            if root not in seen:
+                seen.add(root)
+                entries.append(GlossaryEntry(source=root, target=female, is_auto=True))
+    return entries
+
+
+def format_glossary_entries(entries: list[GlossaryEntry]) -> str:
     return "\n".join(f"{e.source} -> {e.target}" for e in entries)
+
+
+def normalize_glossary_text(raw: str) -> str:
+    return format_glossary_entries(parse_glossary(raw))
+
+
+def _build_default_terms_note(term_male: str, term_female: str) -> str:
+    male = normalize_term_text(term_male)
+    female = normalize_term_text(term_female)
+    if male and female:
+        return (
+            f"\n原文明确提及男性或女性性器官、且词汇表没有另行指定时，中文默认用词分别为「{male}」「{female}」；"
+            "只用于对应的原文含义，不据此补词。"
+        )
+    if male:
+        return (
+            f"\n原文明确提及男性性器官、且词汇表没有另行指定时，中文默认用词为「{male}」；"
+            "只用于对应的原文含义，不据此补词。"
+        )
+    if female:
+        return (
+            f"\n原文明确提及女性性器官、且词汇表没有另行指定时，中文默认用词为「{female}」；"
+            "只用于对应的原文含义，不据此补词。"
+        )
+    return ""
 
 
 class SourceContext:
@@ -189,17 +278,29 @@ def build_system_prompt(
     *,
     target_lang: str,
     glossary: str,
+    style: str = "",
+    term_male: str = "",
+    term_female: str = "",
     compact: bool = False,
 ) -> str:
     eff_lang = (target_lang or "简体中文").strip() or "简体中文"
-    template = _SYSTEM_PROMPT_COMPACT if compact else _SYSTEM_PROMPT_FULL
-    prompt = template.format(target_lang=eff_lang)
+    has_style = bool(normalize_style_text(style))
+    if compact:
+        template = _SYSTEM_PROMPT_COMPACT
+        tone_rule = _COMPACT_TONE_STYLED if has_style else _COMPACT_TONE_DEFAULT
+    else:
+        template = _SYSTEM_PROMPT_FULL
+        tone_rule = _FULL_TONE_STYLED if has_style else _FULL_TONE_DEFAULT
+    prompt = template.format(target_lang=eff_lang, tone_rule=tone_rule)
     if is_chinese_target(eff_lang):
-        prompt += (
-            "\n原文明确提及性器官、且用户词汇表没有另行指定时，中文默认用词为「肉棒」「小穴」；"
-            "只用于对应的原文含义，不据此补词或加强语气。"
-        )
-    norm_glossary = normalize_glossary_text(glossary)
+        prompt += _build_default_terms_note(term_male, term_female)
+    resolved = resolve_glossary_entries(
+        glossary,
+        target_lang=eff_lang,
+        term_male=term_male,
+        term_female=term_female,
+    )
+    norm_glossary = format_glossary_entries(resolved)
     if norm_glossary:
         prompt += f"\n\n以下词汇表必须严格遵守，不得自行创造译名：\n{norm_glossary}"
     return prompt
@@ -211,6 +312,9 @@ def build_batch_messages(
     *,
     target_lang: str = "简体中文",
     glossary: str = "",
+    style: str = "",
+    term_male: str = "",
+    term_female: str = "",
     compact: bool = False,
     full_prefix_json: str | None = None,
     focus_radius: int = 4,
@@ -218,9 +322,13 @@ def build_batch_messages(
     repair_hint: str = "",
 ) -> list[dict[str, str]]:
     eff_lang = (target_lang or "简体中文").strip() or "简体中文"
+    norm_style = normalize_style_text(style)
     sys_prompt = build_system_prompt(
         target_lang=eff_lang,
         glossary=glossary,
+        style=norm_style,
+        term_male=term_male,
+        term_female=term_female,
         compact=compact,
     )
     ids_json = json.dumps([int(i) for i in requested_ids], ensure_ascii=False)
@@ -242,9 +350,17 @@ def build_batch_messages(
         "【本次任务】",
         f"requested_ids = {ids_json}",
         f"只翻译 requested_ids 中列出的字幕为{eff_lang}。",
-        f"必须只返回这些 id，恰好 {len(requested_ids)} 条，不要返回 context_only 或其他 id。",
-        '每个 `text` 只能是翻译结果本身，输出 JSON：{"translations":[{"id":0,"text":"..."}]}',
     ]
+    if norm_style:
+        task_lines.append(
+            f"注意翻译的风格符合【{norm_style}】，日常普通对白保持自然通顺。"
+        )
+    task_lines.extend(
+        [
+            f"必须只返回这些 id，恰好 {len(requested_ids)} 条，不要返回 context_only 或其他 id。",
+            '每个 `text` 只能是翻译结果本身，输出 JSON：{"translations":[{"id":0,"text":"..."}]}',
+        ]
+    )
     if repair_hint:
         task_lines.append(f"【复译要求】{repair_hint}")
 
@@ -442,8 +558,24 @@ def check_cue_issues(
         issues.append("echo")
     if has_residual_kana(tr_text, target_lang=target_lang):
         issues.append("kana")
-    for entry in glossary_entries:
+    custom_entries = [e for e in glossary_entries if not e.is_auto]
+    auto_entries = [e for e in glossary_entries if e.is_auto]
+    missing_glossary = False
+    for entry in custom_entries:
         if entry.source in ja_text and entry.target not in tr_text:
-            issues.append("glossary")
+            missing_glossary = True
             break
+    if not missing_glossary and auto_entries:
+        # Mask spans covered by explicit user entries so longer overrides
+        # (e.g. `おちんちん -> X`) never collide with shorter auto roots (`ちんちん`).
+        masked_ja = ja_text
+        for entry in sorted(custom_entries, key=lambda e: len(e.source), reverse=True):
+            if entry.source in masked_ja:
+                masked_ja = masked_ja.replace(entry.source, " ")
+        for entry in auto_entries:
+            if entry.source in masked_ja and entry.target not in tr_text:
+                missing_glossary = True
+                break
+    if missing_glossary:
+        issues.append("glossary")
     return issues

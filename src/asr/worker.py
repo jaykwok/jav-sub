@@ -33,16 +33,10 @@ from core.errors import (
 from core.gpu import GpuCoordinator, require_cuda_gpu, terminate_process_tree
 from core.hub import ensure_llama_runtime
 from core.model_updater import ensure_asr_model_pair, inspect_local_asr_pair
-from core.paths import WorkspacePaths, is_frozen
+from core.paths import WorkspacePaths, is_frozen, no_window_kwargs as _no_window_kwargs
 from core.settings import ConfigSnapshot
 
 logger = logging.getLogger(__name__)
-
-
-def _no_window_kwargs() -> dict[str, Any]:
-    if os.name == "nt":
-        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
-    return {}
 
 
 class AsrWorkerManager:
@@ -266,7 +260,6 @@ class AsrWorkerManager:
             uncached = list(chunks)
 
         done_count = len(by_index)
-        failed_chunks = 0
 
         # Prepare per-chunk global-coordinate segments for any already-cached chunks
         # so we can see whether all chunks AND suspect seams are already cached.
@@ -467,61 +460,101 @@ class AsrWorkerManager:
             if on_stage is not None:
                 on_stage("asr_transcribing", done_count, total)
 
-            try:
-                for ch in uncached:
+            def _transcribe_with_restart(
+                wav_path: Path,
+                duration_s: float,
+                max_new_tokens: int,
+                *,
+                cmd_timeout_s: float,
+                attempts: int,
+                label: str,
+            ) -> tuple[dict[str, Any] | None, str]:
+                nonlocal proc
+                err_msg = ""
+                for attempt in range(attempts):
                     if cancel_event is not None and cancel_event.is_set():
                         raise JobCancelledError("任务已取消")
-
-                    max_tokens = compute_moss_max_new_tokens(
-                        ch.duration_s,
-                        explicit_cap=explicit_cap,
-                        tokens_per_second=tok_per_s,
-                    )
                     resp = self._send_command(
                         proc,
                         {
                             "op": "transcribe",
-                            "wav_path": str(ch.wav_path),
-                            "duration_s": ch.duration_s,
+                            "wav_path": str(wav_path),
+                            "duration_s": duration_s,
                             "prompt": prompt,
-                            "max_new_tokens": max_tokens,
+                            "max_new_tokens": max_new_tokens,
                             "tokens_per_second": tok_per_s,
                             "repetition_penalty": rep_pen,
                             "recent_repeat_window": rec_win,
                             "recent_repeat_min_count": rec_min,
                             "recent_repeat_penalty": rec_pen,
                         },
-                        timeout_s=timeout_s,
+                        timeout_s=cmd_timeout_s,
                         cancel_event=cancel_event,
                     )
-                    if not resp.get("ok"):
-                        err_msg = str(resp.get("error") or "未知转写异常")
-                        if resp.get("fatal_cuda") or is_fatal_cuda_error(RuntimeError(err_msg)):
-                            raise FatalCudaError(err_msg)
-                        failed_chunks += 1
-                        logger.warning("Skipping failed ASR chunk %s: %s", ch.index, err_msg)
-                        by_index[ch.index] = []
-                        # Re-ensure worker if previous chunk timed out and killed the process.
-                        if resp.get("timeout"):
-                            proc = self._ensure_worker_loaded(
-                                runtime_dir,
-                                model_path,
-                                mmproj_path,
-                                model_sha256=model_sha256,
-                                mmproj_sha256=mmproj_sha256,
-                                cancel_event=cancel_event,
-                            )
+                    if resp.get("ok"):
+                        if not (resp.get("segments") or []) and (
+                            resp.get("truncated_at_cap") or resp.get("loop_detected")
+                        ):
+                            err_msg = "解码持续截断或重复循环且未产出有效字幕"
+                        else:
+                            return (resp, "")
                     else:
-                        segs = list(resp.get("segments") or [])
-                        raw_text = str(resp.get("raw_text") or "")
-                        if resp.get("bisected"):
-                            logger.warning(
-                                "ASR chunk %s (%.1fs) hit loop/cap and was recovered via automatic sub-chunk bisection (%d segments).",
-                                ch.index,
-                                ch.duration_s,
-                                len(segs),
-                            )
-                        by_index[ch.index] = segs
+                        err_msg = str(resp.get("error") or "未知转写异常")
+                    if resp.get("fatal_cuda") or is_fatal_cuda_error(RuntimeError(err_msg)):
+                        raise FatalCudaError(err_msg)
+                    if resp.get("timeout"):
+                        proc = self._ensure_worker_loaded(
+                            runtime_dir,
+                            model_path,
+                            mmproj_path,
+                            model_sha256=model_sha256,
+                            mmproj_sha256=mmproj_sha256,
+                            cancel_event=cancel_event,
+                        )
+                    if attempt + 1 < attempts:
+                        logger.warning("%s failed on attempt %d, retrying: %s", label, attempt + 1, err_msg)
+                return (None, err_msg)
+
+            try:
+                for ch in uncached:
+                    max_tokens = compute_moss_max_new_tokens(
+                        ch.duration_s,
+                        explicit_cap=explicit_cap,
+                        tokens_per_second=tok_per_s,
+                    )
+                    resp, err_msg = _transcribe_with_restart(
+                        ch.wav_path,
+                        ch.duration_s,
+                        max_tokens,
+                        cmd_timeout_s=timeout_s,
+                        attempts=2,
+                        label=f"ASR chunk {ch.index} ({ch.start_s:.1f}s-{ch.end_s:.1f}s)",
+                    )
+                    if resp is None:
+                        raise AppError(
+                            "ASR_CHUNK_FAILED",
+                            f"语音分块 #{ch.index + 1}（{ch.start_s:.1f}s–{ch.end_s:.1f}s）重试后仍转写失败：{err_msg}。"
+                            "其余已完成分块已缓存，点击重试将自动复用。",
+                        )
+
+                    segs = list(resp.get("segments") or [])
+                    raw_text = str(resp.get("raw_text") or "")
+                    if resp.get("bisected"):
+                        logger.warning(
+                            "ASR chunk %s (%.1fs) hit loop/cap and was recovered via automatic sub-chunk bisection (%d segments).",
+                            ch.index,
+                            ch.duration_s,
+                            len(segs),
+                        )
+                    by_index[ch.index] = segs
+                    if resp.get("truncated_at_cap") or resp.get("loop_detected"):
+                        logger.warning(
+                            "ASR chunk %s (%.1fs) ended with truncation/loop flag; skipping cache write (%d segments).",
+                            ch.index,
+                            ch.duration_s,
+                            len(segs),
+                        )
+                    else:
                         cache.put(
                             sig,
                             ch.pcm_sha256,
@@ -541,50 +574,27 @@ class AsrWorkerManager:
                 for item in seams:
                     if item["cached_segs"] is not None:
                         continue
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise JobCancelledError("任务已取消")
                     seam_dur = float(item["duration_s"])
                     seam_max_tokens = compute_moss_max_new_tokens(
                         seam_dur,
                         explicit_cap=explicit_cap,
                         tokens_per_second=tok_per_s,
                     )
-                    resp = self._send_command(
-                        proc,
-                        {
-                            "op": "transcribe",
-                            "wav_path": str(item["wav_path"]),
-                            "duration_s": seam_dur,
-                            "prompt": prompt,
-                            "max_new_tokens": seam_max_tokens,
-                            "tokens_per_second": tok_per_s,
-                            "repetition_penalty": rep_pen,
-                            "recent_repeat_window": rec_win,
-                            "recent_repeat_min_count": rec_min,
-                            "recent_repeat_penalty": rec_pen,
-                        },
-                        timeout_s=min(timeout_s, 120.0),
-                        cancel_event=cancel_event,
+                    resp, err_msg = _transcribe_with_restart(
+                        Path(item["wav_path"]),
+                        seam_dur,
+                        seam_max_tokens,
+                        cmd_timeout_s=min(timeout_s, 120.0),
+                        attempts=1,
+                        label=f"ASR seam {item['left'].index}->{item['right'].index}",
                     )
-                    if not resp.get("ok"):
-                        err_msg = str(resp.get("error") or "未知接缝重听异常")
-                        if resp.get("fatal_cuda") or is_fatal_cuda_error(RuntimeError(err_msg)):
-                            raise FatalCudaError(err_msg)
+                    if resp is None or resp.get("truncated_at_cap") or resp.get("loop_detected"):
                         logger.warning(
                             "Skipping failed seam repair %s->%s: %s",
                             item["left"].index,
                             item["right"].index,
-                            err_msg,
+                            err_msg or "接缝复听触发截断或重复循环",
                         )
-                        if resp.get("timeout"):
-                            proc = self._ensure_worker_loaded(
-                                runtime_dir,
-                                model_path,
-                                mmproj_path,
-                                model_sha256=model_sha256,
-                                mmproj_sha256=mmproj_sha256,
-                                cancel_event=cancel_event,
-                            )
                         continue
                     seam_segs = list(resp.get("segments") or [])
                     item["cached_segs"] = seam_segs
@@ -599,12 +609,6 @@ class AsrWorkerManager:
                 _cleanup_seam_wavs(seams)
                 max_idle = float(snapshot.get("ASR_STAGE_WORKER_MAX_IDLE_S", 300.0))
                 self._schedule_idle_shutdown(max_idle)
-
-        if failed_chunks > 0 and failed_chunks == len(uncached) and not any(by_index.values()):
-            raise AppError(
-                "ASR_ALL_CHUNKS_FAILED",
-                f"全部 {failed_chunks} 个语音分块均转写超时或失败，任务已中止以防生成空字幕。",
-            )
 
         _apply_seam_repairs(global_map, seams)
         return self._flatten_global_segments(chunks, global_map)
@@ -624,31 +628,6 @@ class AsrWorkerManager:
                     {
                         "start": round(float(seg["start"]), 4),
                         "end": round(float(seg["end"]), 4),
-                        "speaker": str(seg.get("speaker") or ""),
-                        "text": text,
-                    }
-                )
-        merged.sort(key=lambda item: (item["start"], item["end"]))
-        return merged
-
-    @staticmethod
-    def _stitch_chunk_segments(
-        chunks: list[AudioChunkSpec],
-        by_index: dict[int, list[dict[str, Any]]],
-    ) -> list[dict[str, Any]]:
-        merged: list[dict[str, Any]] = []
-        for ch in chunks:
-            offset = ch.start_s
-            for seg in by_index.get(ch.index, ()):
-                text = str(seg.get("text") or "").strip()
-                if not text:
-                    continue
-                s = round(max(ch.start_s, min(ch.end_s, offset + float(seg.get("start", 0.0)))), 4)
-                e = round(max(s, min(ch.end_s, offset + float(seg.get("end", 0.0)))), 4)
-                merged.append(
-                    {
-                        "start": s,
-                        "end": e,
                         "speaker": str(seg.get("speaker") or ""),
                         "text": text,
                     }

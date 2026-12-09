@@ -610,6 +610,149 @@ textarea {
   gap: 6px;
 }
 
+.style-picker-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.style-picker-row select {
+  flex: 1;
+  min-width: 0;
+}
+
+.style-tune-btn {
+  flex-shrink: 0;
+  height: 31px;
+  padding: 0 11px;
+  gap: 5px;
+}
+
+.style-tune-btn[aria-expanded="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  border-color: var(--accent-ring);
+}
+
+.tune-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.tune-dot[hidden] {
+  display: none;
+}
+
+.tune-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px;
+  border-radius: var(--radius-md);
+  background: var(--bg-grouped);
+  border: 1px solid var(--border-hairline);
+}
+
+.tune-panel[hidden],
+.field[hidden] {
+  display: none;
+}
+
+.tune-panel .field {
+  margin-top: 0;
+}
+
+.tune-panel textarea {
+  background: var(--bg-surface);
+  border-color: var(--border-hairline);
+}
+
+.tune-panel textarea:focus {
+  border-color: var(--accent-hover);
+}
+
+.tune-panel #api-translation-style {
+  min-height: 52px;
+}
+
+.field-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.link-reset-btn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--accent-ink);
+  cursor: pointer;
+}
+
+.link-reset-btn:hover {
+  text-decoration: underline;
+}
+
+.link-reset-btn[hidden] {
+  display: none;
+}
+
+.term-pair-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.prefix-input {
+  display: flex;
+  align-items: center;
+  height: 31px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  padding-right: 8px;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.prefix-input:focus-within {
+  border-color: var(--accent-hover);
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
+
+.prefix-tag {
+  flex-shrink: 0;
+  padding: 0 7px 0 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  border-right: 1px solid var(--border-hairline);
+  line-height: 1;
+  user-select: none;
+}
+
+.prefix-input input[type="text"] {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: none;
+  background: transparent;
+  padding: 0 0 0 7px;
+  box-shadow: none;
+}
+
+.prefix-input input[type="text"]:focus {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
 .hint-text {
   margin: 0;
   font-size: 11.5px;

@@ -17,7 +17,7 @@ import numpy as np
 
 from core.errors import AppError, JobCancelledError
 from core.gpu import terminate_process_tree
-from core.paths import WorkspacePaths, default_paths, replace_atomically
+from core.paths import WorkspacePaths, default_paths, no_window_kwargs as _no_window_kwargs, replace_atomically
 
 logger = logging.getLogger(__name__)
 
@@ -39,12 +39,6 @@ def _register_dll_dir_once(directory: Path) -> None:
             _REGISTERED_DLL_DIRS[resolved] = os.add_dll_directory(resolved)
         except OSError:
             pass
-
-
-def _no_window_kwargs() -> dict[str, Any]:
-    if os.name == "nt":
-        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
-    return {}
 
 
 def find_media_tool(name: str, paths: WorkspacePaths | None = None) -> Path:

@@ -20,8 +20,15 @@ import httpx
 
 from core.errors import AppError, JobCancelledError
 from core.events import AppEvent, EventBus
-from core.hub import USER_AGENT
-from core.paths import WorkspacePaths, default_paths, read_app_version, write_bytes_atomic, write_json_atomic
+from core.hub import USER_AGENT, stream_download_verified
+from core.paths import (
+    WorkspacePaths,
+    default_paths,
+    read_app_version,
+    sha256_file as _stream_sha256,
+    write_bytes_atomic,
+    write_json_atomic,
+)
 from core.settings import SettingsManager
 
 logger = logging.getLogger(__name__)
@@ -94,14 +101,6 @@ def validate_safe_relpath(rel_path: str) -> str:
 
 def _is_bin_relpath(rel_path: str) -> bool:
     return rel_path.lower().startswith("bin/")
-
-
-def _stream_sha256(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        while chunk := fh.read(1024 * 1024):
-            h.update(chunk)
-    return h.hexdigest().lower()
 
 
 def _parse_asset_digest(asset: dict[str, Any]) -> str:
@@ -453,34 +452,26 @@ class UpdateManager:
         label: str,
         cancel_ev: threading.Event,
     ) -> None:
-        hasher = hashlib.sha256()
-        with client.stream("GET", url) as resp:
-            resp.raise_for_status()
-            total = int(resp.headers.get("Content-Length") or 0)
-            got = 0
-            with dest_path.open("wb") as fh:
-                for chunk in resp.iter_bytes(chunk_size=512 * 1024):
-                    if cancel_ev.is_set():
-                        raise JobCancelledError("已取消下载更新")
-                    fh.write(chunk)
-                    hasher.update(chunk)
-                    got += len(chunk)
-                    pct = round(min(88.0, (got * 85.0 / total) + 3.0), 1) if total > 0 else 50.0
-                    got_mb = got / (1024 * 1024)
-                    size_txt = (
-                        f"{got_mb:.1f} / {total / (1024 * 1024):.1f} MB"
-                        if total > 0
-                        else f"{got_mb:.1f} MB"
-                    )
-                    with self._lock:
-                        self._state["progress"] = pct
-                        self._state["message"] = f"正在下载{label} ({size_txt})..."
-                    self._emit()
-                fh.flush()
-                os.fsync(fh.fileno())
+        def _progress(got: int, total: int) -> None:
+            pct = round(min(88.0, (got * 85.0 / total) + 3.0), 1) if total > 0 else 50.0
+            got_mb = got / (1024 * 1024)
+            size_txt = f"{got_mb:.1f} / {total / (1024 * 1024):.1f} MB" if total > 0 else f"{got_mb:.1f} MB"
+            with self._lock:
+                self._state["progress"] = pct
+                self._state["message"] = f"正在下载{label} ({size_txt})..."
+            self._emit()
 
-        if hasher.hexdigest().lower() != expected_sha:
-            raise ValueError(f"{label} SHA-256 校验失败")
+        stream_download_verified(
+            url,
+            dest_path,
+            client=client,
+            expected_sha256=expected_sha,
+            attempts=1,
+            cancel_event=cancel_ev,
+            cancel_message="已取消下载更新",
+            on_progress=_progress,
+            on_mismatch=lambda _exp, _act: ValueError(f"{label} SHA-256 校验失败"),
+        )
 
     @staticmethod
     def _resolve_archive_sha(

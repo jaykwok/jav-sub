@@ -17,17 +17,11 @@ import httpx
 from core.errors import AppError, FatalCudaError, JobCancelledError, format_exit_code
 from core.gpu import GpuCoordinator, terminate_process_tree
 from core.hub import ensure_llama_runtime, resolve_gguf_files
-from core.paths import WorkspacePaths
+from core.paths import WorkspacePaths, no_window_kwargs as _no_window_kwargs
 from core.settings import ConfigSnapshot
 from llm.vram import LlamaVramPlan, plan_llama_vram
 
 logger = logging.getLogger(__name__)
-
-
-def _no_window_kwargs() -> dict[str, Any]:
-    if os.name == "nt":
-        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
-    return {}
 
 
 def _pick_ephemeral_port() -> int:

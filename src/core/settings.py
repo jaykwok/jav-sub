@@ -23,6 +23,10 @@ VALID_REASONING_EFFORTS = ("none", "low", "high")
 VALID_TRANSLATION_BACKENDS = ("llamacpp", "openai")
 VALID_PROXY_PROTOCOLS = ("http", "https", "socks5")
 VALID_SUBTITLE_MODES = ("zh", "bilingual", "ja_only")
+DEFAULT_TERM_MALE = "肉棒"
+DEFAULT_TERM_FEMALE = "小穴"
+MAX_TRANSLATION_STYLE_CHARS = 400
+MAX_TRANSLATION_TERM_CHARS = 16
 
 
 @dataclass(frozen=True)
@@ -111,7 +115,6 @@ SETTINGS_SPECS: tuple[SettingSpec, ...] = (
     ),
     SettingSpec("ASR_MOSS_PROMPT", "text", ""),
     SettingSpec("ASR_MOSS_HOTWORDS", "text", ""),
-    SettingSpec("ASR_LANGUAGE", "text", "Japanese"),
     SettingSpec("ASR_MAX_NEW_TOKENS", "opt_int", "", minimum=64, maximum=65536),
     SettingSpec("ASR_CHUNK_MIN_PAUSE_S", "float", "0.6", minimum=0.0, maximum=30.0),
     SettingSpec("ASR_MIN_PHYSICAL_VRAM_MB", "int", "4096", minimum=1024, maximum=131072),
@@ -122,7 +125,6 @@ SETTINGS_SPECS: tuple[SettingSpec, ...] = (
     SettingSpec("SUBTITLE_MAX_DISPLAY_DURATION_S", "float", "7.0", minimum=1.5, maximum=30.0),
     SettingSpec("MIN_SUBTITLE_DURATION", "float", "0.6", minimum=0.1, maximum=5.0),
     SettingSpec("SUBTITLE_LINGER_S", "float", "0.35", minimum=0.0, maximum=3.0),
-    SettingSpec("SUBTITLE_READING_CPS", "float", "7.0", minimum=2.0, maximum=25.0, clamp=False),
     SettingSpec("SUBTITLE_FILTER_VOCALISATIONS", "bool", "0", ui_writable=True),
     # Translation settings
     SettingSpec(
@@ -160,11 +162,27 @@ SETTINGS_SPECS: tuple[SettingSpec, ...] = (
     SettingSpec("TRANSLATION_MAX_TOKENS", "int", "65536", minimum=512, maximum=262144),
     SettingSpec("TARGET_LANG", "text", "简体中文", ui_writable=True),
     SettingSpec(
-        "TRANSLATION_GLOSSARY",
+        "TRANSLATION_STYLE",
         "text",
-        "ちんぽ-肉棒, チンポ-肉棒, おちんちん-肉棒, チンポコ-肉棒",
+        "",
+        maximum=MAX_TRANSLATION_STYLE_CHARS,
         ui_writable=True,
     ),
+    SettingSpec(
+        "TRANSLATION_TERM_MALE",
+        "text",
+        DEFAULT_TERM_MALE,
+        maximum=MAX_TRANSLATION_TERM_CHARS,
+        ui_writable=True,
+    ),
+    SettingSpec(
+        "TRANSLATION_TERM_FEMALE",
+        "text",
+        DEFAULT_TERM_FEMALE,
+        maximum=MAX_TRANSLATION_TERM_CHARS,
+        ui_writable=True,
+    ),
+    SettingSpec("TRANSLATION_CUSTOM_GLOSSARY", "text", "", ui_writable=True),
     # Managed local llama.cpp settings
     SettingSpec("LLAMACPP_SERVER_PATH", "text", ""),
     SettingSpec("LLAMACPP_AUTO_DOWNLOAD", "bool", "1"),
@@ -178,7 +196,6 @@ SETTINGS_SPECS: tuple[SettingSpec, ...] = (
     SettingSpec("LLAMACPP_N_GPU_LAYERS", "int", "999", minimum=1, maximum=999),
     SettingSpec("LLAMACPP_STARTUP_TIMEOUT_S", "float", "300.0", minimum=10.0, maximum=1800.0),
     SettingSpec("LOCAL_BACKEND_WAIT_TIMEOUT_S", "float", "600.0", minimum=5.0, maximum=7200.0),
-    SettingSpec("LOCAL_BACKEND_CLOSE_WAIT_S", "float", "15.0", minimum=1.0, maximum=300.0),
     # Audio & system
     SettingSpec("AUDIO_DYNAUDNORM", "bool", "1"),
     SettingSpec("AUDIO_USE_LOUDNORM", "bool", "0"),
@@ -389,8 +406,20 @@ class ConfigSnapshot:
         return str(self.get("TARGET_LANG", "简体中文")).strip() or "简体中文"
 
     @property
+    def translation_style(self) -> str:
+        return str(self.get("TRANSLATION_STYLE", ""))
+
+    @property
+    def term_male(self) -> str:
+        return str(self.get("TRANSLATION_TERM_MALE", ""))
+
+    @property
+    def term_female(self) -> str:
+        return str(self.get("TRANSLATION_TERM_FEMALE", ""))
+
+    @property
     def glossary(self) -> str:
-        return str(self.get("TRANSLATION_GLOSSARY", ""))
+        return str(self.get("TRANSLATION_CUSTOM_GLOSSARY", ""))
 
     @property
     def filter_vocalisations(self) -> bool:
@@ -412,7 +441,14 @@ def evaluate_settings(raw_values: dict[str, str]) -> tuple[dict[str, Any], tuple
         raw = str(raw_values.get(spec.key, spec.default))
         issue_msg: str | None = None
         if spec.kind == "text":
-            val: Any = raw.strip()
+            cleaned_text = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
+            if spec.key in ("TRANSLATION_TERM_MALE", "TRANSLATION_TERM_FEMALE"):
+                cleaned_text = re.sub(r"\s+", " ", cleaned_text).strip()
+            if spec.maximum is not None and len(cleaned_text) > int(spec.maximum):
+                max_chars = int(spec.maximum)
+                issue_msg = f"超出最大长度 {max_chars} 字，已自动截断"
+                cleaned_text = cleaned_text[:max_chars].strip()
+            val: Any = cleaned_text
         elif spec.kind == "bool":
             val, issue_msg = _parse_bool(raw, spec.default == "1")
         elif spec.kind == "int":
@@ -519,13 +555,17 @@ class SettingsManager:
                 raise ValueError(
                     f"配置文件 config/config.json 格式损坏，已拒绝覆盖保存：{err}"
                 )
-            next_disk = dict(current_disk)
+            next_disk = {k: v for k, v in current_disk.items() if k in SPEC_BY_KEY}
             for key, raw_val in updates.items():
                 if not _KEY_RE.match(key):
                     raise ValueError(f"非法配置项名称：{key!r}")
+                if key not in SPEC_BY_KEY:
+                    raise ValueError(f"未知配置项：{key!r}")
                 if raw_val is None:
                     continue
-                str_val = str(raw_val).strip()
+                str_val = str(raw_val).replace("\r\n", "\n").replace("\r", "\n").strip()
+                if key in ("TRANSLATION_TERM_MALE", "TRANSLATION_TERM_FEMALE"):
+                    str_val = re.sub(r"\s+", " ", str_val).strip()
                 if key == "PROXY_HOST":
                     str_val = validate_proxy_host(str_val)
                 elif key == "PROXY_PORT":

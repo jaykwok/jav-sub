@@ -11,17 +11,16 @@ from typing import Any, Callable
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from core.errors import AppError, OutputConflictError
 from core.hub import build_sync_http_client, start_llama_runtime_prefetch
 from core.paths import WorkspaceInstanceLock, WorkspacePaths, default_paths, read_app_version
 from core.settings import (
+    SPEC_BY_KEY,
     UI_WRITABLE_KEYS,
     VALID_PROXY_PROTOCOLS,
-    VALID_REASONING_EFFORTS,
     VALID_SUBTITLE_MODES,
-    VALID_TRANSLATION_BACKENDS,
     SettingsManager,
     build_proxy_url,
     mask_secret,
@@ -52,6 +51,8 @@ class SubmitJobsBody(BaseModel):
 
 
 class SettingsUpdateBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     TRANSLATION_BACKEND: str | None = None
     API_KEY: str | None = None
     OPENAI_COMPATIBILITY_BASE_URL: str | None = None
@@ -59,7 +60,10 @@ class SettingsUpdateBody(BaseModel):
     LLM_REASONING_EFFORT: str | None = None
     TRANSLATION_MAX_WORKERS: int | None = Field(default=None, ge=1, le=64)
     TARGET_LANG: str | None = None
-    TRANSLATION_GLOSSARY: str | None = None
+    TRANSLATION_STYLE: str | None = None
+    TRANSLATION_TERM_MALE: str | None = None
+    TRANSLATION_TERM_FEMALE: str | None = None
+    TRANSLATION_CUSTOM_GLOSSARY: str | None = None
     SUBTITLE_FILTER_VOCALISATIONS: bool | None = None
     PROXY_ENABLED: bool | None = None
     PROXY_PROTOCOL: str | None = None
@@ -184,7 +188,10 @@ def create_app(
             "reasoning_effort": snap.get("LLM_REASONING_EFFORT", "low"),
             "max_workers": int(snap.get("TRANSLATION_MAX_WORKERS", 4)),
             "target_lang": snap.target_lang,
-            "glossary": snap.glossary,
+            "translation_style": snap.translation_style,
+            "term_male": snap.term_male,
+            "term_female": snap.term_female,
+            "custom_glossary": snap.glossary,
             "filter_vocalisations": snap.filter_vocalisations,
             "proxy_enabled": bool(host and port),
             "proxy_protocol": snap.get("PROXY_PROTOCOL", "http"),
@@ -199,37 +206,43 @@ def create_app(
         prev_snap = r.settings.current()
         updates: dict[str, Any] = {}
 
-        if body.TRANSLATION_BACKEND is not None:
-            if body.TRANSLATION_BACKEND not in VALID_TRANSLATION_BACKENDS:
-                raise HTTPException(400, f"不支持的翻译后端：{body.TRANSLATION_BACKEND}")
-            updates["TRANSLATION_BACKEND"] = body.TRANSLATION_BACKEND
-        if body.API_KEY is not None and body.API_KEY.strip():
-            updates["API_KEY"] = body.API_KEY.strip()
+        for key, label in (("TRANSLATION_BACKEND", "翻译后端"), ("LLM_REASONING_EFFORT", "推理强度")):
+            val = getattr(body, key)
+            if val is not None:
+                if val not in SPEC_BY_KEY[key].choices:
+                    raise HTTPException(400, f"不支持的{label}：{val}")
+                updates[key] = val
+        for key in ("API_KEY", "LLM_MODEL_NAME", "TARGET_LANG"):
+            val = getattr(body, key)
+            if val is not None and val.strip():
+                updates[key] = val.strip()
         if body.OPENAI_COMPATIBILITY_BASE_URL is not None and body.OPENAI_COMPATIBILITY_BASE_URL.strip():
             try:
-                updates["OPENAI_COMPATIBILITY_BASE_URL"] = normalize_base_url(
-                    body.OPENAI_COMPATIBILITY_BASE_URL
-                )
+                updates["OPENAI_COMPATIBILITY_BASE_URL"] = normalize_base_url(body.OPENAI_COMPATIBILITY_BASE_URL)
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from exc
-        if body.LLM_MODEL_NAME is not None and body.LLM_MODEL_NAME.strip():
-            updates["LLM_MODEL_NAME"] = body.LLM_MODEL_NAME.strip()
-        if body.LLM_REASONING_EFFORT is not None:
-            if body.LLM_REASONING_EFFORT not in VALID_REASONING_EFFORTS:
-                raise HTTPException(400, f"不支持的推理强度：{body.LLM_REASONING_EFFORT}")
-            updates["LLM_REASONING_EFFORT"] = body.LLM_REASONING_EFFORT
         if body.TRANSLATION_MAX_WORKERS is not None:
             updates["TRANSLATION_MAX_WORKERS"] = str(body.TRANSLATION_MAX_WORKERS)
-        if body.TARGET_LANG is not None and body.TARGET_LANG.strip():
-            updates["TARGET_LANG"] = body.TARGET_LANG.strip()
-        if body.TRANSLATION_GLOSSARY is not None:
-            updates["TRANSLATION_GLOSSARY"] = body.TRANSLATION_GLOSSARY.strip()
+        for key, label, single_line in (
+            ("TRANSLATION_STYLE", "翻译风格提示词", False),
+            ("TRANSLATION_TERM_MALE", "男性默认部位译词", True),
+            ("TRANSLATION_TERM_FEMALE", "女性默认部位译词", True),
+            ("TRANSLATION_CUSTOM_GLOSSARY", "自定义术语表", False),
+            ("HF_ENDPOINT", "HF 镜像地址", True),
+        ):
+            raw_val = getattr(body, key)
+            if raw_val is not None:
+                cleaned = (
+                    " ".join(raw_val.split())
+                    if single_line
+                    else raw_val.replace("\r\n", "\n").replace("\r", "\n").strip()
+                )
+                max_len = SPEC_BY_KEY[key].maximum
+                if max_len is not None and len(cleaned) > int(max_len):
+                    raise HTTPException(400, f"{label}不能超过 {int(max_len)} 字")
+                updates[key] = cleaned
         if body.SUBTITLE_FILTER_VOCALISATIONS is not None:
-            updates["SUBTITLE_FILTER_VOCALISATIONS"] = (
-                "1" if body.SUBTITLE_FILTER_VOCALISATIONS else "0"
-            )
-        if body.HF_ENDPOINT is not None:
-            updates["HF_ENDPOINT"] = body.HF_ENDPOINT.strip()
+            updates["SUBTITLE_FILTER_VOCALISATIONS"] = "1" if body.SUBTITLE_FILTER_VOCALISATIONS else "0"
 
         if body.PROXY_ENABLED is False:
             updates["PROXY_HOST"] = ""
@@ -256,6 +269,8 @@ def create_app(
         disallowed = set(updates.keys()) - UI_WRITABLE_KEYS
         if disallowed:
             raise HTTPException(400, f"不允许通过网页修改配置项：{sorted(disallowed)}")
+        if not updates:
+            return await get_settings()
 
         try:
             new_snap = r.settings.save(updates)

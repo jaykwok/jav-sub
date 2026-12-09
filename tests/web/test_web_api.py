@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 
 import httpx
@@ -114,6 +115,46 @@ def test_web_api_settings_readiness_and_job_routes_over_asgi(tmp_path: Path) -> 
             assert saved["has_api_key"] is True
             assert saved["api_key_preview"] == "sk-a...5678"
             assert saved["filter_vocalisations"] is False
+            assert saved["translation_style"] == ""
+            assert saved["term_male"] == "肉棒"
+            assert saved["term_female"] == "小穴"
+            assert saved["custom_glossary"] == ""
+
+            # Inject a legacy key on disk: unknown-key payload is rejected (422) without clobbering disk,
+            # empty payload is a no-op, and a valid save enforces bounds and prunes the obsolete key.
+            disk_cfg = json.loads(ws.config_file.read_text(encoding="utf-8"))
+            disk_cfg["TRANSLATION_GLOSSARY"] = "ちんぽ-肉棒"
+            ws.config_file.write_text(json.dumps(disk_cfg), encoding="utf-8")
+
+            legacy_req = await client.post("/api/settings", json={"TRANSLATION_GLOSSARY": "田中-Tanaka"})
+            assert legacy_req.status_code == 422
+            assert json.loads(ws.config_file.read_text(encoding="utf-8"))["TRANSLATION_GLOSSARY"] == "ちんぽ-肉棒"
+
+            noop_req = await client.post("/api/settings", json={})
+            assert noop_req.status_code == 200
+            assert json.loads(ws.config_file.read_text(encoding="utf-8"))["TRANSLATION_GLOSSARY"] == "ちんぽ-肉棒"
+
+            bad_style = await client.post("/api/settings", json={"TRANSLATION_STYLE": "x" * 401})
+            assert bad_style.status_code == 400
+            bad_term = await client.post("/api/settings", json={"TRANSLATION_TERM_MALE": "y" * 17})
+            assert bad_term.status_code == 400
+
+            r_style = await client.post(
+                "/api/settings",
+                json={
+                    "TRANSLATION_STYLE": "自然口语",
+                    "TRANSLATION_TERM_MALE": "",
+                    "TRANSLATION_TERM_FEMALE": "蜜穴",
+                    "TRANSLATION_CUSTOM_GLOSSARY": "田中/タナカ-Tanaka",
+                },
+            )
+            assert r_style.status_code == 200
+            st_data = r_style.json()
+            assert st_data["translation_style"] == "自然口语"
+            assert st_data["term_male"] == ""
+            assert st_data["term_female"] == "蜜穴"
+            assert st_data["custom_glossary"] == "田中/タナカ-Tanaka"
+            assert "TRANSLATION_GLOSSARY" not in json.loads(ws.config_file.read_text(encoding="utf-8"))
 
             # Toggle vocalisation filter ON then OFF via /api/settings.
             r_voc_on = await client.post(

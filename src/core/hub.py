@@ -14,18 +14,18 @@ import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Callable
 
 import httpx
 
 from core.errors import AppError, FatalCudaError, JobCancelledError
 from core.events import AppEvent, EventBus
-from core.paths import WorkspacePaths, write_json_atomic
+from core.paths import WorkspacePaths, no_window_kwargs as _no_window_kwargs, replace_atomically, write_json_atomic
 from core.settings import ConfigSnapshot
 
 logger = logging.getLogger(__name__)
 
-USER_AGENT = "jav-sub/1.1.3"
+USER_AGENT = "jav-sub/1.1.4"
 PINNED_LLAMACPP_VERSION = "v1.1.0"
 PINNED_LLAMACPP_ABI_TAG = "b12774"
 REQUIRED_GGML_DLLS = ("ggml.dll", "ggml-base.dll", "ggml-cuda.dll", "llama.dll")
@@ -64,12 +64,6 @@ _RUNTIME_LOCK = threading.Condition(threading.Lock())
 _RUNTIME_INSTALLING = False
 _PREFETCH_LOCK = threading.Lock()
 _PREFETCH_THREAD: threading.Thread | None = None
-
-
-def _no_window_kwargs() -> dict[str, Any]:
-    if os.name == "nt":
-        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
-    return {}
 
 
 def build_sync_http_client(
@@ -280,6 +274,99 @@ def probe_llama_cuda_devices(server_exe: Path) -> list[str]:
     return devices
 
 
+def stream_download_verified(
+    url: str,
+    dest_path: Path,
+    *,
+    client: httpx.Client | None = None,
+    client_factory: Callable[[], httpx.Client] | None = None,
+    expected_sha256: str = "",
+    expected_bytes: int = 0,
+    attempts: int = 1,
+    cancel_event: threading.Event | None = None,
+    cancel_message: str = "任务已取消",
+    on_progress: Callable[[int, int], None] | None = None,
+    on_mismatch: Callable[[str, str], Exception] | None = None,
+    on_incomplete: Callable[[int, int], Exception] | None = None,
+    on_failed: Callable[[Exception], Exception] | None = None,
+    retry_non_app_only: bool = False,
+) -> Path:
+    """Download `url` atomically via a sibling `.part` file with optional SHA-256 and size checks."""
+    dest = Path(dest_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(f".{dest.name}.part")
+    exp_sha = expected_sha256.strip().lower()
+    last_err: Exception | None = None
+
+    for attempt in range(max(1, attempts)):
+        if cancel_event is not None and cancel_event.is_set():
+            raise JobCancelledError(cancel_message)
+        part.unlink(missing_ok=True)
+        hasher = hashlib.sha256()
+        downloaded = 0
+        try:
+            owned = client is None
+            if owned:
+                assert client_factory is not None
+                active_client = client_factory()
+            else:
+                active_client = client
+            try:
+                with active_client.stream("GET", url) as resp:
+                    resp.raise_for_status()
+                    total = int(resp.headers.get("Content-Length") or 0)
+                    with part.open("wb") as fh:
+                        for chunk in resp.iter_bytes(chunk_size=512 * 1024):
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise JobCancelledError(cancel_message)
+                            fh.write(chunk)
+                            hasher.update(chunk)
+                            downloaded += len(chunk)
+                            if on_progress is not None:
+                                on_progress(downloaded, total)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+            finally:
+                if owned:
+                    active_client.close()
+
+            actual_sha = hasher.hexdigest().lower()
+            if exp_sha and actual_sha != exp_sha:
+                raise (
+                    on_mismatch(exp_sha, actual_sha)
+                    if on_mismatch is not None
+                    else ValueError(f"SHA-256 校验失败（期望 {exp_sha[:12]}，实际 {actual_sha[:12]}）")
+                )
+            if expected_bytes > 0 and downloaded != expected_bytes:
+                raise (
+                    on_incomplete(downloaded, expected_bytes)
+                    if on_incomplete is not None
+                    else ValueError(f"下载大小异常（{downloaded} / {expected_bytes} 字节）")
+                )
+            if expected_bytes == 0 and on_incomplete is not None and downloaded <= 0:
+                raise on_incomplete(downloaded, expected_bytes)
+            replace_atomically(part, dest)
+            return dest
+        except JobCancelledError:
+            part.unlink(missing_ok=True)
+            raise
+        except AppError as exc:
+            part.unlink(missing_ok=True)
+            if retry_non_app_only:
+                raise
+            last_err = exc
+        except Exception as exc:
+            part.unlink(missing_ok=True)
+            if attempts <= 1 and on_failed is None:
+                raise
+            last_err = exc
+        if attempt + 1 < attempts:
+            time.sleep(1.5 * (attempt + 1))
+
+    assert last_err is not None
+    raise (on_failed(last_err) if on_failed is not None else last_err)
+
+
 def _download_verified_zip(
     client: httpx.Client,
     url: str,
@@ -290,54 +377,30 @@ def _download_verified_zip(
     cancel_event: threading.Event | None = None,
     on_status: Callable[[str], None] | None = None,
 ) -> None:
-    dest_zip.parent.mkdir(parents=True, exist_ok=True)
-    last_err: Exception | None = None
-    for attempt in range(3):
-        if cancel_event is not None and cancel_event.is_set():
-            raise JobCancelledError("任务已取消")
-        hasher = hashlib.sha256()
-        part = dest_zip.with_suffix(".zip.part")
-        part.unlink(missing_ok=True)
-        try:
-            with client.stream("GET", url) as resp:
-                resp.raise_for_status()
-                total = int(resp.headers.get("Content-Length") or 0)
-                downloaded = 0
-                last_report = 0.0
-                with part.open("wb") as fh:
-                    for chunk in resp.iter_bytes(chunk_size=512 * 1024):
-                        if cancel_event is not None and cancel_event.is_set():
-                            raise JobCancelledError("任务已取消")
-                        fh.write(chunk)
-                        hasher.update(chunk)
-                        downloaded += len(chunk)
-                        now = time.monotonic()
-                        if on_status is not None and now - last_report >= 0.6:
-                            last_report = now
-                            if total > 0:
-                                pct = downloaded * 100.0 / total
-                                on_status(f"下载 {label} ({pct:.0f}%)")
-                            else:
-                                on_status(f"下载 {label} ({downloaded // (1024 * 1024)} MB)")
-                    fh.flush()
-                    os.fsync(fh.fileno())
-            actual_sha = hasher.hexdigest().lower()
-            if expected_sha256 and actual_sha != expected_sha256.lower():
-                raise AppError(
-                    "RUNTIME_CHECKSUM_MISMATCH",
-                    f"{label} SHA-256 校验不匹配（期望 {expected_sha256[:12]}...，实际 {actual_sha[:12]}...）",
-                )
-            os.replace(part, dest_zip)
-            return
-        except JobCancelledError:
-            part.unlink(missing_ok=True)
-            raise
-        except Exception as exc:
-            part.unlink(missing_ok=True)
-            last_err = exc
-            if attempt < 2:
-                time.sleep(1.5 * (attempt + 1))
-    raise AppError("RUNTIME_DOWNLOAD_FAILED", f"下载 {label} 失败：{last_err}")
+    last_report = 0.0
+
+    def _progress(downloaded: int, total: int) -> None:
+        nonlocal last_report
+        now = time.monotonic()
+        if on_status is not None and now - last_report >= 0.6:
+            last_report = now
+            detail = f"{downloaded * 100.0 / total:.0f}%" if total > 0 else f"{downloaded // (1024 * 1024)} MB"
+            on_status(f"下载 {label} ({detail})")
+
+    stream_download_verified(
+        url,
+        dest_zip,
+        client=client,
+        expected_sha256=expected_sha256,
+        attempts=3,
+        cancel_event=cancel_event,
+        on_progress=_progress,
+        on_mismatch=lambda exp, act: AppError(
+            "RUNTIME_CHECKSUM_MISMATCH",
+            f"{label} SHA-256 校验不匹配（期望 {exp[:12]}...，实际 {act[:12]}...）",
+        ),
+        on_failed=lambda exc: AppError("RUNTIME_DOWNLOAD_FAILED", f"下载 {label} 失败：{exc}"),
+    )
 
 
 def _extract_zip_flat_or_safe(zip_path: Path, target_dir: Path) -> None:

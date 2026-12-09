@@ -5,6 +5,33 @@ import { requestJson } from './api.js';
 
 const UI_MEMORY_KEY = 'jav_sub.ui_prefs.v2';
 
+export const DEFAULT_TERM_MALE = '肉棒';
+export const DEFAULT_TERM_FEMALE = '小穴';
+export const SPICY_STYLE_PROMPT =
+  '亲密对白直白撩人、色气且有情欲张力，多用地道成人字幕口语与自然语气词；日常剧情对话保持自然通顺。';
+
+export function normalizeStyleText(raw) {
+  const text = String(raw || '').replace(/\r\n?/g, '\n').trim();
+  if (!text) return '';
+  return text
+    .split('\n')
+    .map((ln) => ln.trim())
+    .filter(Boolean)
+    .join(' ');
+}
+
+export function resolveStylePreset(styleText) {
+  const norm = normalizeStyleText(styleText);
+  if (!norm) return 'default';
+  if (norm === SPICY_STYLE_PROMPT) return 'spicy';
+  return 'custom';
+}
+
+export function isChineseTargetLang(targetLang) {
+  const norm = String(targetLang || '').trim().toLowerCase();
+  return ['中文', 'chinese', '简体', '繁體', '繁体', 'zh'].some((tok) => norm.includes(tok));
+}
+
 export function formatGlossaryForTextarea(raw) {
   const text = String(raw || '').trim();
   if (!text) return '';
@@ -175,6 +202,15 @@ export function initSettingsController() {
   const effortSel = byId('api-reasoning-effort');
   const workersInput = byId('t-translation-max-workers');
   const targetLangSel = byId('api-target-lang');
+  const stylePresetSel = byId('api-style-preset');
+  const btnToggleStyleTune = byId('btn-toggle-style-tune');
+  const styleTuneDot = byId('style-tune-dot');
+  const tunePanel = byId('translation-tune-panel');
+  const styleInput = byId('api-translation-style');
+  const btnResetStyle = byId('btn-reset-style');
+  const termsField = byId('translation-terms-field');
+  const termMaleInput = byId('api-term-male');
+  const termFemaleInput = byId('api-term-female');
   const glossaryInput = byId('api-glossary');
   const btnSave = byId('btn-save-translation');
   const translationSummaryTag = byId('translation-summary-tag');
@@ -193,6 +229,7 @@ export function initSettingsController() {
   let dirtyFields = new Set();
   let testingProxy = false;
   let savingFilterVoc = false;
+  let tuneAutoOpened = false;
 
   function syncBackendVisibility() {
     const isApi = backendSel.value === 'openai';
@@ -244,19 +281,95 @@ export function initSettingsController() {
     proxyResult.className = 'test-feedback';
   }
 
-  for (const el of [backendSel, apiKeyInput, baseUrlInput, modelInput, effortSel, workersInput, targetLangSel, glossaryInput]) {
-    const markDirty = () => {
-      dirtyFields.add(el.id);
-      syncDirtyUi();
-    };
-    el.addEventListener('input', markDirty);
-    el.addEventListener('change', markDirty);
+  function setTunePanelOpen(open) {
+    tunePanel.hidden = !open;
+    btnToggleStyleTune.setAttribute('aria-expanded', open ? 'true' : 'false');
   }
+
+  function syncStyleUi() {
+    const isZh = isChineseTargetLang(targetLangSel.value);
+    termsField.hidden = !isZh;
+    const normStyle = normalizeStyleText(styleInput.value);
+    const male = termMaleInput.value.trim();
+    const female = termFemaleInput.value.trim();
+    const hasGlossary = Boolean(glossaryInput.value.trim());
+    const termsCustomized = isZh && (male !== DEFAULT_TERM_MALE || female !== DEFAULT_TERM_FEMALE);
+    const styleCustomized = resolveStylePreset(normStyle) === 'custom';
+    btnResetStyle.hidden = !(normStyle !== '' || termsCustomized);
+    styleTuneDot.hidden = !(styleCustomized || termsCustomized || hasGlossary);
+  }
+
+  const translationBindings = [
+    { el: backendSel, key: 'TRANSLATION_BACKEND', load: (d) => d.translation_backend || 'llamacpp', read: (el) => el.value, afterLoad: syncBackendVisibility },
+    { el: baseUrlInput, key: 'OPENAI_COMPATIBILITY_BASE_URL', load: (d) => d.base_url || 'https://openrouter.ai/api/v1' },
+    { el: modelInput, key: 'LLM_MODEL_NAME', load: (d) => d.model || '', afterLoad: (d) => { modelInput.disabled = !d.has_api_key && !d.model; } },
+    { el: effortSel, key: 'LLM_REASONING_EFFORT', load: (d) => d.reasoning_effort || 'low', read: (el) => el.value },
+    { el: workersInput, key: 'TRANSLATION_MAX_WORKERS', load: (d) => String(d.max_workers || 4), read: (el) => Math.max(1, Math.min(64, Number(el.value || 4))) },
+    { el: targetLangSel, key: 'TARGET_LANG', load: (d) => d.target_lang || '简体中文', read: (el) => el.value, afterLoad: () => syncSubtitleModeLabels(targetLangSel.value) },
+    { el: styleInput, key: 'TRANSLATION_STYLE', load: (d) => d.translation_style ?? '', afterLoad: () => { stylePresetSel.value = resolveStylePreset(styleInput.value); }, styleField: true },
+    { el: termMaleInput, key: 'TRANSLATION_TERM_MALE', load: (d) => d.term_male ?? DEFAULT_TERM_MALE, styleField: true },
+    { el: termFemaleInput, key: 'TRANSLATION_TERM_FEMALE', load: (d) => d.term_female ?? DEFAULT_TERM_FEMALE, styleField: true },
+    { el: glossaryInput, key: 'TRANSLATION_CUSTOM_GLOSSARY', load: (d) => formatGlossaryForTextarea(d.custom_glossary ?? ''), styleField: true },
+  ];
+
+  for (const b of [{ el: apiKeyInput }, ...translationBindings]) {
+    const markDirty = () => {
+      dirtyFields.add(b.el.id);
+      syncDirtyUi();
+      if (b.styleField) {
+        if (b.el === styleInput) stylePresetSel.value = resolveStylePreset(styleInput.value);
+        syncStyleUi();
+      }
+    };
+    b.el.addEventListener('input', markDirty);
+    b.el.addEventListener('change', markDirty);
+  }
+
+  stylePresetSel.addEventListener('change', () => {
+    const choice = stylePresetSel.value;
+    if (choice === 'custom') {
+      if (tunePanel.hidden) {
+        tuneAutoOpened = true;
+        setTunePanelOpen(true);
+      }
+      styleInput.focus();
+      syncStyleUi();
+      return;
+    }
+    styleInput.value = choice === 'spicy' ? SPICY_STYLE_PROMPT : '';
+    if (tuneAutoOpened) {
+      tuneAutoOpened = false;
+      setTunePanelOpen(false);
+    }
+    dirtyFields.add('api-translation-style');
+    syncStyleUi();
+    syncDirtyUi();
+  });
+
+  btnToggleStyleTune.addEventListener('click', () => {
+    tuneAutoOpened = false;
+    setTunePanelOpen(tunePanel.hidden);
+  });
+
+  btnResetStyle.addEventListener('click', () => {
+    styleInput.value = '';
+    stylePresetSel.value = 'default';
+    dirtyFields.add('api-translation-style');
+    if (isChineseTargetLang(targetLangSel.value)) {
+      termMaleInput.value = DEFAULT_TERM_MALE;
+      termFemaleInput.value = DEFAULT_TERM_FEMALE;
+      dirtyFields.add('api-term-male');
+      dirtyFields.add('api-term-female');
+    }
+    syncStyleUi();
+    syncDirtyUi();
+  });
 
   backendSel.addEventListener('change', syncBackendVisibility);
   targetLangSel.addEventListener('change', () => {
     syncSubtitleModeLabels(targetLangSel.value);
     syncTranslationSummary();
+    syncStyleUi();
   });
   if (modeSel) {
     modeSel.addEventListener('change', syncTranslationSummary);
@@ -372,16 +485,10 @@ export function initSettingsController() {
   });
 
   async function saveTranslationSettings(notify = true) {
-    const workers = Math.max(1, Math.min(64, Number(workersInput.value || 4)));
-    const payload = {
-      TRANSLATION_BACKEND: backendSel.value,
-      OPENAI_COMPATIBILITY_BASE_URL: baseUrlInput.value.trim(),
-      LLM_MODEL_NAME: modelInput.value.trim(),
-      LLM_REASONING_EFFORT: effortSel.value,
-      TRANSLATION_MAX_WORKERS: workers,
-      TARGET_LANG: targetLangSel.value,
-      TRANSLATION_GLOSSARY: glossaryInput.value.trim(),
-    };
+    const payload = {};
+    for (const b of translationBindings) {
+      payload[b.key] = b.read ? b.read(b.el) : b.el.value.trim();
+    }
     if (apiKeyInput.value.trim()) {
       payload.API_KEY = apiKeyInput.value.trim();
     }
@@ -406,32 +513,15 @@ export function initSettingsController() {
   });
 
   function applyLoadedSettings(data) {
-    if (!dirtyFields.has('translation-backend')) {
-      backendSel.value = data.translation_backend || 'llamacpp';
-      syncBackendVisibility();
+    for (const b of translationBindings) {
+      if (!dirtyFields.has(b.el.id)) {
+        b.el.value = b.load(data);
+        if (b.afterLoad) b.afterLoad(data);
+      }
     }
     apiKeyPreview.textContent = data.has_api_key ? `当前已保存密钥：${data.api_key_preview}` : '尚未保存密钥';
-    if (!dirtyFields.has('api-base-url')) {
-      baseUrlInput.value = data.base_url || 'https://openrouter.ai/api/v1';
-    }
-    if (!dirtyFields.has('api-model')) {
-      modelInput.value = data.model || '';
-      modelInput.disabled = !data.has_api_key && !data.model;
-    }
     modelPreview.textContent = data.model ? `当前模型：${data.model}` : '';
-    if (!dirtyFields.has('api-reasoning-effort')) {
-      effortSel.value = data.reasoning_effort || 'low';
-    }
-    if (!dirtyFields.has('t-translation-max-workers')) {
-      workersInput.value = String(data.max_workers || 4);
-    }
-    if (!dirtyFields.has('api-target-lang')) {
-      targetLangSel.value = data.target_lang || '简体中文';
-      syncSubtitleModeLabels(targetLangSel.value);
-    }
-    if (!dirtyFields.has('api-glossary')) {
-      glossaryInput.value = formatGlossaryForTextarea(data.glossary || '');
-    }
+    syncStyleUi();
 
     if (!savingFilterVoc) {
       filterVocCheckbox.checked = Boolean(data.filter_vocalisations);

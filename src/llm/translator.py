@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import logging
 import threading
+from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 import httpx
 
 from core.errors import AppError, JobCancelledError
 from core.gpu import GpuCoordinator
+from core.hub import check_gguf_ready
 from core.paths import WorkspacePaths
 from core.settings import ConfigSnapshot
 from llm.cache import FilmTranslationCache, build_film_cache_key
@@ -24,8 +28,8 @@ from llm.prompt import (
     check_cue_issues,
     estimate_response_token_budget,
     is_source_echo,
-    parse_glossary,
     parse_translation_json,
+    resolve_glossary_entries,
 )
 from llm.transport import (
     MaxTokensCeilingStore,
@@ -35,6 +39,42 @@ from llm.transport import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _cache_model_identity(
+    paths: WorkspacePaths,
+    backend: str,
+    snapshot: ConfigSnapshot,
+    *,
+    resolved_model_path: Path | None = None,
+) -> str:
+    if backend == "llamacpp":
+        repo = str(snapshot.get("LLAMACPP_MODEL_REPO"))
+        model_file = str(snapshot.get("LLAMACPP_MODEL_FILE"))
+        explicit = snapshot.raw("LLAMACPP_GGUF_PATH").strip()
+        target = resolved_model_path
+        if target is None:
+            ready, found = check_gguf_ready(paths, repo, (model_file,), (explicit,))
+            if ready and found:
+                target = found[0]
+        if target is not None:
+            try:
+                resolved = target.resolve()
+                st = resolved.stat()
+                with resolved.open("rb") as fh:
+                    head_sig = hashlib.sha256(fh.read(65536)).hexdigest()[:16]
+                return f"local:{resolved}:{st.st_size}:{st.st_mtime_ns}:{head_sig}"
+            except OSError:
+                return f"local:{target}"
+        return f"local:{explicit}" if explicit else f"{repo}/{model_file}"
+    base_url = snapshot.raw("OPENAI_COMPATIBILITY_BASE_URL").strip()
+    parsed = urlsplit(base_url)
+    host = (parsed.hostname or "").lower()
+    if parsed.port is not None:
+        host = f"{host}:{parsed.port}"
+    endpoint = f"{parsed.scheme.lower()}://{host}{parsed.path.rstrip('/')}" if host else ""
+    model_name = str(snapshot.get("LLM_MODEL_NAME"))
+    return f"{endpoint}|{model_name}" if endpoint else model_name
 
 
 def plan_translation_batches(
@@ -103,37 +143,47 @@ class SubtitleTranslator:
 
         backend = snapshot.translation_backend
         target_lang = snapshot.target_lang
+        style_raw = snapshot.translation_style
+        term_male_raw = snapshot.term_male
+        term_female_raw = snapshot.term_female
         glossary_raw = snapshot.glossary
-        glossary_entries = parse_glossary(glossary_raw)
+        glossary_entries = resolve_glossary_entries(
+            glossary_raw,
+            target_lang=target_lang,
+            term_male=term_male_raw,
+            term_female=term_female_raw,
+        )
         effort = str(snapshot.get("LLM_REASONING_EFFORT", "low"))
 
-        model_id = (
-            f"{snapshot.get('LLAMACPP_MODEL_REPO')}/{snapshot.get('LLAMACPP_MODEL_FILE')}"
-            if backend == "llamacpp"
-            else str(snapshot.get("LLM_MODEL_NAME"))
-        )
-        film_key = build_film_cache_key(
-            cues,
-            backend=backend,
-            model_id=model_id,
-            target_lang=target_lang,
-            glossary=glossary_raw,
-            reasoning_effort=effort,
-        )
-        cache = FilmTranslationCache(self.paths.llm_cache_dir, film_key)
-        translations: dict[int, str] = cache.get_all()
-
-        source_ctx = SourceContext(cues)
-        pending_ids = [
-            i
-            for i in range(total)
-            if check_cue_issues(
-                str(cues[i].get("text", "")),
-                translations.get(i),
+        def _open_cache(mid: str) -> tuple[FilmTranslationCache, dict[int, str], list[int]]:
+            fkey = build_film_cache_key(
+                cues,
+                backend=backend,
+                model_id=mid,
                 target_lang=target_lang,
-                glossary_entries=glossary_entries,
+                glossary=glossary_raw,
+                style=style_raw,
+                term_male=term_male_raw,
+                term_female=term_female_raw,
+                reasoning_effort=effort,
             )
-        ]
+            store = FilmTranslationCache(self.paths.llm_cache_dir, fkey)
+            cached = store.get_all()
+            pending = [
+                i
+                for i in range(total)
+                if check_cue_issues(
+                    str(cues[i].get("text", "")),
+                    cached.get(i),
+                    target_lang=target_lang,
+                    glossary_entries=glossary_entries,
+                )
+            ]
+            return (store, cached, pending)
+
+        model_id = _cache_model_identity(self.paths, backend, snapshot)
+        cache, translations, pending_ids = _open_cache(model_id)
+        source_ctx = SourceContext(cues)
         if not pending_ids:
             if on_stage is not None:
                 on_stage("translating", total, total)
@@ -149,6 +199,15 @@ class SubtitleTranslator:
                     endpoint = self.local_server.ensure_running(
                         snapshot, cancel_event=cancel_event
                     )
+                    actual_model_id = _cache_model_identity(
+                        self.paths, backend, snapshot, resolved_model_path=endpoint.model_path
+                    )
+                    if actual_model_id != model_id:
+                        cache, translations, pending_ids = _open_cache(actual_model_id)
+                    if not pending_ids:
+                        if on_stage is not None:
+                            on_stage("translating", total, total)
+                        return [translations.get(i, "") for i in range(total)]
                     self._execute_translation_and_repair(
                         cues=cues,
                         source_ctx=source_ctx,
@@ -220,6 +279,9 @@ class SubtitleTranslator:
     ) -> None:
         total = len(cues)
         target_lang = snapshot.target_lang
+        style_raw = snapshot.translation_style
+        term_male_raw = snapshot.term_male
+        term_female_raw = snapshot.term_female
         glossary_raw = snapshot.glossary
         full_prefix = None if is_local or len(cues) > 1800 else source_ctx.serialize_all()
 
@@ -242,120 +304,115 @@ class SubtitleTranslator:
             radius: int = focus_radius,
             ctx_chars: int = focus_context_chars,
         ) -> dict[int, str]:
-            if cancel_event is not None and cancel_event.is_set():
-                raise JobCancelledError("任务已取消")
-
-            last_err: Exception | None = None
-            prev_truncated = False
-            for attempt in range(3):
+            """Iteratively translate `ids`, bisecting failures and narrowing only on strict progress."""
+            collected: dict[int, str] = {}
+            stack: list[tuple[list[int], int, int]] = [(list(ids), radius, ctx_chars)]
+            while stack:
+                span_ids, cur_radius, cur_ctx = stack.pop()
                 if cancel_event is not None and cancel_event.is_set():
                     raise JobCancelledError("任务已取消")
-                if len(ids) == 1 and attempt >= 2:
-                    eff_radius = 0
-                elif len(ids) == 1 and attempt == 1 and prev_truncated:
-                    eff_radius = min(radius, 2)
-                else:
-                    eff_radius = radius
-                eff_ctx_chars = 0 if eff_radius == 0 else (min(ctx_chars, 800) if (len(ids) == 1 and prev_truncated) else ctx_chars)
-                messages = build_batch_messages(
-                    source_ctx,
-                    ids,
-                    target_lang=target_lang,
-                    glossary=glossary_raw,
-                    compact=is_local,
-                    full_prefix_json=full_prefix if eff_radius > 0 else None,
-                    focus_radius=eff_radius,
-                    focus_context_chars=eff_ctx_chars,
-                    repair_hint=repair_hint,
-                )
-                schema = build_bounded_schema(cues, ids, forbid_kana=forbid_kana)
-                budget = estimate_response_token_budget(
-                    cues,
-                    ids,
-                    reasoning_effort=str(snapshot.get("LLM_REASONING_EFFORT", "low")),
-                    is_local=is_local,
-                )
-                local_temp = 0.7
-                local_rep_pen = 1.05
-                if len(ids) == 1 and attempt >= 1 and prev_truncated:
-                    budget = int(budget * (1.5 if attempt == 1 else 2.0))
-                    local_temp = 0.3 if attempt == 1 else 0.1
-                    local_rep_pen = 1.12 if attempt == 1 else 1.20
-                if is_local and ctx_per_slot > 0:
-                    budget = min(budget, max(256, ctx_per_slot - 256))
-                try:
-                    if is_local:
-                        raw = call_llamacpp_chat(
-                            local_base_url,
-                            messages,
-                            schema=schema,
-                            max_tokens=budget,
-                            temperature=local_temp,
-                            repeat_penalty=local_rep_pen,
-                            cancel_event=cancel_event,
-                            on_cancelled=self.local_server.mark_retiring_after_cancel,
-                        )
+
+                last_err: Exception | None = None
+                prev_truncated = False
+                resolved = False
+                for attempt in range(3):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise JobCancelledError("任务已取消")
+                    is_single = len(span_ids) == 1
+                    if is_single and attempt >= 2:
+                        eff_radius = 0
+                    elif is_single and attempt == 1 and prev_truncated:
+                        eff_radius = min(cur_radius, 2)
                     else:
-                        raw = call_openai_responses(
-                            messages,
-                            schema=schema,
-                            token_budget=budget,
-                            snapshot=snapshot,
-                            ceiling_store=self.ceiling_store,
-                            cancel_event=cancel_event,
-                        )
-                    parsed = parse_translation_json(raw, ids)
-                    missing = [i for i in ids if i not in parsed]
-                    if missing and len(ids) > 1:
-                        # Save valid lines and recursively narrow only the missing subset.
-                        partial_ok = dict(parsed)
-                        partial_ok.update(
-                            _translate_span(
-                                missing,
-                                forbid_kana=forbid_kana,
-                                repair_hint=repair_hint,
-                                radius=radius,
-                                ctx_chars=ctx_chars,
+                        eff_radius = cur_radius
+                    eff_ctx = (
+                        0
+                        if eff_radius == 0
+                        else (min(cur_ctx, 800) if (is_single and prev_truncated) else cur_ctx)
+                    )
+                    messages = build_batch_messages(
+                        source_ctx,
+                        span_ids,
+                        target_lang=target_lang,
+                        glossary=glossary_raw,
+                        style=style_raw,
+                        term_male=term_male_raw,
+                        term_female=term_female_raw,
+                        compact=is_local,
+                        full_prefix_json=full_prefix if eff_radius > 0 else None,
+                        focus_radius=eff_radius,
+                        focus_context_chars=eff_ctx,
+                        repair_hint=repair_hint,
+                    )
+                    schema = build_bounded_schema(cues, span_ids, forbid_kana=forbid_kana)
+                    budget = estimate_response_token_budget(
+                        cues,
+                        span_ids,
+                        reasoning_effort=str(snapshot.get("LLM_REASONING_EFFORT", "low")),
+                        is_local=is_local,
+                    )
+                    local_temp, local_rep_pen = 0.7, 1.05
+                    if is_single and attempt >= 1 and prev_truncated:
+                        budget = int(budget * (1.5 if attempt == 1 else 2.0))
+                        local_temp = 0.3 if attempt == 1 else 0.1
+                        local_rep_pen = 1.12 if attempt == 1 else 1.20
+                    if is_local and ctx_per_slot > 0:
+                        budget = min(budget, max(256, ctx_per_slot - 256))
+                    try:
+                        raw = (
+                            call_llamacpp_chat(
+                                local_base_url,
+                                messages,
+                                schema=schema,
+                                max_tokens=budget,
+                                temperature=local_temp,
+                                repeat_penalty=local_rep_pen,
+                                cancel_event=cancel_event,
+                                on_cancelled=self.local_server.mark_retiring_after_cancel,
+                            )
+                            if is_local
+                            else call_openai_responses(
+                                messages,
+                                schema=schema,
+                                token_budget=budget,
+                                snapshot=snapshot,
+                                ceiling_store=self.ceiling_store,
+                                cancel_event=cancel_event,
                             )
                         )
-                        return partial_ok
-                    if missing:
-                        raise FormatRetryError(f"字幕 ID {missing[0]} 返回为空")
-                    return parsed
-                except (JobCancelledError, AppError):
-                    raise
-                except (ResponseTruncatedError, FormatRetryError, httpx.HTTPError) as exc:
-                    last_err = exc
-                    prev_truncated = isinstance(exc, ResponseTruncatedError)
-                    if prev_truncated and len(ids) > 1:
+                        parsed = parse_translation_json(raw, span_ids)
+                        missing = [i for i in span_ids if i not in parsed]
+                        if not parsed:
+                            raise FormatRetryError("本批译文全部为空")
+                        collected.update(parsed)
+                        if missing:
+                            if is_single:
+                                raise FormatRetryError(f"字幕 ID {missing[0]} 返回为空")
+                            stack.append((missing, cur_radius, cur_ctx))
+                        resolved = True
                         break
-                    if attempt < 2 and len(ids) == 1:
-                        continue
-                    if len(ids) > 1 and attempt >= 1:
-                        break
+                    except (JobCancelledError, AppError):
+                        raise
+                    except (ResponseTruncatedError, FormatRetryError, httpx.HTTPError) as exc:
+                        last_err = exc
+                        prev_truncated = isinstance(exc, ResponseTruncatedError)
+                        if not is_single and (prev_truncated or attempt >= 1):
+                            break
 
-            if len(ids) > 1:
-                mid = len(ids) // 2
-                left = _translate_span(
-                    ids[:mid],
-                    forbid_kana=forbid_kana,
-                    repair_hint=repair_hint,
-                    radius=max(1, radius // 2),
-                    ctx_chars=max(600, ctx_chars // 2),
+                if resolved:
+                    continue
+                if len(span_ids) > 1:
+                    mid = len(span_ids) // 2
+                    half_r = max(1, cur_radius // 2)
+                    half_ctx = max(600, cur_ctx // 2)
+                    stack.append((span_ids[mid:], half_r, half_ctx))
+                    stack.append((span_ids[:mid], half_r, half_ctx))
+                    continue
+                raise AppError(
+                    "TRANSLATION_FAILED",
+                    f"第 {span_ids[0] + 1} 条字幕多次重试后仍无法得到合法译文：{last_err}",
                 )
-                right = _translate_span(
-                    ids[mid:],
-                    forbid_kana=forbid_kana,
-                    repair_hint=repair_hint,
-                    radius=max(1, radius // 2),
-                    ctx_chars=max(600, ctx_chars // 2),
-                )
-                return {**left, **right}
-
-            raise AppError(
-                "TRANSLATION_FAILED",
-                f"第 {ids[0] + 1} 条字幕多次重试后仍无法得到合法译文：{last_err}",
-            )
+            return collected
 
         def _run_batch(batch_ids: list[int]) -> None:
             nonlocal done_cues

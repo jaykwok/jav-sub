@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 import queue
 import shutil
 import threading
 from typing import Any, Callable
 
 from core.errors import AppError
+
+logger = logging.getLogger(__name__)
 from core.events import AppEvent, EventBus
 from core.gpu import GpuCoordinator, probe_nvidia_gpus
 from core.hub import (
@@ -39,9 +42,10 @@ class WebRuntime:
         self.instance_lock = instance_lock
         self.event_bus = EventBus()
         self.gpu = GpuCoordinator()
+        peer_probe = instance_lock if instance_lock is not None else WorkspaceInstanceLock(self.paths)
         self.store = JobStore(
             self.paths.web_db_path,
-            legacy_json_path=self.paths.legacy_jobs_json_path,
+            recover_interrupted=peer_probe.active_peer_count() == 0,
         )
         self.runner = PipelineRunner(
             self.paths,
@@ -138,6 +142,8 @@ class WebRuntime:
             try:
                 if not cancel_ev.is_set():
                     self.runner.execute_job(job_id, cancel_event=cancel_ev)
+            except Exception:
+                logger.exception("Unhandled error dispatching job %s", job_id)
             finally:
                 with self._mutation_lock:
                     self._cancel_events.pop(job_id, None)

@@ -225,7 +225,7 @@ def plan_chunk_cuts_detailed(
     valley_search_s: float = 30.0,
     valley_dur_s: float = 0.4,
 ) -> list[PlannedChunkSpan]:
-    """Split `[0, duration_s]` into chunks `<= max_s`, preferring pauses then local valleys."""
+    """Split `[0, duration_s]` targeting chunks `<= max_s` (tail may extend up to 15% to avoid tiny stubs)."""
     total = max(0.0, float(duration_s))
     if total <= 0.0:
         return []
@@ -286,7 +286,7 @@ def plan_chunk_cuts(
     rms: np.ndarray | None = None,
     frame_s: float = 0.02,
 ) -> list[tuple[float, float]]:
-    """Split `[0, duration_s]` into chunks `<= max_s`, preferring pause midpoints."""
+    """Split `[0, duration_s]` targeting chunks `<= max_s` (tail may extend up to 15%), preferring pause midpoints."""
     detailed = plan_chunk_cuts_detailed(
         pause_runs,
         duration_s,
