@@ -20,7 +20,7 @@ import httpx
 
 from core.errors import AppError, JobCancelledError
 from core.events import AppEvent, EventBus
-from core.hub import USER_AGENT, stream_download_verified
+from core.hub import USER_AGENT, format_network_error, is_rate_limit_response, stream_download_verified
 from core.paths import (
     WorkspacePaths,
     default_paths,
@@ -34,6 +34,8 @@ from core.settings import SettingsManager
 logger = logging.getLogger(__name__)
 
 GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/jaykwok/jav-sub/releases/latest"
+GITHUB_RELEASES_PAGE_URL = "https://github.com/jaykwok/jav-sub/releases"
+GITHUB_RELEASES_LATEST_PAGE_URL = f"{GITHUB_RELEASES_PAGE_URL}/latest"
 UPDATE_ARCHIVE_NAME = "jav-sub-windows-x64.zip"
 UPDATE_SHA256_NAME = "jav-sub-windows-x64.zip.sha256"
 UPDATE_LIGHT_ARCHIVE_NAME = "jav-sub-update.zip"
@@ -242,6 +244,7 @@ class UpdateManager:
         can_apply: Callable[[], tuple[bool, str]] | None = None,
         on_ready_to_restart: Callable[[], None] | None = None,
         release_api_url: str = "",
+        release_latest_page_url: str = "",
     ) -> None:
         self.paths = paths or default_paths()
         self.settings = settings or SettingsManager(self.paths)
@@ -253,6 +256,11 @@ class UpdateManager:
             or os.getenv("JAV_SUB_RELEASE_API_URL", "").strip()
             or GITHUB_LATEST_RELEASE_URL
         )
+        self.release_latest_page_url = (
+            release_latest_page_url.strip()
+            if release_latest_page_url.strip()
+            else (GITHUB_RELEASES_LATEST_PAGE_URL if self.release_api_url == GITHUB_LATEST_RELEASE_URL else "")
+        )
         self._lock = threading.Lock()
         self._cancel_event: threading.Event | None = None
         self._state: dict[str, Any] = {
@@ -263,6 +271,7 @@ class UpdateManager:
             "state": "idle",  # idle | checking | available | up_to_date | downloading | ready | error
             "progress": 0.0,
             "message": "尚未检查更新",
+            "error_detail": "",
             "release_notes": "",
             "html_url": "",
             "download_url": "",
@@ -303,17 +312,51 @@ class UpdateManager:
         if self.event_bus is not None:
             self.event_bus.publish(AppEvent(kind="update", extra={"update": self.status()}))
 
+    def _fetch_latest_via_redirect(self, client: httpx.Client) -> dict[str, Any]:
+        latest_url = self.release_latest_page_url.rstrip("/")
+        if not latest_url or not latest_url.endswith("/latest") or not is_allowed_release_url(latest_url):
+            raise ValueError("未配置受信任的发布页回退地址")
+        releases_base = latest_url[: -len("/latest")]
+        tag_prefix = f"{releases_base}/tag/"
+        resp = client.get(latest_url, headers={"User-Agent": USER_AGENT, "Accept": "text/html"})
+        resp.raise_for_status()
+        final_clean = str(resp.url).split("?", 1)[0].split("#", 1)[0].rstrip("/")
+        if not is_allowed_release_url(final_clean) or not final_clean.startswith(tag_prefix):
+            raise ValueError(f"发布页跳转目标异常：{final_clean}")
+        tag = final_clean[len(tag_prefix) :].strip()
+        if not tag or "/" in tag or parse_strict_semver(tag) is None:
+            raise ValueError(f"发布页未指向正式版标签：{tag or final_clean}")
+        dl_base = f"{releases_base}/download/{tag}"
+        asset_names = (
+            UPDATE_ARCHIVE_NAME,
+            UPDATE_SHA256_NAME,
+            UPDATE_LIGHT_ARCHIVE_NAME,
+            UPDATE_LIGHT_SHA256_NAME,
+            UPDATE_MANIFEST_NAME,
+        )
+        return {
+            "tag_name": tag,
+            "draft": False,
+            "prerelease": False,
+            "body": "",
+            "html_url": final_clean,
+            "assets": [{"name": n, "browser_download_url": f"{dl_base}/{n}"} for n in asset_names],
+            "_via_redirect": True,
+        }
+
     def check_for_updates(self) -> dict[str, Any]:
         with self._lock:
             if self._state["state"] == "downloading":
                 return dict(self._state)
             self._state["state"] = "checking"
             self._state["message"] = "正在检查新版本..."
+            self._state["error_detail"] = ""
         self._emit()
 
         snap = self.settings.current()
         current_ver = read_app_version(self.paths.root)
         current_tuple = parse_strict_semver(current_ver) or (0, 0, 0)
+        fallback_note = ""
 
         try:
             if not is_allowed_release_url(self.release_api_url):
@@ -326,8 +369,15 @@ class UpdateManager:
                 trust_env=False,
             ) as client:
                 resp = client.get(self.release_api_url)
-                resp.raise_for_status()
-                data = resp.json()
+                if is_rate_limit_response(resp) and self.release_latest_page_url:
+                    try:
+                        data = self._fetch_latest_via_redirect(client)
+                    except Exception as fb_exc:
+                        fallback_note = f"\nFallback redirect failed: {type(fb_exc).__name__}: {fb_exc}"
+                        resp.raise_for_status()
+                else:
+                    resp.raise_for_status()
+                    data = resp.json()
 
             if not isinstance(data, dict) or data.get("draft") or data.get("prerelease"):
                 with self._lock:
@@ -335,6 +385,7 @@ class UpdateManager:
                         state="up_to_date",
                         current_version=current_ver,
                         update_available=False,
+                        error_detail="",
                         message=f"当前已是最新版本 (v{current_ver})",
                     )
                 self._emit()
@@ -348,6 +399,7 @@ class UpdateManager:
                         state="up_to_date",
                         current_version=current_ver,
                         update_available=False,
+                        error_detail="",
                         message=f"当前已是最新稳定版 (v{current_ver})",
                     )
                 self._emit()
@@ -367,19 +419,22 @@ class UpdateManager:
 
             digest_sha = _parse_asset_digest(zip_asset)
             light_digest_sha = _parse_asset_digest(light_zip_asset)
+            via_redirect = bool(data.get("_via_redirect"))
 
             available = remote_tuple > current_tuple
+            avail_msg = (
+                f"发现新版本 v{remote_ver}（受 GitHub 接口限流暂未拉取更新日志，可点「查看发布页」查看）"
+                if via_redirect
+                else f"发现新版本 v{remote_ver}"
+            )
             with self._lock:
                 self._state.update(
                     current_version=current_ver,
                     latest_version=remote_ver,
                     update_available=available,
                     state="available" if available else "up_to_date",
-                    message=(
-                        f"发现新版本 v{remote_ver}"
-                        if available
-                        else f"当前已是最新版本 (v{current_ver})"
-                    ),
+                    message=avail_msg if available else f"当前已是最新版本 (v{current_ver})",
+                    error_detail="",
                     release_notes=str(data.get("body") or "").strip(),
                     html_url=str(data.get("html_url") or ""),
                     download_url=str(zip_asset.get("browser_download_url") or ""),
@@ -393,10 +448,13 @@ class UpdateManager:
             self._emit()
             return self.status()
         except Exception as exc:
+            msg, detail = format_network_error(exc, action="检查更新")
             with self._lock:
                 self._state.update(
                     state="error",
-                    message=f"检查更新失败：{exc}",
+                    message=msg,
+                    error_detail=f"{detail}{fallback_note}",
+                    html_url=self._state.get("html_url") or GITHUB_RELEASES_PAGE_URL,
                 )
             self._emit()
             return self.status()
@@ -432,6 +490,7 @@ class UpdateManager:
             self._state["state"] = "downloading"
             self._state["progress"] = 1.0
             self._state["message"] = "正在下载升级校验清单..."
+            self._state["error_detail"] = ""
         self._emit()
 
         threading.Thread(
@@ -697,12 +756,15 @@ class UpdateManager:
             self._emit()
         except Exception as exc:
             shutil.rmtree(updates_dir, ignore_errors=True)
+            msg, detail = format_network_error(exc, action="升级")
             with self._lock:
                 self._cancel_event = None
                 self._state.update(
                     state="error",
                     progress=0.0,
-                    message=f"升级失败：{exc}",
+                    message=msg,
+                    error_detail=detail,
+                    html_url=self._state.get("html_url") or GITHUB_RELEASES_PAGE_URL,
                 )
             self._emit()
 

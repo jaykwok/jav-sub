@@ -2,7 +2,14 @@
 
 import { appendLogLine, byId, initInputPasteContextMenu, initLogControls, initThemeToggle, showToast } from './dom.js';
 import { connectEventStream, requestJson } from './api.js';
-import { applyJobEvent, applyJobsSnapshot, createJobsState, renderGpuBanner, renderJobsView } from './jobs.js';
+import {
+  applyJobEvent,
+  applyJobsSnapshot,
+  createJobsState,
+  hasUnfinishedJobs,
+  renderGpuBanner,
+  renderJobsView,
+} from './jobs.js';
 import {
   initSettingsController,
   refreshModelRequirements,
@@ -95,7 +102,13 @@ function addVideoPaths(paths) {
 async function fetchFullJobsSnapshot() {
   try {
     const { data, epoch, revision } = await requestJson('/api/jobs');
-    const changed = applyJobsSnapshot(jobsState, data.jobs || [], epoch || data.epoch || 0, revision || data.revision || 0);
+    const changed = applyJobsSnapshot(
+      jobsState,
+      data.jobs || [],
+      epoch || data.epoch || 0,
+      revision || data.revision || 0,
+      Boolean(data.pausing)
+    );
     if (changed) {
       renderJobsView(jobsState, fetchFullJobsSnapshot);
     }
@@ -256,6 +269,24 @@ function initFilePickerAndSubmit(settingsCtrl) {
     }
   });
 
+  const btnTogglePause = byId('btn-toggle-pause-all');
+  if (btnTogglePause) {
+    btnTogglePause.addEventListener('click', async () => {
+      const isResume = btnTogglePause.dataset.action === 'resume';
+      btnTogglePause.disabled = true;
+      try {
+        const { data } = await requestJson(isResume ? '/api/jobs/resume-all' : '/api/jobs/pause-all', { method: 'POST' });
+        if (data && data.message) {
+          showToast(data.message, 'warn', 5000);
+        }
+        await fetchFullJobsSnapshot();
+      } catch (err) {
+        btnTogglePause.disabled = false;
+        showToast(err.message, 'error');
+      }
+    });
+  }
+
   const btnClearDone = byId('btn-clear-done');
   btnClearDone.addEventListener('click', async () => {
     try {
@@ -285,6 +316,24 @@ function renderVersionTrigger() {
   trigger.classList.remove('has-update');
 }
 
+function renderErrorDetails(detailsId, textId, detailText) {
+  const detailsEl = byId(detailsId);
+  const textEl = byId(textId);
+  if (!detailsEl || !textEl) return;
+  const cleaned = String(detailText || '').trim();
+  if (!cleaned) {
+    detailsEl.hidden = true;
+    detailsEl.open = false;
+    textEl.textContent = '';
+    return;
+  }
+  if (textEl.textContent !== cleaned) {
+    detailsEl.open = false;
+    textEl.textContent = cleaned;
+  }
+  detailsEl.hidden = false;
+}
+
 function renderUpdateStatus(status) {
   if (!status) return;
   latestUpdateStatus = status;
@@ -308,6 +357,7 @@ function renderUpdateStatus(status) {
   renderVersionTrigger();
 
   statusText.textContent = status.message || '';
+  renderErrorDetails('update-error-details', 'update-error-detail-text', status.error_detail);
   autoCheck.checked = Boolean(status.auto_check_enabled);
 
   const isDownloading = status.state === 'downloading';
@@ -348,6 +398,7 @@ function renderModelUpdateStatus(status) {
   if (statusText) {
     statusText.textContent = status.message || '尚未检查更新';
   }
+  renderErrorDetails('model-update-error-details', 'model-update-error-detail-text', status.error_detail);
   if (progWrap && progBar) {
     progWrap.hidden = !isBusy;
     if (isBusy) {
@@ -412,6 +463,8 @@ function initUpdateModal() {
 
   trigger.addEventListener('click', async () => {
     modal.hidden = false;
+    const blockedHint = byId('update-blocked-hint');
+    if (blockedHint) blockedHint.hidden = !hasUnfinishedJobs(jobsState);
     try {
       const [{ data: appData }, { data: modelData }] = await Promise.all([
         requestJson('/api/update/status', { noCoalesce: true }),
@@ -532,7 +585,7 @@ async function bootstrapApp() {
     },
     onEvent(ev) {
       if (ev.kind === 'init') {
-        applyJobsSnapshot(jobsState, ev.jobs || [], ev.epoch || 0, ev.revision || 0);
+        applyJobsSnapshot(jobsState, ev.jobs || [], ev.epoch || 0, ev.revision || 0, Boolean(ev.pausing));
         renderJobsView(jobsState, fetchFullJobsSnapshot);
         renderGpuBanner(ev.gpu, fetchFullJobsSnapshot);
         if (ev.update) renderUpdateStatus(ev.update);

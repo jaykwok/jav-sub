@@ -30,6 +30,7 @@ from core.hub import (
     _find_local_gguf,
     build_sync_http_client,
     ensure_llama_runtime,
+    format_network_error,
     repo_dir_slug,
     resolve_gguf_files,
     stream_download_verified,
@@ -100,6 +101,7 @@ def _make_state(
         "download_size_label": "",
         "progress": 0.0,
         "message": "",
+        "error_detail": "",
         "active_summary": "",
         "notice_summary": "",
         "can_update": False,
@@ -914,7 +916,7 @@ class AsrModelUpdateManager:
             self._check_seq += 1
             check_seq = self._check_seq
             if not background:
-                self._state.update(state="checking", message="正在检查 HuggingFace 最新模型权重...")
+                self._state.update(state="checking", message="正在检查 HuggingFace 最新模型权重...", error_detail="")
         if not background:
             self._emit()
 
@@ -949,10 +951,11 @@ class AsrModelUpdateManager:
             if background:
                 logger.debug("Background HF ASR model update check skipped: %s", exc)
             else:
+                msg, detail = format_network_error(exc, action="检查模型更新")
                 with self._lock:
                     if self._updating or check_seq != self._check_seq:
                         return dict(self._state)
-                    self._state.update(state="error", message=f"检查模型更新失败：{exc}")
+                    self._state.update(state="error", message=msg, error_detail=detail)
                 self._emit()
         return self.status()
 
@@ -1065,8 +1068,15 @@ class AsrModelUpdateManager:
         except JobCancelledError:
             self._finish_to_refreshed("已取消模型更新，继续使用本地已有权重")
         except Exception as exc:
+            msg, detail = format_network_error(exc, action="模型更新")
             with self._lock:
-                self._state.update(state="error", progress=0.0, message=f"模型更新失败（已保留原权重）：{exc}", can_update=True)
+                self._state.update(
+                    state="error",
+                    progress=0.0,
+                    message=f"{msg}（已保留原权重）",
+                    error_detail=detail,
+                    can_update=True,
+                )
             self._emit()
         finally:
             with self._lock:

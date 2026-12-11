@@ -257,9 +257,14 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
         start_background_probes=False,
     )
     # Stub job execution so submitted job completes cleanly in E2E.
-    def _fast_done(job_id: str, cancel_event: Any = None) -> Any:
-        del cancel_event
-        rec = app.state.runtime.store.start_run(job_id)
+    def _fast_done(
+        job_id: str,
+        cancel_event: Any = None,
+        claimed_job: Any = None,
+        is_pause_requested: Any = None,
+    ) -> Any:
+        del cancel_event, is_pause_requested
+        rec = claimed_job if claimed_job is not None else app.state.runtime.store.start_run(job_id)
         if rec:
             done_rec = app.state.runtime.store.finish_run(
                 job_id, rec["run_id"], status="done", subtitle_cue_count=12

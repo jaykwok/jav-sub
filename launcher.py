@@ -281,13 +281,12 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         server.should_exit = True
         srv_thread.join(timeout=6.0)
-        failed_ids = set()
         try:
-            failed_ids = app.state.runtime.store.failed_job_ids()
             app.state.runtime.shutdown()
         except Exception:
             pass
-        instance_lock.release(preserve_job_ids=failed_ids)
+        preserved = getattr(app.state.runtime, "preserved_job_ids", None)
+        instance_lock.release(preserve_job_ids=preserved or set(), sweep_tmp=preserved is not None)
 
     return RESTART_FOR_UPDATE_EXIT_CODE if restart_for_update.is_set() else 0
 

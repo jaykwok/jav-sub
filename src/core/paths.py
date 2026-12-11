@@ -53,7 +53,7 @@ def read_app_version(root: Path | None = None) -> str:
             return match.group(1).strip()
     except OSError:
         pass
-    return "1.1.4"
+    return "1.1.5"
 
 
 @dataclass(frozen=True)

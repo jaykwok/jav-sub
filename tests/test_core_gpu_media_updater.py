@@ -1011,3 +1011,98 @@ def test_asr_model_updater_check_race_does_not_clobber_update_or_newer_check(
     release_first.set()
     t1.join(timeout=5.0)
     assert mgr.status()["target_revision"] == "d" * 40
+
+
+def test_updater_rate_limit_redirect_fallback_and_friendly_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+
+    from core import updater as upd_mod
+    from core.hub import PINNED_LLAMACPP_ABI_TAG, PINNED_LLAMACPP_VERSION, format_network_error
+
+    assert (PINNED_LLAMACPP_VERSION, PINNED_LLAMACPP_ABI_TAG) == ("v1.1.1", "b12977")
+
+    ws = WorkspacePaths(tmp_path / "upd_rl_ws")
+    ws.ensure_runtime_dirs()
+    (ws.root / "pyproject.toml").write_text('[project]\nname = "jav-sub"\nversion = "1.1.4"\n', encoding="utf-8")
+
+    api_url = "https://api.github.com/repos/jaykwok/jav-sub/releases/latest"
+    latest_page = "https://github.com/jaykwok/jav-sub/releases/latest"
+    scenario: dict[str, Any] = {"api_status": 403, "api_headers": {"x-ratelimit-remaining": "0"}, "api_body": "rate limit exceeded", "redirect_to": "https://github.com/jaykwok/jav-sub/releases/tag/v1.1.5", "page_hits": 0}
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        if url == api_url:
+            return httpx.Response(scenario["api_status"], headers=scenario["api_headers"], text=scenario["api_body"])
+        if url == latest_page:
+            scenario["page_hits"] += 1
+            return httpx.Response(302, headers={"location": scenario["redirect_to"]})
+        if url == scenario["redirect_to"]:
+            return httpx.Response(200, text="<html>release</html>")
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(_handler)
+    orig_client = httpx.Client
+    monkeypatch.setattr(upd_mod.httpx, "Client", lambda **kw: orig_client(transport=transport, follow_redirects=kw.get("follow_redirects", True)))
+    mgr = upd_mod.UpdateManager(ws, release_api_url=api_url, release_latest_page_url=latest_page)
+
+    # 1. Rate-limited 403 falls back to releases/latest redirect and pins all fixed download assets to v1.1.5.
+    st = mgr.check_for_updates()
+    assert st["state"] == "available"
+    assert st["update_available"] is True
+    assert st["latest_version"] == "1.1.5"
+    assert st["error_detail"] == ""
+    assert st["html_url"] == "https://github.com/jaykwok/jav-sub/releases/tag/v1.1.5"
+    assert st["download_url"].endswith("/releases/download/v1.1.5/jav-sub-windows-x64.zip")
+    assert st["light_download_url"].endswith("/releases/download/v1.1.5/jav-sub-update.zip")
+    assert st["manifest_url"].endswith("/releases/download/v1.1.5/release-manifest.json")
+    assert scenario["page_hits"] == 1
+
+    # 2. HTTP 429 also uses redirect fallback.
+    scenario["api_status"], scenario["api_headers"], scenario["api_body"] = 429, {}, "too many requests"
+    st429 = mgr.check_for_updates()
+    assert st429["state"] == "available" and scenario["page_hits"] == 2
+
+    # 3. Redirect outside this repository is rejected cleanly with friendly Chinese message + releases link + detail.
+    mgr._state["html_url"] = ""
+    scenario["api_status"], scenario["api_headers"], scenario["api_body"] = 403, {"retry-after": "60"}, "rate limit"
+    scenario["redirect_to"] = "https://github.com/other/repo/releases/tag/v9.9.9"
+    st_bad = mgr.check_for_updates()
+    assert st_bad["state"] == "error"
+    assert "请求过于频繁" in st_bad["message"]
+    assert "developer.mozilla.org" not in st_bad["message"]
+    assert "Fallback redirect failed" in st_bad["error_detail"]
+    assert st_bad["html_url"] == upd_mod.GITHUB_RELEASES_PAGE_URL
+
+    # 4. Plain 403 (no rate-limit header/body) does NOT attempt redirect fallback.
+    hits_before = scenario["page_hits"]
+    scenario["api_status"], scenario["api_headers"], scenario["api_body"] = 403, {}, "forbidden by proxy"
+    st_plain = mgr.check_for_updates()
+    assert scenario["page_hits"] == hits_before
+    assert st_plain["state"] == "error" and "拒绝访问" in st_plain["message"]
+    assert st_plain["error_detail"]
+
+    # 5. Friendly timeout & proxy formatting.
+    msg_to, det_to = format_network_error(httpx.ReadTimeout("timed out"), action="检查模型更新")
+    msg_px, det_px = format_network_error(httpx.ProxyError("proxy refused"), action="检查更新")
+    assert "超时" in msg_to and "ReadTimeout" in det_to
+    assert "代理" in msg_px and "ProxyError" in det_px
+
+    # 6. CLI online update blocks when state.db still holds paused/unfinished jobs.
+    import bootstrap
+    from core.store import JobStore, NewJobRequest
+
+    cli_ws = WorkspacePaths(tmp_path / "cli_upd_paused")
+    cli_ws.ensure_runtime_dirs()
+    vid = tmp_path / "sample-a.mp4"
+    vid.write_bytes(b"v")
+    st_db = JobStore(cli_ws.web_db_path)
+    try:
+        st_db.submit_batch(
+            [NewJobRequest(video_path=vid, output_dir="", mode="ja_only", target_lang="简体中文", backend="llamacpp")],
+            paused=True,
+        )
+    finally:
+        st_db.close()
+    assert bootstrap.run_cli_online_update(cli_ws.root, yes=True) == 1

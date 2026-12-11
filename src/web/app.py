@@ -351,10 +351,25 @@ def create_app(
 
     @app.get("/api/jobs")
     async def list_jobs(response: Response) -> dict[str, Any]:
-        jobs, epoch, rev = rt().store.list_jobs()
+        r = rt()
+        jobs, epoch, rev = r.store.list_jobs()
         for k, v in _state_headers(epoch, rev).items():
             response.headers[k] = v
-        return {"jobs": jobs, "epoch": epoch, "revision": rev}
+        return {"jobs": jobs, "pausing": r.is_pausing(), "epoch": epoch, "revision": rev}
+
+    @app.post("/api/jobs/pause-all")
+    async def pause_all_jobs(response: Response) -> dict[str, Any]:
+        res = rt().pause_all_jobs()
+        for k, v in _state_headers(res["epoch"], res["revision"]).items():
+            response.headers[k] = v
+        return res
+
+    @app.post("/api/jobs/resume-all")
+    async def resume_all_jobs(response: Response) -> dict[str, Any]:
+        res = rt().resume_all_jobs()
+        for k, v in _state_headers(res["epoch"], res["revision"]).items():
+            response.headers[k] = v
+        return res
 
     @app.post("/api/jobs")
     async def create_jobs(body: SubmitJobsBody, response: Response) -> dict[str, Any]:
@@ -421,6 +436,19 @@ def create_app(
         for k, v in _state_headers(r.store.epoch, rev).items():
             response.headers[k] = v
         return {"removed": removed, "epoch": r.store.epoch, "revision": rev}
+
+    @app.post("/api/jobs/{job_id}/move-next")
+    async def move_job_next(job_id: str, response: Response) -> dict[str, Any]:
+        r = rt()
+        try:
+            updated = r.move_job_next(job_id)
+        except KeyError as exc:
+            raise HTTPException(404, "找不到该任务") from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        for k, v in _state_headers(r.store.epoch, int(updated["revision"])).items():
+            response.headers[k] = v
+        return updated
 
     @app.post("/api/jobs/{job_id}/retry")
     async def retry_job(job_id: str, response: Response) -> dict[str, Any]:
@@ -557,6 +585,7 @@ def create_app(
                     "epoch": epoch,
                     "revision": rev,
                     "jobs": jobs,
+                    "pausing": r.is_pausing(),
                     "gpu": r.gpu.status_snapshot(),
                     "update": r.updater.status(),
                     "model_update": r.model_updater.status(refresh=True),

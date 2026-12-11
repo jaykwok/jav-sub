@@ -1,6 +1,6 @@
 """Pure-Python ctypes CUDA inference engine for MOSS-Transcribe-Diarize GGUF.
 
-Drives official upstream ``ggml-org/llama.cpp`` (pinned ``v1.1.0`` / ``b12774``)
+Drives official upstream ``ggml-org/llama.cpp`` (pinned ``v1.1.1`` / ``b12977``)
 shared libraries (`ggml-base.dll`, `ggml.dll`, `ggml-cuda.dll`, `llama.dll`):
 1. Audio encoder: 24-layer Whisper-Medium (pure F32 SDPA) + 4x time-merge + VQAdaptor.
 2. Decoder: Qwen3-0.6B GGUF with interleaved 5-second digit embedding anchors.
@@ -32,8 +32,8 @@ except ImportError:  # pragma: no cover
 
 logger = logging.getLogger(__name__)
 
-PINNED_LLAMACPP_VERSION = "v1.1.0"
-PINNED_LLAMACPP_ABI_TAG = "b12774"
+PINNED_LLAMACPP_VERSION = "v1.1.1"
+PINNED_LLAMACPP_ABI_TAG = "b12977"
 
 GGML_TYPE_F32 = 0
 GGML_TYPE_F16 = 1
@@ -195,7 +195,7 @@ def _decode_raw_tensor_f32(raw: bytes, ggml_type: int, shape: tuple[int, int]) -
 
 
 class _GgmlLlamaLibs:
-    """Singleton-cached loader for `ggml-org/llama.cpp` v1.1.0 (b12774) shared libs."""
+    """Singleton-cached loader for `ggml-org/llama.cpp` v1.1.1 (b12977) shared libs."""
 
     _backends_loaded_from: str = ""
 

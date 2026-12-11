@@ -25,8 +25,6 @@ excludes = [
     "tkinter",
     "unittest",
     "pydoc_data",
-    "sqlite3",
-    "_sqlite3",
     "decimal",
     "asyncio",
     "multiprocessing",

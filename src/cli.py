@@ -234,12 +234,12 @@ def run_cli(argv: list[str], *, paths: WorkspacePaths | None = None) -> int:
             )
             for v in args.videos
         ]
-        job_ids, _, _ = store.submit_batch(reqs)
-        for jid in job_ids:
+        for req in reqs:
             if cancel_ev.is_set():
                 exit_code = 130
                 break
-            res = runner.execute_job(jid, cancel_event=cancel_ev)
+            claimed = store.submit_and_start(req)
+            res = runner.execute_job(str(claimed["job_id"]), cancel_event=cancel_ev, claimed_job=claimed)
             if res is not None:
                 results.append(res.__dict__)
                 if res.status == "cancelled":

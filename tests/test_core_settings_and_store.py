@@ -305,3 +305,138 @@ def test_store_rolls_back_and_recovers_after_commit_failure(tmp_path: Path) -> N
         assert len(ids) == 1
     finally:
         store.close()
+
+
+def test_store_queue_order_migration_move_next_and_atomic_claim(tmp_path: Path) -> None:
+    import sqlite3
+    from concurrent.futures import ThreadPoolExecutor
+
+    # Seed a legacy jobs table lacking the `queue_order` column and confirm automatic backfill.
+    db_path = tmp_path / "order_state.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE meta (key TEXT PRIMARY KEY, int_val INTEGER NOT NULL);
+        CREATE TABLE jobs (
+            job_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, status TEXT NOT NULL,
+            video_path TEXT NOT NULL, video_name TEXT NOT NULL, output_dir TEXT NOT NULL,
+            output_srt_path TEXT NOT NULL, output_srt_norm TEXT NOT NULL, mode TEXT NOT NULL,
+            target_lang TEXT NOT NULL, backend TEXT NOT NULL, max_workers INTEGER NOT NULL DEFAULT 4,
+            stage TEXT NOT NULL DEFAULT 'queued', stage_label TEXT NOT NULL DEFAULT '排队等待中',
+            progress_pct REAL NOT NULL DEFAULT 0.0, done_units INTEGER NOT NULL DEFAULT 0,
+            total_units INTEGER NOT NULL DEFAULT 0, subtitle_cue_count INTEGER, duration_s REAL,
+            error_code TEXT NOT NULL DEFAULT '', error_message TEXT NOT NULL DEFAULT '',
+            generation_dir TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL,
+            updated_at REAL NOT NULL, revision INTEGER NOT NULL
+        );
+        CREATE TABLE tombstones (job_id TEXT PRIMARY KEY, deleted_revision INTEGER NOT NULL, deleted_at REAL NOT NULL);
+        INSERT INTO meta(key, int_val) VALUES ('revision', 1);
+        INSERT INTO jobs VALUES ('old1','r1','paused','a.mp4','a.mp4','','a.srt','a.srt','zh','简体中文','llamacpp',4,'paused','已暂停',0,0,0,NULL,NULL,'','','',10.0,10.0,1);
+        INSERT INTO jobs VALUES ('old2','r2','paused','b.mp4','b.mp4','','b.srt','b.srt','zh','简体中文','llamacpp',4,'paused','已暂停',0,0,0,NULL,NULL,'','','',20.0,20.0,1);
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    store1 = JobStore(db_path, recover_interrupted=True)
+    store2 = JobStore(db_path, recover_interrupted=False)
+    try:
+        # Paused rows survive restart recovery untouched and keep ascending queue_order backfill.
+        listed, _, _ = store1.list_jobs()
+        assert [(j["id"], j["status"], j["queue_order"]) for j in listed] == [
+            ("old1", "paused", 1),
+            ("old2", "paused", 2),
+        ]
+        # Submit a third job while paused (paused=None auto-follows paused state), then promote it to front.
+        v3 = tmp_path / "sample-c.mp4"
+        v3.write_bytes(b"v")
+        ids3, _, _ = store1.submit_batch(
+            [NewJobRequest(video_path=v3, output_dir=str(tmp_path), mode="zh", target_lang="简体中文", backend="llamacpp")],
+            paused=None,
+        )
+        j3 = ids3[0]
+        j3_rec, _, _, _ = store1.get_job(j3)
+        assert j3_rec is not None and j3_rec["status"] == "paused"
+
+        moved = store1.move_job_next(j3)
+        assert moved is not None and moved["queue_order"] == 1
+        resumed, _ = store1.resume_all()
+        assert resumed == 3
+        listed_after, _, _ = store1.list_jobs()
+        assert [j["id"] for j in listed_after] == [j3, "old1", "old2"]
+
+        # Two separate JobStore instances claiming concurrently must never receive the same queued job.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(lambda: [j["id"] for j in iter(store1.claim_next_queued_job, None)])
+            f2 = pool.submit(lambda: [j["id"] for j in iter(store2.claim_next_queued_job, None)])
+            claimed = f1.result() + f2.result()
+        assert sorted(claimed) == sorted([j3, "old1", "old2"])
+        assert len(claimed) == len(set(claimed)) == 3
+    finally:
+        store2.close()
+        store1.close()
+
+
+def test_store_pause_guards_conflict_update_audio_and_cancel_priority(tmp_path: Path) -> None:
+    from core.errors import OutputConflictError
+
+    db_path = tmp_path / "pause_guards.db"
+    v1, v2 = tmp_path / "sample-a.mp4", tmp_path / "sample-b.mp4"
+    v1.write_bytes(b"a")
+    v2.write_bytes(b"b")
+    store = JobStore(db_path)
+    try:
+        ids, _, _ = store.submit_batch(
+            [
+                NewJobRequest(video_path=v1, output_dir=str(tmp_path), mode="zh", target_lang="简体中文", backend="llamacpp"),
+                NewJobRequest(video_path=v2, output_dir=str(tmp_path), mode="zh", target_lang="简体中文", backend="llamacpp"),
+            ]
+        )
+        j1, j2 = ids
+        run1 = store.claim_next_queued_job()
+        assert run1 is not None and run1["id"] == j1
+        store.update_progress(j1, run1["run_id"], stage="asr_transcribing", stage_label="语音识别 2/4", percent=42.0)
+
+        running_ids, paused_q, _ = store.pause_all()
+        assert running_ids == [j1] and paused_q == 1
+        # Promote j2 before finishing paused j1; paused j1 still settles at the front so resume continues it first.
+        store.move_job_next(j2)
+        paused_rec = store.finish_run(j1, run1["run_id"], status="paused")
+        assert paused_rec is not None and paused_rec["status"] == "paused" and paused_rec["progress"] == 42.0
+        listed, _, _ = store.list_jobs()
+        assert [j["id"] for j in listed] == [j1, j2]
+
+        assert store.has_active_jobs() is True
+        assert {j1, j2}.issubset(store.failed_job_ids())
+        with pytest.raises(OutputConflictError):
+            store.submit_batch(
+                [NewJobRequest(video_path=v1, output_dir=str(tmp_path), mode="zh", target_lang="English", backend="llamacpp")],
+                paused=None,
+            )
+
+        # Single-job cancel always wins over an in-flight finish_run(status="paused").
+        store.resume_all()
+        run1b = store.claim_next_queued_job()
+        assert run1b is not None and run1b["id"] == j1
+        assert run1b["progress"] == 42.0  # Resuming retains previously recorded progress instead of resetting to 1%.
+        action, _ = store.request_cancel(j1)
+        assert action == "cancelling"
+        final = store.finish_run(j1, run1b["run_id"], status="paused")
+        assert final is not None and final["status"] == "cancelled"
+
+        # Cancelling the remaining paused job clears paused mode for future submissions.
+        store.pause_all()
+        assert store.is_queue_paused() is True
+        action2, _ = store.request_cancel(j2)
+        assert action2 == "cancelled"
+        assert store.is_queue_paused() is False
+        assert store.has_active_jobs() is False
+
+        # submit_and_start inserts atomically as running so Web's claim_next_queued_job cannot steal CLI jobs.
+        cli_job = store.submit_and_start(
+            NewJobRequest(video_path=v1, output_dir=str(tmp_path), mode="ja_only", target_lang="简体中文", backend="llamacpp")
+        )
+        assert cli_job["status"] == "running"
+        assert store.claim_next_queued_job() is None
+    finally:
+        store.close()

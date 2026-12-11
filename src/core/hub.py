@@ -25,9 +25,9 @@ from core.settings import ConfigSnapshot
 
 logger = logging.getLogger(__name__)
 
-USER_AGENT = "jav-sub/1.1.4"
-PINNED_LLAMACPP_VERSION = "v1.1.0"
-PINNED_LLAMACPP_ABI_TAG = "b12774"
+USER_AGENT = "jav-sub/1.1.5"
+PINNED_LLAMACPP_VERSION = "v1.1.1"
+PINNED_LLAMACPP_ABI_TAG = "b12977"
 REQUIRED_GGML_DLLS = ("ggml.dll", "ggml-base.dll", "ggml-cuda.dll", "llama.dll")
 
 
@@ -46,15 +46,15 @@ class PinnedRuntimeSpec:
 PINNED_CUDA13_RUNTIME = PinnedRuntimeSpec(
     version=PINNED_LLAMACPP_VERSION,
     tag=PINNED_LLAMACPP_ABI_TAG,
-    archive_name="llama-b12774-bin-win-cuda-13.5-x64.zip",
+    archive_name="llama-b12977-bin-win-cuda-13.5-x64.zip",
     archive_url=(
-        "https://github.com/ggml-org/llama.cpp/releases/download/b12774/"
-        "llama-b12774-bin-win-cuda-13.5-x64.zip"
+        "https://github.com/ggml-org/llama.cpp/releases/download/b12977/"
+        "llama-b12977-bin-win-cuda-13.5-x64.zip"
     ),
-    archive_sha256="28ebbb62c43039b54e3e0b6da9c2cf869c5747ddb5731070684a2c5ec106638f",
+    archive_sha256="9498ee96fc0f1864422d0d9cc82edb0d5e604e3dc1b4dc80560d356a5d623a6e",
     cudart_name="cudart-llama-bin-win-cuda-13.5-x64.zip",
     cudart_url=(
-        "https://github.com/ggml-org/llama.cpp/releases/download/b12774/"
+        "https://github.com/ggml-org/llama.cpp/releases/download/b12977/"
         "cudart-llama-bin-win-cuda-13.5-x64.zip"
     ),
     cudart_sha256="c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba",
@@ -64,6 +64,47 @@ _RUNTIME_LOCK = threading.Condition(threading.Lock())
 _RUNTIME_INSTALLING = False
 _PREFETCH_LOCK = threading.Lock()
 _PREFETCH_THREAD: threading.Thread | None = None
+
+
+def is_rate_limit_response(resp: httpx.Response) -> bool:
+    """Return True when an HTTP response indicates explicit rate limiting (429 or rate-limited 403)."""
+    if resp.status_code == 429:
+        return True
+    if resp.status_code != 403:
+        return False
+    if str(resp.headers.get("x-ratelimit-remaining") or "").strip() == "0":
+        return True
+    if str(resp.headers.get("retry-after") or "").strip():
+        return True
+    try:
+        return "rate limit" in resp.text[:1024].lower()
+    except Exception:
+        return False
+
+
+def format_network_error(exc: Exception, *, action: str) -> tuple[str, str]:
+    """Map low-level httpx/update errors to `(friendly_message, raw_detail)`."""
+    raw = f"{type(exc).__name__}: {exc}".strip()
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code
+        if is_rate_limit_response(exc.response):
+            return (f"{action}失败：请求过于频繁，请稍后重试或切换网络代理", raw)
+        if code == 403:
+            return (f"{action}失败：远端拒绝访问（HTTP 403），请检查网络或代理设置", raw)
+        if code == 404:
+            return (f"{action}失败：未找到远端发布信息（HTTP 404）", raw)
+        if code >= 500:
+            return (f"{action}失败：远端服务暂时不可用（HTTP {code}），请稍后重试", raw)
+        return (f"{action}失败：远端返回异常状态（HTTP {code}），请稍后重试", raw)
+    if isinstance(exc, httpx.ProxyError):
+        return (f"{action}失败：无法连接代理服务器，请检查网络代理设置", raw)
+    if isinstance(exc, httpx.TimeoutException):
+        return (f"{action}失败：连接超时，请检查网络或代理设置后重试", raw)
+    if isinstance(exc, (httpx.ConnectError, httpx.NetworkError)):
+        return (f"{action}失败：网络连接失败，请检查网络或代理设置后重试", raw)
+    if isinstance(exc, ValueError):
+        return (f"{action}失败：{exc}", raw)
+    return (f"{action}失败：请稍后重试，可展开详细信息排查", raw)
 
 
 def build_sync_http_client(

@@ -105,10 +105,13 @@ class PipelineRunner:
         job_id: str,
         *,
         cancel_event: threading.Event | None = None,
+        claimed_job: dict[str, Any] | None = None,
+        is_pause_requested: Any | None = None,
     ) -> JobRunResult | None:
-        job = self.store.start_run(job_id)
+        job = claimed_job if claimed_job is not None else self.store.start_run(job_id)
         if job is None:
             return None
+        self._emit_terminal(job)
 
         run_id = str(job["run_id"])
         video_path = Path(job["video_path"])
@@ -372,25 +375,30 @@ class PipelineRunner:
         except JobCancelledError:
             shutil.rmtree(chunks_tmp_dir, ignore_errors=True)
             elapsed = round(time.perf_counter() - started_t, 2)
-            _log("任务已取消", level="warn")
+            pause_intent = bool(is_pause_requested is not None and is_pause_requested())
             rec = self.store.finish_run(
                 job_id,
                 run_id,
-                status="cancelled",
-                duration_s=elapsed,
-                error_code="CANCELLED",
-                error_message="任务已取消",
+                status="paused" if pause_intent else "cancelled",
+                duration_s=None if pause_intent else elapsed,
+                error_code="" if pause_intent else "CANCELLED",
+                error_message="" if pause_intent else "任务已取消",
             )
+            final_status = str(rec["status"]) if rec is not None else ("paused" if pause_intent else "cancelled")
+            if final_status == "paused":
+                _log("任务已暂停，恢复后将自动复用已完成缓存", level="warn")
+            else:
+                _log("任务已取消", level="warn")
             self._emit_terminal(rec)
             return JobRunResult(
                 job_id=job_id,
                 run_id=run_id,
-                status="cancelled",
+                status=final_status,
                 srt_path=str(target_srt_path),
                 cue_count=0,
                 duration_s=elapsed,
-                error_code="CANCELLED",
-                error_message="任务已取消",
+                error_code="" if final_status == "paused" else "CANCELLED",
+                error_message="" if final_status == "paused" else "任务已取消",
             )
         except BaseException as exc:
             # Remove transient chunk slices on failure while preserving `tmp/jobs/<id>/audio/`

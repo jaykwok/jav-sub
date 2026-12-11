@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -212,3 +213,179 @@ def test_web_api_settings_readiness_and_job_routes_over_asgi(tmp_path: Path) -> 
         asyncio.run(_scenario())
     finally:
         app.state.runtime.shutdown()
+
+
+def test_web_api_pause_resume_move_next_and_update_block(tmp_path: Path, monkeypatch: Any) -> None:
+    import threading
+    import time
+
+    from core.errors import JobCancelledError
+    from pipeline.runner import JobRunResult
+
+    ws = WorkspacePaths(tmp_path / "queue_ws")
+    ws.ensure_runtime_dirs()
+    videos = []
+    for name in ("sample-a.mp4", "sample-b.mp4", "sample-c.mp4"):
+        p = tmp_path / name
+        p.write_bytes(b"fake")
+        videos.append(p)
+
+    app = create_app(paths=ws, start_background_probes=False)
+    rt = app.state.runtime
+    started_first = threading.Event()
+    executed: list[str] = []
+
+    def _stub_execute(
+        job_id: str,
+        *,
+        cancel_event: threading.Event | None = None,
+        claimed_job: dict[str, Any] | None = None,
+        is_pause_requested: Any = None,
+    ) -> JobRunResult | None:
+        rec = claimed_job if claimed_job is not None else rt.store.start_run(job_id)
+        assert rec is not None
+        executed.append(job_id)
+        if len(executed) == 1:
+            audio = ws.jobs_tmp_dir / job_id / "audio" / "keep.wav"
+            audio.parent.mkdir(parents=True, exist_ok=True)
+            audio.write_bytes(b"RIFF")
+            started_first.set()
+            assert cancel_event is not None and cancel_event.wait(timeout=5.0)
+            paused = bool(is_pause_requested and is_pause_requested())
+            fin = rt.store.finish_run(job_id, rec["run_id"], status="paused" if paused else "cancelled")
+            rt.runner._emit_terminal(fin)
+            return JobRunResult(job_id=job_id, run_id=str(rec["run_id"]), status=str(fin["status"]) if fin else "paused", srt_path="", cue_count=0, duration_s=0.1)
+        try:
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCancelledError("stop")
+            fin = rt.store.finish_run(job_id, rec["run_id"], status="done", subtitle_cue_count=1)
+            rt.runner._emit_terminal(fin)
+            return JobRunResult(job_id=job_id, run_id=str(rec["run_id"]), status="done", srt_path="", cue_count=1, duration_s=0.1)
+        except JobCancelledError:
+            fin = rt.store.finish_run(job_id, rec["run_id"], status="cancelled")
+            return JobRunResult(job_id=job_id, run_id=str(rec["run_id"]), status="cancelled", srt_path="", cue_count=0, duration_s=0.1)
+
+    monkeypatch.setattr(rt.runner, "execute_job", _stub_execute)
+
+    async def _scenario() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+            r_sub = await client.post(
+                "/api/jobs",
+                json={"video_paths": [str(videos[0]), str(videos[1]), str(videos[2])], "mode": "ja_only"},
+            )
+            assert r_sub.status_code == 200
+            j1, j2, j3 = r_sub.json()["ids"]
+            assert await asyncio.to_thread(started_first.wait, 5.0)
+
+            r_pause = await client.post("/api/jobs/pause-all")
+            assert r_pause.status_code == 200 and r_pause.json()["paused_queued"] == 2
+
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                snap = (await client.get("/api/jobs")).json()
+                statuses = {j["id"]: j["status"] for j in snap["jobs"]}
+                if statuses == {j1: "paused", j2: "paused", j3: "paused"} and not snap["pausing"]:
+                    break
+                await asyncio.sleep(0.03)
+            assert statuses == {j1: "paused", j2: "paused", j3: "paused"}
+            assert (ws.jobs_tmp_dir / j1 / "audio" / "keep.wav").is_file()
+
+            # Update remains blocked with the shared message while jobs are paused.
+            ok_upd, reason = rt._can_start_update()
+            assert ok_upd is False and "未结束的任务" in reason
+
+            # Promote j3 ahead of j1 and j2, then resume all -> execution follows [j3, j1, j2].
+            r_move = await client.post(f"/api/jobs/{j3}/move-next")
+            assert r_move.status_code == 200
+            snap_moved = (await client.get("/api/jobs")).json()
+            assert [j["id"] for j in snap_moved["jobs"]] == [j3, j1, j2]
+
+            r_res = await client.post("/api/jobs/resume-all")
+            assert r_res.status_code == 200 and r_res.json()["resumed"] == 3
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                snap_end = (await client.get("/api/jobs")).json()
+                if all(j["status"] == "done" for j in snap_end["jobs"]):
+                    break
+                await asyncio.sleep(0.03)
+            assert all(j["status"] == "done" for j in snap_end["jobs"])
+            assert executed == [j1, j3, j1, j2]
+
+            # A running job owned by another instance reports remote_running with a user-facing hint instead of pausing silently.
+            from core.store import NewJobRequest
+
+            with rt._queue_cv:
+                rt._closed = True
+                rt._queue_cv.notify_all()
+            rt._worker_thread.join(timeout=2.0)
+            rem_ids, _, _ = rt.store.submit_batch(
+                [NewJobRequest(video_path=videos[0], output_dir="", mode="ja_only", target_lang="简体中文", backend="llamacpp")]
+            )
+            assert rt.store.start_run(rem_ids[0]) is not None
+            r_remote = await client.post("/api/jobs/pause-all")
+            assert r_remote.status_code == 200
+            body_rem = r_remote.json()
+            assert body_rem["pausing"] is False
+            assert body_rem["remote_running"] is True
+            assert "另一个窗口" in body_rem["message"]
+
+    try:
+        asyncio.run(_scenario())
+    finally:
+        rt.shutdown()
+
+
+def test_runtime_shutdown_preserves_paused_ids_and_dispatcher_survives_lock_error(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import sqlite3
+    import threading
+    import time
+
+    from core.store import NewJobRequest
+    from pipeline.runner import JobRunResult
+    from web.runtime import WebRuntime
+
+    ws = WorkspacePaths(tmp_path / "rt_guard_ws")
+    ws.ensure_runtime_dirs()
+    v1, v2 = tmp_path / "sample-a.mp4", tmp_path / "sample-b.mp4"
+    v1.write_bytes(b"a")
+    v2.write_bytes(b"b")
+
+    rt = WebRuntime(paths=ws)
+    orig_claim = rt.store.claim_next_queued_job
+    claim_calls = {"n": 0}
+    done_ev = threading.Event()
+
+    def _flaky_claim() -> dict[str, Any] | None:
+        claim_calls["n"] += 1
+        if claim_calls["n"] == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return orig_claim()
+
+    def _done_exec(job_id: str, *, claimed_job: dict[str, Any] | None = None, **_kw: Any) -> JobRunResult:
+        rec = claimed_job or rt.store.start_run(job_id)
+        assert rec is not None
+        rt.store.finish_run(job_id, str(rec["run_id"]), status="done", subtitle_cue_count=1)
+        done_ev.set()
+        return JobRunResult(job_id=job_id, run_id=str(rec["run_id"]), status="done", srt_path="", cue_count=1, duration_s=0.1)
+
+    monkeypatch.setattr(rt.store, "claim_next_queued_job", _flaky_claim)
+    monkeypatch.setattr(rt.runner, "execute_job", _done_exec)
+
+    ids, _ = rt.submit_jobs(
+        [NewJobRequest(video_path=v1, output_dir="", mode="ja_only", target_lang="简体中文", backend="llamacpp")]
+    )
+    assert done_ev.wait(timeout=5.0)
+    assert claim_calls["n"] >= 2
+
+    # Seed a paused job and verify shutdown snapshots its ID before closing SQLite.
+    p_ids, _, _ = rt.store.submit_batch(
+        [NewJobRequest(video_path=v2, output_dir="", mode="ja_only", target_lang="简体中文", backend="llamacpp")],
+        paused=True,
+    )
+    rt.shutdown()
+    assert rt.preserved_job_ids is not None and p_ids[0] in rt.preserved_job_ids
+    deadline = time.monotonic() + 1.0
+    assert rt._worker_thread.is_alive() is False or time.monotonic() >= deadline

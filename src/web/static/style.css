@@ -1276,6 +1276,7 @@ textarea {
   color: var(--success-ink);
 }
 
+.status-pill.paused,
 .status-pill.cancelling,
 .status-pill.cancelled,
 .status-pill.export_failed {
@@ -1571,6 +1572,43 @@ textarea {
 .update-status {
   font-size: 13px;
   color: var(--text-primary);
+}
+
+.error-details {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.error-details summary {
+  cursor: pointer;
+  user-select: none;
+  display: inline-block;
+}
+
+.error-details summary:hover {
+  color: var(--text-secondary);
+}
+
+.error-detail-text {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  max-height: 120px;
+  overflow: auto;
+  background: var(--bg-input);
+  border-radius: var(--radius-md);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-all;
+  color: var(--text-secondary);
+  user-select: text;
+}
+
+.update-blocked-hint {
+  font-size: 12px;
+  color: var(--text-muted);
+  padding-top: 6px;
 }
 
 .release-notes {

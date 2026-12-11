@@ -35,7 +35,7 @@ ROOT = (
     else Path(__file__).resolve().parent
 )
 
-USER_AGENT = "jav-sub/1.1.4"
+USER_AGENT = "jav-sub/1.1.5"
 GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/jaykwok/jav-sub/releases/latest"
 PYPI_UV_JSON_URL = "https://pypi.org/pypi/uv/json"
 PYPI_PROBE_HOST_URL = "https://pypi.org/simple/"
@@ -269,7 +269,7 @@ def read_local_version(base: Path = ROOT) -> str:
             return m.group(1).strip()
     except OSError:
         pass
-    return "1.1.4"
+    return "1.1.5"
 
 
 def parse_semver(raw: str) -> tuple[int, int, int] | None:
@@ -1016,12 +1016,39 @@ def _resolve_asset_sha_cli(
     return sidecar_sha or digest_sha
 
 
+def _has_unfinished_jobs_in_db(base: Path) -> bool:
+    import sqlite3
+
+    db_path = base / "cache" / "web" / "state.db"
+    if not db_path.is_file():
+        return False
+    conn = None
+    try:
+        conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
+        row = conn.execute(
+            "SELECT 1 FROM jobs WHERE status IN ('queued', 'running', 'cancelling', 'paused') LIMIT 1"
+        ).fetchone()
+        return row is not None
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return False
+        return True
+    except sqlite3.Error:
+        return True
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 def run_cli_online_update(base: Path = ROOT, *, proxy_url: str = "", yes: bool = False) -> int:
     if (base / ".git").exists():
         print("当前为 Git 源码目录，请使用 git pull 更新。")
         return 1
     if active_other_window_exists(base):
         print("请先关闭正在运行的 jav-sub 窗口后再执行 --update。", file=sys.stderr)
+        return 1
+    if _has_unfinished_jobs_in_db(base):
+        print("队列中仍有未结束的任务，请完成或取消后再更新。", file=sys.stderr)
         return 1
 
     cur_ver = read_local_version(base)

@@ -7,18 +7,21 @@ export function createJobsState() {
   return {
     epoch: 0,
     revision: 0,
+    pausing: false,
     byId: new Map(),
     tombstones: new Map(),
   };
 }
 
-export function applyJobsSnapshot(state, jobs, epoch, revision) {
+export function applyJobsSnapshot(state, jobs, epoch, revision, pausing) {
   if (epoch > 0 && state.epoch > 0 && epoch < state.epoch) {
     return false;
   }
+  const hasPausing = pausing !== undefined;
   if (epoch > state.epoch) {
     state.epoch = epoch;
     state.revision = revision;
+    if (hasPausing) state.pausing = Boolean(pausing);
     state.byId.clear();
     state.tombstones.clear();
     for (const job of jobs || []) {
@@ -30,6 +33,7 @@ export function applyJobsSnapshot(state, jobs, epoch, revision) {
     return false;
   }
   state.revision = revision;
+  if (hasPausing) state.pausing = Boolean(pausing);
   const nextIds = new Set();
   for (const job of jobs || []) {
     nextIds.add(job.id);
@@ -86,6 +90,9 @@ export function applyJobEvent(state, ev) {
     const prev = state.byId.get(ev.job.id);
     if (!prev || Number(ev.job.revision || 0) >= Number(prev.revision || 0)) {
       state.byId.set(ev.job.id, ev.job);
+      if (state.pausing && !Array.from(state.byId.values()).some((j) => j.status === 'running')) {
+        state.pausing = false;
+      }
       if (evRev > state.revision) state.revision = evRev;
       return 'updated';
     }
@@ -115,15 +122,87 @@ export function applyJobEvent(state, ev) {
   return 'resync';
 }
 
+const UNFINISHED_STATUSES = new Set(['queued', 'running', 'cancelling', 'paused']);
+const PENDING_STATUSES = new Set(['queued', 'paused']);
+
 const STATUS_TEXT = {
   queued: '待处理',
   running: '运行中',
+  paused: '已暂停',
   cancelling: '停止中',
   done: '已完成',
   failed: '失败',
   cancelled: '已取消',
   export_failed: '导出失败',
 };
+
+function jobDisplayGroup(status) {
+  if (status === 'running' || status === 'cancelling') return 0;
+  if (PENDING_STATUSES.has(status)) return 1;
+  return 2;
+}
+
+export function sortJobsForDisplay(jobs) {
+  return Array.from(jobs || []).sort((a, b) => {
+    const ga = jobDisplayGroup(a.status);
+    const gb = jobDisplayGroup(b.status);
+    if (ga !== gb) return ga - gb;
+    if (ga === 1) {
+      const oa = Number(a.queue_order || 0);
+      const ob = Number(b.queue_order || 0);
+      if (oa !== ob) return oa - ob;
+      return Number(a.created_at || 0) - Number(b.created_at || 0);
+    }
+    return Number(b.updated_at || b.created_at || 0) - Number(a.updated_at || a.created_at || 0);
+  });
+}
+
+export function computeJobsSummary(jobs) {
+  const list = Array.from(jobs || []);
+  let running = 0;
+  let cancelling = 0;
+  let queued = 0;
+  let paused = 0;
+  let runningJob = null;
+  for (const job of list) {
+    if (job.status === 'running') {
+      running += 1;
+      if (!runningJob) runningJob = job;
+    } else if (job.status === 'cancelling') {
+      cancelling += 1;
+    } else if (job.status === 'queued') {
+      queued += 1;
+    } else if (job.status === 'paused') {
+      paused += 1;
+    }
+  }
+  const unfinished = running + cancelling + queued + paused;
+  const finished = list.length - unfinished;
+  const parts = [];
+  if (running + cancelling > 0) parts.push(`${running + cancelling} 运行中`);
+  if (queued > 0) parts.push(`${queued} 排队`);
+  if (paused > 0) parts.push(`${paused} 已暂停`);
+  parts.push(`共 ${list.length} 项`);
+
+  let windowTitle = 'jav-sub';
+  if (runningJob) {
+    const pct = Math.round(Math.max(0, Math.min(100, Number(runningJob.progress || 0))));
+    const currentIdx = Math.min(list.length, finished + 1);
+    windowTitle = `(${pct}% · ${currentIdx}/${list.length}) jav-sub`;
+  } else if (queued + cancelling > 0) {
+    windowTitle = `(${queued + cancelling} 待处理) jav-sub`;
+  } else if (paused > 0) {
+    windowTitle = `(${paused} 已暂停) jav-sub`;
+  }
+  return { running, cancelling, queued, paused, unfinished, finished, text: parts.join(' · '), windowTitle };
+}
+
+export function hasUnfinishedJobs(state) {
+  for (const job of state.byId.values()) {
+    if (UNFINISHED_STATUSES.has(job.status)) return true;
+  }
+  return false;
+}
 
 let lastSyncedNativeTitle = '';
 
@@ -187,7 +266,7 @@ function createJobCardSkeleton(jobId) {
   return card;
 }
 
-function populateJobActions(actionsEl, job, onRefreshNeeded) {
+function populateJobActions(actionsEl, job, onRefreshNeeded, { isFirstPending = false } = {}) {
   actionsEl.textContent = '';
 
   if (job.status === 'done') {
@@ -221,7 +300,19 @@ function populateJobActions(actionsEl, job, onRefreshNeeded) {
     actionsEl.appendChild(btnRetry);
   }
 
-  if (job.status === 'queued' || job.status === 'running') {
+  if (PENDING_STATUSES.has(job.status) && !isFirstPending) {
+    const btnNext = makeBtn('下一个', 'btn-secondary', async () => {
+      try {
+        await requestJson(`/api/jobs/${encodeURIComponent(job.id)}/move-next`, { method: 'POST' });
+        if (onRefreshNeeded) onRefreshNeeded();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    });
+    actionsEl.appendChild(btnNext);
+  }
+
+  if (job.status === 'queued' || job.status === 'running' || job.status === 'paused') {
     const btnCancel = makeBtn('取消', 'btn-danger-ghost', async () => {
       try {
         await requestJson(`/api/jobs/${encodeURIComponent(job.id)}`, { method: 'DELETE' });
@@ -251,27 +342,48 @@ export function renderJobsView(state, onRefreshNeeded) {
   const summaryEl = byId('jobs-summary-text');
   if (!listEl || !emptyEl || !headerEl) return;
 
-  const jobs = Array.from(state.byId.values()).sort(
-    (a, b) => Number(b.created_at || 0) - Number(a.created_at || 0)
-  );
+  const jobs = sortJobsForDisplay(state.byId.values());
+  const summary = computeJobsSummary(jobs);
 
   emptyEl.hidden = jobs.length > 0;
   headerEl.hidden = jobs.length === 0;
-  const activeJobs = jobs.filter((j) => ['queued', 'running', 'cancelling'].includes(j.status));
   if (summaryEl) {
-    summaryEl.textContent = activeJobs.length > 0 ? `${activeJobs.length} 项进行中 · 共 ${jobs.length} 项` : `共 ${jobs.length} 项`;
+    summaryEl.textContent = summary.text;
+  }
+
+  const pauseBtn = byId('btn-toggle-pause-all');
+  if (pauseBtn) {
+    if (state.pausing) {
+      pauseBtn.hidden = false;
+      pauseBtn.disabled = true;
+      pauseBtn.textContent = '正在暂停...';
+      pauseBtn.className = 'btn btn-secondary btn-sm';
+      pauseBtn.dataset.action = 'pause';
+    } else if (summary.running > 0 || summary.queued > 0) {
+      pauseBtn.hidden = false;
+      pauseBtn.disabled = false;
+      pauseBtn.textContent = '全部暂停';
+      pauseBtn.className = 'btn btn-secondary btn-sm';
+      pauseBtn.dataset.action = 'pause';
+    } else if (summary.paused > 0) {
+      pauseBtn.hidden = false;
+      pauseBtn.disabled = false;
+      pauseBtn.textContent = '全部开始';
+      pauseBtn.className = 'btn btn-primary btn-sm';
+      pauseBtn.dataset.action = 'resume';
+    } else {
+      pauseBtn.hidden = true;
+    }
+  }
+
+  const blockedHint = byId('update-blocked-hint');
+  if (blockedHint) {
+    blockedHint.hidden = summary.unfinished === 0;
   }
 
   // Reflect active progress in window title (and native pywebview window title when available).
   if (typeof document !== 'undefined') {
-    let nextTitle = 'jav-sub';
-    const running = activeJobs.find((j) => j.status === 'running');
-    if (running) {
-      const rPct = Math.round(Math.max(0, Math.min(100, Number(running.progress || 0))));
-      nextTitle = `(${rPct}% · ${activeJobs.length}/${jobs.length}) jav-sub`;
-    } else if (activeJobs.length > 0) {
-      nextTitle = `(${activeJobs.length} 待处理) jav-sub`;
-    }
+    const nextTitle = summary.windowTitle;
     if (document.title !== nextTitle) {
       document.title = nextTitle;
     }
@@ -308,6 +420,9 @@ export function renderJobsView(state, onRefreshNeeded) {
     }
   }
 
+  const firstPending = jobs.find((j) => PENDING_STATUSES.has(j.status));
+  const firstPendingId = firstPending ? firstPending.id : '';
+
   for (let i = 0; i < jobs.length; i += 1) {
     const job = jobs[i];
     let card = existingCards.get(job.id);
@@ -339,6 +454,9 @@ export function renderJobsView(state, onRefreshNeeded) {
       detail.textContent = `已完成${cues} · 耗时 ${formatDuration(job.duration_s)}`;
     } else if (job.status === 'cancelling') {
       detail.textContent = '正在安全停止当前阶段...';
+    } else if (job.status === 'paused') {
+      detail.textContent =
+        pct > 0 ? `已暂停 · ${Math.round(pct)}% · 恢复后自动复用已完成缓存` : '已暂停 · 恢复后自动复用已完成缓存';
     } else if (job.status === 'running' && pct > 0) {
       const label = job.stage_label || STATUS_TEXT[job.status] || '';
       detail.textContent = `${label} · ${Math.round(pct)}%`;
@@ -346,9 +464,11 @@ export function renderJobsView(state, onRefreshNeeded) {
       detail.textContent = job.stage_label || STATUS_TEXT[job.status] || '';
     }
 
-    if (card.dataset.renderedStatus !== job.status) {
-      populateJobActions(actions, job, onRefreshNeeded);
-      card.dataset.renderedStatus = job.status;
+    const isFirstPending = job.id === firstPendingId;
+    const actionKey = `${job.status}:${isFirstPending ? '1' : '0'}`;
+    if (card.dataset.renderedStatus !== actionKey) {
+      populateJobActions(actions, job, onRefreshNeeded, { isFirstPending });
+      card.dataset.renderedStatus = actionKey;
     }
 
     const currentAtIdx = listEl.children[i];

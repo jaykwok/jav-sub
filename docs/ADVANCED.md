@@ -86,7 +86,7 @@ API 翻译与本地翻译均按批处理，遇到空译文、原文回显、假�
 
 默认使用本地翻译后端（`TRANSLATION_BACKEND=llamacpp`，搭配 `Hy-MT3-7B Q4`）：
 
-- **共享 CUDA 运行库**：MOSS 语音识别与本地翻译共用 `./models/runtime/llama-cpp/` 下的官方 Windows x64 CUDA 13.5 运行库（`b12774` 及配套 `cudart` DLL，约 650 MB），缺失时自动下载。
+- **共享 CUDA 运行库**：MOSS 语音识别与本地翻译共用 `./models/runtime/llama-cpp/` 下的官方 Windows x64 CUDA 13.5 运行库（`b12977` 及配套 `cudart` DLL，约 630 MB），缺失时自动下载。
 - **自适应显存**：首次本地翻译自动下载 `Hy-MT3-7B-Q4_K_M.gguf`（约 4.8 GB）。`LLAMACPP_CTX_SIZE` 与 `LLAMACPP_PARALLEL` 默认为 `auto`，启动时根据空闲显存自动选档（8 GB 显卡常用 `4096 × 2 槽`，10–16+ GB 显卡自动扩展至 `6144/8192 × 3–4 槽`），也可在 `config/config.json` 填写整数覆盖。
 - **离线覆盖**：如需手动提供运行库或权重，可将官方 Windows x64 CUDA 运行库解压到 `./models/runtime/llama-cpp/`（或在 `config/config.json` 设置 `LLAMACPP_SERVER_PATH`），并通过 `LLAMACPP_GGUF_PATH`（或 `LLAMACPP_MODEL_REPO` / `LLAMACPP_MODEL_FILE`）指定本地 GGUF 翻译模型。
 
