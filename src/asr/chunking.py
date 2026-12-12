@@ -7,6 +7,7 @@ import threading
 import wave
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -22,6 +23,8 @@ class AudioChunkSpec:
     pcm_sha256: str
     duration_s: float
     cut_kind: str = "pause"  # pause | valley | hard | end
+    start_frame: int | None = None
+    end_frame: int | None = None
 
 
 @dataclass(frozen=True)
@@ -296,6 +299,153 @@ def plan_chunk_cuts(
         frame_s=frame_s,
     )
     return [(item.start_s, item.end_s) for item in detailed]
+
+
+def plan_wav_chunk_specs(
+    wav_path: Path,
+    spans: list[tuple[float, float]],
+    *,
+    cut_kinds: list[str] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> list[AudioChunkSpec]:
+    """Build frame-ranged `AudioChunkSpec` entries directly on `wav_path` with zero chunk disk writes.
+
+    Computes the exact same `pcm_sha256` byte digest as `slice_wav_chunks` so existing
+    SQLite ASR caches remain 100% compatible.
+    """
+    specs: list[AudioChunkSpec] = []
+    source_path = Path(wav_path)
+    with wave.open(str(source_path), "rb") as src:
+        rate = src.getframerate()
+        channels = src.getnchannels()
+        sampwidth = src.getsampwidth()
+        total_frames = src.getnframes()
+        frame_bytes = max(1, channels * sampwidth)
+        read_block = max(1, rate * 30)  # stream in ~30s blocks to cap RAM
+
+        for idx, (start_s, end_s) in enumerate(spans):
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCancelledError("任务已取消")
+            start_frame = max(0, min(total_frames, int(round(start_s * rate))))
+            end_frame = max(start_frame, min(total_frames, int(round(end_s * rate))))
+            remaining = end_frame - start_frame
+            if remaining <= 0:
+                continue
+
+            src.setpos(start_frame)
+            hasher = hashlib.sha256()
+            actual_bytes = 0
+            while remaining > 0:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise JobCancelledError("任务已取消")
+                take = min(remaining, read_block)
+                buf = src.readframes(take)
+                if not buf:
+                    break
+                hasher.update(buf)
+                actual_bytes += len(buf)
+                got_frames = len(buf) // frame_bytes
+                if got_frames <= 0:
+                    break
+                remaining -= got_frames
+
+            actual_frames = actual_bytes // frame_bytes
+            if actual_frames <= 0:
+                continue
+            ck = cut_kinds[idx] if (cut_kinds is not None and idx < len(cut_kinds)) else "pause"
+            specs.append(
+                AudioChunkSpec(
+                    index=idx,
+                    start_s=start_frame / float(rate),
+                    end_s=(start_frame + actual_frames) / float(rate),
+                    wav_path=source_path,
+                    pcm_sha256=hasher.hexdigest(),
+                    duration_s=actual_frames / float(rate),
+                    cut_kind=ck,
+                    start_frame=start_frame,
+                    end_frame=start_frame + actual_frames,
+                )
+            )
+    return specs
+
+
+def plan_seam_window_spec(
+    left: AudioChunkSpec,
+    right: AudioChunkSpec,
+    fallback_out_wav: Path,
+    *,
+    left_tail_s: float = 8.0,
+    right_head_s: float = 8.0,
+    slice_fn: Any = None,
+) -> dict[str, Any] | None:
+    """Resolve a cross-seam window spec, reading directly by frame range when both chunks share one WAV."""
+    if (
+        left.wav_path == right.wav_path
+        and left.start_frame is not None
+        and left.end_frame is not None
+        and right.start_frame is not None
+        and right.end_frame is not None
+        and left.end_frame == right.start_frame
+        and left.wav_path.is_file()
+    ):
+        try:
+            with wave.open(str(left.wav_path), "rb") as wf:
+                rate = wf.getframerate()
+                channels = wf.getnchannels()
+                sampwidth = wf.getsampwidth()
+                total_frames = wf.getnframes()
+                if rate <= 0:
+                    return None
+                l_avail = max(0, min(left.end_frame, total_frames) - max(0, left.start_frame))
+                r_avail = max(0, min(right.end_frame, total_frames) - max(0, right.start_frame))
+                l_take = min(l_avail, max(0, int(round(left_tail_s * rate))))
+                r_take = min(r_avail, max(0, int(round(right_head_s * rate))))
+                if l_take <= 0 or r_take <= 0:
+                    return None
+                win_start_frame = left.end_frame - l_take
+                win_end_frame = right.start_frame + r_take
+                wf.setpos(win_start_frame)
+                pcm = wf.readframes(win_end_frame - win_start_frame)
+        except (OSError, wave.Error):
+            return None
+        if not pcm:
+            return None
+        frame_bytes = max(1, channels * sampwidth)
+        total_read = len(pcm) // frame_bytes
+        if total_read <= l_take:
+            return None
+        actual_l = l_take / float(rate)
+        actual_r = (total_read - l_take) / float(rate)
+        return {
+            "wav_path": left.wav_path,
+            "start_frame": win_start_frame,
+            "end_frame": win_start_frame + total_read,
+            "actual_left_s": actual_l,
+            "actual_right_s": actual_r,
+            "pcm_sha256": hashlib.sha256(pcm).hexdigest(),
+            "ephemeral_wav": False,
+        }
+
+    slicer = slice_fn if slice_fn is not None else slice_seam_window_wav
+    sliced = slicer(
+        left.wav_path,
+        right.wav_path,
+        fallback_out_wav,
+        left_tail_s=left_tail_s,
+        right_head_s=right_head_s,
+    )
+    if sliced is None:
+        return None
+    actual_l, actual_r, seam_sha = sliced
+    return {
+        "wav_path": fallback_out_wav,
+        "start_frame": None,
+        "end_frame": None,
+        "actual_left_s": actual_l,
+        "actual_right_s": actual_r,
+        "pcm_sha256": seam_sha,
+        "ephemeral_wav": True,
+    }
 
 
 def slice_wav_chunks(

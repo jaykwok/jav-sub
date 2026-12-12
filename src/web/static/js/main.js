@@ -23,6 +23,11 @@ let pendingVideoPaths = [];
 let latestUpdateStatus = null;
 let latestModelUpdateStatus = null;
 let appVersionText = '--';
+let jobViewHandlers = {};
+
+function isSrtPath(p) {
+  return String(p || '').trim().toLowerCase().endsWith('.srt');
+}
 
 function renderPendingQueue() {
   const box = byId('pending-files-box');
@@ -39,7 +44,10 @@ function renderPendingQueue() {
     return;
   }
   box.hidden = false;
-  countEl.textContent = `待提交 ${pendingVideoPaths.length} 个视频`;
+  const hasSrt = pendingVideoPaths.some(isSrtPath);
+  countEl.textContent = hasSrt
+    ? `待提交 ${pendingVideoPaths.length} 项`
+    : `待提交 ${pendingVideoPaths.length} 个视频`;
   listEl.textContent = '';
   pendingVideoPaths.forEach((p, idx) => {
     const li = document.createElement('li');
@@ -56,6 +64,12 @@ function renderPendingQueue() {
     nameEl.className = 'pending-name';
     nameEl.textContent = name;
     textWrap.appendChild(nameEl);
+    if (isSrtPath(p)) {
+      const srtTag = document.createElement('span');
+      srtTag.className = 'pending-ext-tag';
+      srtTag.textContent = 'SRT';
+      textWrap.appendChild(srtTag);
+    }
     if (parent) {
       const parentEl = document.createElement('span');
       parentEl.className = 'pending-parent';
@@ -83,6 +97,7 @@ function addVideoPaths(paths) {
   if (!Array.isArray(paths) || !paths.length) return;
   const existing = new Set(pendingVideoPaths.map((p) => p.toLowerCase()));
   let added = 0;
+  let addedSrt = 0;
   for (const raw of paths) {
     const cleaned = String(raw || '').trim();
     if (!cleaned) continue;
@@ -91,11 +106,12 @@ function addVideoPaths(paths) {
       existing.add(key);
       pendingVideoPaths.push(cleaned);
       added += 1;
+      if (isSrtPath(cleaned)) addedSrt += 1;
     }
   }
   renderPendingQueue();
   if (added > 0) {
-    showToast(`已添加 ${added} 个视频文件`, 'ok');
+    showToast(addedSrt > 0 ? `已添加 ${added} 个文件` : `已添加 ${added} 个视频文件`, 'ok');
   }
 }
 
@@ -110,14 +126,215 @@ async function fetchFullJobsSnapshot() {
       Boolean(data.pausing)
     );
     if (changed) {
-      renderJobsView(jobsState, fetchFullJobsSnapshot);
+      renderJobsView(jobsState, fetchFullJobsSnapshot, jobViewHandlers);
     }
   } catch {
     // Will retry on next SSE or background poll
   }
 }
 
-function initFilePickerAndSubmit(settingsCtrl) {
+function initConflictModal() {
+  const modal = byId('conflict-modal');
+  const btnClose = byId('btn-conflict-close');
+  const btnCancel = byId('btn-conflict-cancel');
+  const btnConfirm = byId('btn-conflict-confirm');
+  const summaryEl = byId('conflict-summary');
+  const detailsEl = byId('conflict-files-details');
+  const detailsSummaryEl = byId('conflict-files-summary');
+  const filesListEl = byId('conflict-files-list');
+  const optSkip = byId('conflict-opt-skip');
+  const optRename = byId('conflict-opt-rename');
+  const optOverwrite = byId('conflict-opt-overwrite');
+
+  let resolver = null;
+  let activePreflight = null;
+
+  function selectedStrategy() {
+    if (optRename.checked) return 'rename';
+    if (optOverwrite.checked) return 'overwrite';
+    return 'skip';
+  }
+
+  function syncConfirmButton() {
+    if (!activePreflight) return;
+    const strat = selectedStrategy();
+    const count = strat === 'skip' ? Number(activePreflight.new_count || 0) : Number(activePreflight.total || 0);
+    if (count <= 0) {
+      btnConfirm.disabled = true;
+      btnConfirm.textContent = '无可处理任务';
+    } else {
+      btnConfirm.disabled = false;
+      btnConfirm.textContent = `开始处理 ${count} 个`;
+    }
+  }
+
+  function finish(choice) {
+    modal.hidden = true;
+    const cb = resolver;
+    resolver = null;
+    activePreflight = null;
+    if (cb) cb(choice);
+  }
+
+  [optSkip, optRename, optOverwrite].forEach((el) => {
+    el.addEventListener('change', syncConfirmButton);
+  });
+  btnClose.addEventListener('click', () => finish(null));
+  btnCancel.addEventListener('click', () => finish(null));
+  modal.addEventListener('click', (ev) => {
+    if (ev.target === modal) finish(null);
+  });
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && !modal.hidden) finish(null);
+  });
+  btnConfirm.addEventListener('click', () => {
+    if (btnConfirm.disabled) return;
+    finish(selectedStrategy());
+  });
+
+  return {
+    ask(preflight) {
+      if (resolver) finish(null);
+      activePreflight = preflight;
+      const total = Number(preflight.total || 0);
+      const existingCount = Number(preflight.existing_count || 0);
+      const newCount = Number(preflight.new_count || 0);
+      const hasBatchDup = (preflight.existing || []).some((it) => it.reason === 'batch' || it.reason === 'active');
+      summaryEl.textContent = hasBatchDup
+        ? `已选择 ${total} 个文件，其中 ${existingCount} 个存在目标字幕冲突（已有文件或同输出名撞车），${newCount} 个无冲突。`
+        : `已选择 ${total} 个文件，其中 ${existingCount} 个目标位置已存在同名字幕，${newCount} 个待处理。`;
+      detailsEl.open = false;
+      detailsSummaryEl.textContent = `查看存在冲突的 ${existingCount} 个文件`;
+      filesListEl.textContent = '';
+      for (const item of preflight.existing || []) {
+        const li = document.createElement('li');
+        li.textContent = `${item.input_name} -> ${item.output_name}`;
+        li.title = item.output_path || '';
+        filesListEl.appendChild(li);
+      }
+      optSkip.checked = true;
+      optRename.checked = false;
+      optOverwrite.checked = false;
+      syncConfirmButton();
+      modal.hidden = false;
+      return new Promise((resolve) => {
+        resolver = resolve;
+      });
+    },
+  };
+}
+
+function initReexportModal() {
+  const modal = byId('reexport-modal');
+  const btnClose = byId('btn-reexport-close');
+  const btnCancel = byId('btn-reexport-cancel');
+  const btnConfirm = byId('btn-reexport-confirm');
+  const btnBrowse = byId('btn-reexport-browse');
+  const titleEl = byId('reexport-job-title');
+  const segEl = byId('reexport-mode-segmented');
+  const modeInput = byId('reexport-mode');
+  const noTrHintEl = byId('reexport-no-tr-hint');
+  const outDirInput = byId('reexport-output-dir');
+
+  let activeJob = null;
+  let busy = false;
+
+  function setMode(mode) {
+    modeInput.value = mode;
+    for (const btn of segEl.querySelectorAll('.seg-btn')) {
+      const active = btn.dataset.mode === mode;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    }
+  }
+
+  function close() {
+    if (busy) return;
+    modal.hidden = true;
+    activeJob = null;
+  }
+
+  segEl.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('.seg-btn');
+    if (!btn || btn.disabled || !btn.dataset.mode) return;
+    setMode(btn.dataset.mode);
+  });
+
+  btnBrowse.addEventListener('click', async () => {
+    if (busy) return;
+    btnBrowse.disabled = true;
+    try {
+      const { data } = await requestJson('/api/pick-output-dir', { method: 'POST' });
+      if (data && data.path) {
+        outDirInput.value = data.path;
+      }
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      btnBrowse.disabled = false;
+    }
+  });
+
+  btnClose.addEventListener('click', close);
+  btnCancel.addEventListener('click', close);
+  modal.addEventListener('click', (ev) => {
+    if (ev.target === modal) close();
+  });
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && !modal.hidden) close();
+  });
+
+  btnConfirm.addEventListener('click', async () => {
+    if (!activeJob || busy) return;
+    const outDir = outDirInput.value.trim();
+    if (!outDir) {
+      showToast('请先选择或填写保存文件夹', 'warn');
+      return;
+    }
+    busy = true;
+    btnConfirm.disabled = true;
+    btnConfirm.textContent = '导出中...';
+    try {
+      const { data } = await requestJson(`/api/jobs/${encodeURIComponent(activeJob.id)}/reexport`, {
+        method: 'POST',
+        body: { mode: modeInput.value, output_dir: outDir },
+      });
+      showToast(`已另存字幕 -> ${data.output_name || data.output_path}`, 'ok');
+      busy = false;
+      close();
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      busy = false;
+      btnConfirm.disabled = false;
+      btnConfirm.textContent = '导出字幕';
+    }
+  });
+
+  return {
+    open(job) {
+      activeJob = job;
+      titleEl.textContent = job.video_name || job.id;
+      const hasTr = Boolean(job.archive_has_translation);
+      const langLabel = job.target_lang || '简体中文';
+      const btnZh = segEl.querySelector('[data-mode="zh"]');
+      const btnBi = segEl.querySelector('[data-mode="bilingual"]');
+      if (btnZh) {
+        btnZh.textContent = langLabel;
+        btnZh.disabled = !hasTr;
+      }
+      if (btnBi) {
+        btnBi.disabled = !hasTr;
+      }
+      noTrHintEl.hidden = hasTr;
+      setMode(hasTr ? (job.mode === 'bilingual' ? 'bilingual' : 'zh') : 'ja_only');
+      outDirInput.value = job.output_dir || '';
+      modal.hidden = false;
+    },
+  };
+}
+
+function initFilePickerAndSubmit(settingsCtrl, conflictModal) {
   const dropZone = byId('drop-zone');
   const btnFolder = byId('btn-add-folder');
   const btnBrowseOutDir = byId('btn-browse-output-dir');
@@ -144,7 +361,7 @@ function initFilePickerAndSubmit(settingsCtrl) {
         body: { paths: rawPaths },
       });
       if (!(data.paths || []).length) {
-        showToast('拖入的内容中没有支持的视频文件', 'info');
+        showToast('拖入的内容中没有支持的视频或 SRT 文件', 'info');
       } else {
         addVideoPaths(data.paths);
       }
@@ -247,21 +464,50 @@ function initFilePickerAndSubmit(settingsCtrl) {
 
   btnSubmit.addEventListener('click', async () => {
     if (!pendingVideoPaths.length) return;
+    const mode = modeSel.value;
+    if (mode === 'ja_only' && pendingVideoPaths.some(isSrtPath)) {
+      showToast('导入日文 SRT 仅支持翻译导出，请先切换为译文或双语模式', 'warn', 4500);
+      return;
+    }
     btnSubmit.disabled = true;
     saveFormPreferences();
+    const outDir = outDirInput.value.trim();
     try {
       await settingsCtrl.flushIfDirty();
-      await requestJson('/api/jobs', {
+      let onExists = 'rename';
+      const { data: preflight } = await requestJson('/api/jobs/preflight', {
         method: 'POST',
         body: {
           video_paths: pendingVideoPaths,
-          mode: modeSel.value,
-          output_dir: outDirInput.value.trim(),
+          mode,
+          output_dir: outDir,
+        },
+      });
+      if (preflight && Number(preflight.existing_count || 0) > 0) {
+        const chosen = await conflictModal.ask(preflight);
+        if (!chosen) {
+          renderPendingQueue();
+          return;
+        }
+        onExists = chosen;
+      }
+      const { data: created } = await requestJson('/api/jobs', {
+        method: 'POST',
+        body: {
+          video_paths: pendingVideoPaths,
+          mode,
+          output_dir: outDir,
           max_workers: settingsCtrl.getMaxWorkers(),
+          on_exists: onExists,
         },
       });
       pendingVideoPaths = [];
       renderPendingQueue();
+      const skippedCount = Number(created?.skipped_count || 0);
+      const createdCount = Array.isArray(created?.ids) ? created.ids.length : 0;
+      if (skippedCount > 0) {
+        showToast(`已提交 ${createdCount} 个任务，跳过 ${skippedCount} 个已有字幕的文件`, 'ok');
+      }
       await fetchFullJobsSnapshot();
     } catch (err) {
       renderPendingQueue();
@@ -891,6 +1137,7 @@ function createStorageController() {
           const msg = `已清理 ${res.deleted_files} 个文件，释放约 ${res.freed_size_label}${skipNote}`;
           showToast(msg, 'ok');
           appendLogLine(msg, 'info');
+          fetchFullJobsSnapshot();
         }
         if (!modal.hidden) {
           refreshSummary({ showLoading: false });
@@ -988,9 +1235,29 @@ async function bootstrapApp() {
   initInputPasteContextMenu();
   initUpdateModal();
   const storageCtrl = createStorageController();
+  const conflictModal = initConflictModal();
+  const reexportModal = initReexportModal();
 
   const settingsCtrl = initSettingsController();
-  initFilePickerAndSubmit(settingsCtrl);
+  jobViewHandlers = {
+    onOpenSaveAs(job) {
+      reexportModal.open(job);
+    },
+    async onRetranslate(job, mode) {
+      try {
+        await settingsCtrl.flushIfDirty();
+        await requestJson(`/api/jobs/${encodeURIComponent(job.id)}/retranslate`, {
+          method: 'POST',
+          body: { mode: mode || '' },
+        });
+        showToast('已加入重新翻译队列（跳过语音识别）', 'ok');
+        await fetchFullJobsSnapshot();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    },
+  };
+  initFilePickerAndSubmit(settingsCtrl, conflictModal);
 
   try {
     const { data: cfg } = await requestJson('/api/config');
@@ -1015,7 +1282,7 @@ async function bootstrapApp() {
     onEvent(ev) {
       if (ev.kind === 'init') {
         applyJobsSnapshot(jobsState, ev.jobs || [], ev.epoch || 0, ev.revision || 0, Boolean(ev.pausing));
-        renderJobsView(jobsState, fetchFullJobsSnapshot);
+        renderJobsView(jobsState, fetchFullJobsSnapshot, jobViewHandlers);
         renderGpuBanner(ev.gpu, fetchFullJobsSnapshot);
         if (ev.update) renderUpdateStatus(ev.update);
         if (ev.model_update) renderModelUpdateStatus(ev.model_update);
@@ -1045,7 +1312,7 @@ async function bootstrapApp() {
       if (ev.kind === 'job') {
         const outcome = applyJobEvent(jobsState, ev);
         if (outcome === 'updated') {
-          renderJobsView(jobsState, fetchFullJobsSnapshot);
+          renderJobsView(jobsState, fetchFullJobsSnapshot, jobViewHandlers);
         } else if (outcome === 'resync') {
           fetchFullJobsSnapshot();
         }

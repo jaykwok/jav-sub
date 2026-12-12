@@ -14,11 +14,13 @@ from pathlib import Path
 from typing import Any
 
 from core.errors import OutputConflictError
+from pipeline.publisher import peek_generation_archive
 
 ACTIVE_STATUSES = frozenset({"queued", "running", "cancelling", "paused"})
 INFLIGHT_STATUSES = frozenset({"queued", "running", "cancelling"})
 REORDERABLE_STATUSES = frozenset({"queued", "paused"})
 TERMINAL_STATUSES = frozenset({"done", "failed", "cancelled", "export_failed"})
+VALID_ON_EXISTS = frozenset({"overwrite", "skip", "rename"})
 _ACTIVE_SQL = "('queued', 'running', 'cancelling', 'paused')"
 _INFLIGHT_SQL = "('queued', 'running', 'cancelling')"
 _REORDERABLE_SQL = "('queued', 'paused')"
@@ -36,6 +38,8 @@ def compute_output_srt_path(
     output_dir: str = "",
     *,
     mode: str = "zh",
+    target_lang: str = "简体中文",
+    job_kind: str = "video",
 ) -> Path:
     src = Path(video_path).expanduser().resolve()
     target_dir = (
@@ -43,8 +47,212 @@ def compute_output_srt_path(
         if str(output_dir or "").strip()
         else src.parent
     )
+    is_srt_source = job_kind == "srt" or src.suffix.lower() == ".srt"
+    base_stem = src.stem
+    if is_srt_source and base_stem.lower().endswith(".ja") and len(base_stem) > 3:
+        base_stem = base_stem[:-3]
+
     suffix = ".ja.srt" if mode == "ja_only" else ".srt"
-    return (target_dir / f"{src.stem}{suffix}").resolve()
+    candidate = (target_dir / f"{base_stem}{suffix}").resolve()
+    # Never overwrite an input `.srt` file in-place when translating it.
+    if is_srt_source and str(candidate).lower() == str(src).lower():
+        if mode == "bilingual":
+            safe_suffix = ".bilingual.srt"
+        elif mode == "ja_only":
+            safe_suffix = ".ja.srt"
+        elif str(target_lang or "").strip().lower() == "english":
+            safe_suffix = ".en.srt"
+        else:
+            safe_suffix = ".zh.srt"
+        candidate = (target_dir / f"{base_stem}{safe_suffix}").resolve()
+        if str(candidate).lower() == str(src).lower():
+            candidate = (target_dir / f"{base_stem}.translated.srt").resolve()
+    return candidate
+
+
+def compute_unique_output_srt_path(base_path: Path, reserved_norms: set[str] | None = None) -> Path:
+    """Return a non-existing, non-reserved numbered sibling path (e.g. `sample-a.1.srt`)."""
+    resolved = Path(base_path).expanduser().resolve()
+    reserved = reserved_norms if reserved_norms is not None else set()
+    name = resolved.name
+    if name.lower().endswith(".ja.srt") and len(name) > 7:
+        stem, ext = name[:-7], name[-7:]
+    else:
+        stem, ext = resolved.stem, resolved.suffix or ".srt"
+
+    idx = 1
+    while True:
+        cand = resolved.with_name(f"{stem}.{idx}{ext}").resolve()
+        norm = str(cand).lower()
+        if not cand.exists() and norm not in reserved:
+            reserved.add(norm)
+            return cand
+        idx += 1
+
+
+def _redirect_away_from_protected(
+    base_srt: Path,
+    *,
+    mode: str,
+    target_lang: str,
+    protected_norms: set[str],
+) -> Path:
+    """Choose a safe sibling output path that never collides with any protected input `.srt`."""
+    resolved = Path(base_srt).expanduser().resolve()
+    if str(resolved).lower() not in protected_norms:
+        return resolved
+
+    name = resolved.name
+    if name.lower().endswith(".ja.srt") and len(name) > 7:
+        stem = name[:-7]
+    else:
+        stem = resolved.stem
+
+    if mode == "bilingual":
+        alt_suffixes = (".bilingual.srt", ".translated.srt")
+    elif mode == "ja_only":
+        alt_suffixes = (".ja.srt", ".out.ja.srt")
+    elif str(target_lang or "").strip().lower() == "english":
+        alt_suffixes = (".en.srt", ".translated.srt")
+    else:
+        alt_suffixes = (".zh.srt", ".translated.srt")
+
+    for suf in alt_suffixes:
+        cand = resolved.with_name(f"{stem}{suf}").resolve()
+        if str(cand).lower() not in protected_norms:
+            return cand
+    return compute_unique_output_srt_path(resolved, set(protected_norms))
+
+
+@dataclass(frozen=True)
+class PlannedOutputItem:
+    input_path: Path
+    job_kind: str  # video | srt
+    base_srt: Path
+    resolved_srt: Path | None
+    conflict: bool
+    conflict_reason: str  # "" | "disk" | "batch" | "active"
+    skipped: bool
+    protected_input_redirected: bool
+
+
+def plan_batch_outputs(
+    input_paths: list[Path],
+    *,
+    mode: str,
+    output_dir: str = "",
+    target_lang: str = "简体中文",
+    on_exists: str = "overwrite",
+    active_output_norms: set[str] | None = None,
+    active_input_srt_norms: set[str] | None = None,
+) -> list[PlannedOutputItem]:
+    """Shared Web/CLI output planner protecting input `.srt` files and detecting disk/batch/active conflicts."""
+    strategy = str(on_exists or "overwrite").strip().lower()
+    if strategy not in VALID_ON_EXISTS:
+        raise ValueError(f"无效的已有字幕处理策略：{on_exists}")
+
+    resolved_inputs = [Path(p).expanduser().resolve() for p in input_paths]
+    protected_inputs: set[str] = {str(p).lower() for p in (active_input_srt_norms or set())}
+    for p in resolved_inputs:
+        if p.suffix.lower() == ".srt":
+            protected_inputs.add(str(p).lower())
+
+    active_outs: set[str] = {str(n).lower() for n in (active_output_norms or set())}
+    # Maps lowercased output path -> source input path (lowercase) for batch items ("" for active jobs).
+    claimed_by: dict[str, str] = {norm: "" for norm in active_outs}
+    plans: list[PlannedOutputItem] = []
+
+    for p in resolved_inputs:
+        src_norm = str(p).lower()
+        is_srt = p.suffix.lower() == ".srt"
+        kind = "srt" if is_srt else "video"
+        raw_base = compute_output_srt_path(
+            p,
+            output_dir,
+            mode=mode,
+            target_lang=target_lang,
+            job_kind=kind,
+        )
+        base_srt = _redirect_away_from_protected(
+            raw_base,
+            mode=mode,
+            target_lang=target_lang,
+            protected_norms=protected_inputs,
+        )
+        redirected = str(base_srt).lower() != str(raw_base).lower()
+        norm = str(base_srt).lower()
+
+        in_claimed = norm in claimed_by and claimed_by[norm] != src_norm
+        on_disk = base_srt.is_file()
+        conflict = on_disk or in_claimed
+        if not conflict:
+            claimed_by[norm] = src_norm
+            plans.append(
+                PlannedOutputItem(
+                    input_path=p,
+                    job_kind=kind,
+                    base_srt=base_srt,
+                    resolved_srt=base_srt,
+                    conflict=False,
+                    conflict_reason="",
+                    skipped=False,
+                    protected_input_redirected=redirected,
+                )
+            )
+            continue
+
+        reason = "active" if norm in active_outs else ("batch" if in_claimed else "disk")
+        if strategy == "skip":
+            plans.append(
+                PlannedOutputItem(
+                    input_path=p,
+                    job_kind=kind,
+                    base_srt=base_srt,
+                    resolved_srt=None,
+                    conflict=True,
+                    conflict_reason=reason,
+                    skipped=True,
+                    protected_input_redirected=redirected,
+                )
+            )
+            continue
+
+        if strategy == "rename":
+            reserved = set(claimed_by.keys()) | protected_inputs
+            unique_srt = compute_unique_output_srt_path(base_srt, reserved)
+            claimed_by[str(unique_srt).lower()] = src_norm
+            plans.append(
+                PlannedOutputItem(
+                    input_path=p,
+                    job_kind=kind,
+                    base_srt=base_srt,
+                    resolved_srt=unique_srt,
+                    conflict=True,
+                    conflict_reason=reason,
+                    skipped=False,
+                    protected_input_redirected=redirected,
+                )
+            )
+            continue
+
+        # strategy == "overwrite": disk overwrite is allowed; batch/active collision stays on `base_srt`
+        # so downstream `submit_batch` raises an explicit 409 OutputConflictError rather than clobbering.
+        if not in_claimed:
+            claimed_by[norm] = src_norm
+        plans.append(
+            PlannedOutputItem(
+                input_path=p,
+                job_kind=kind,
+                base_srt=base_srt,
+                resolved_srt=base_srt,
+                conflict=True,
+                conflict_reason=reason,
+                skipped=False,
+                protected_input_redirected=redirected,
+            )
+        )
+
+    return plans
 
 
 def make_job_id(video_path: Path, mode: str, output_srt_path: Path) -> str:
@@ -62,6 +270,10 @@ class NewJobRequest:
     target_lang: str
     backend: str
     max_workers: int = 4
+    job_kind: str = "video"  # video | srt | retranslate
+    source_generation_dir: str = ""
+    explicit_output_srt: str = ""
+    on_exists: str = "overwrite"  # overwrite | skip | rename
 
 
 class JobStore:
@@ -136,6 +348,10 @@ class JobStore:
                     error_code TEXT NOT NULL DEFAULT '',
                     error_message TEXT NOT NULL DEFAULT '',
                     generation_dir TEXT NOT NULL DEFAULT '',
+                    job_kind TEXT NOT NULL DEFAULT 'video',
+                    source_generation_dir TEXT NOT NULL DEFAULT '',
+                    explicit_output_srt TEXT NOT NULL DEFAULT '',
+                    on_exists TEXT NOT NULL DEFAULT 'overwrite',
                     queue_order INTEGER NOT NULL DEFAULT 0,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL,
@@ -155,6 +371,14 @@ class JobStore:
                 cols = {str(r["name"]) for r in self._conn.execute("PRAGMA table_info(jobs)")}
                 if "duration_s" not in cols:
                     self._conn.execute("ALTER TABLE jobs ADD COLUMN duration_s REAL")
+                if "job_kind" not in cols:
+                    self._conn.execute("ALTER TABLE jobs ADD COLUMN job_kind TEXT NOT NULL DEFAULT 'video'")
+                if "source_generation_dir" not in cols:
+                    self._conn.execute("ALTER TABLE jobs ADD COLUMN source_generation_dir TEXT NOT NULL DEFAULT ''")
+                if "explicit_output_srt" not in cols:
+                    self._conn.execute("ALTER TABLE jobs ADD COLUMN explicit_output_srt TEXT NOT NULL DEFAULT ''")
+                if "on_exists" not in cols:
+                    self._conn.execute("ALTER TABLE jobs ADD COLUMN on_exists TEXT NOT NULL DEFAULT 'overwrite'")
                 if "queue_order" not in cols:
                     self._conn.execute("ALTER TABLE jobs ADD COLUMN queue_order INTEGER NOT NULL DEFAULT 0")
                     existing = self._conn.execute(
@@ -262,12 +486,23 @@ class JobStore:
             return ([], [], self.current_revision())
 
         planned: list[tuple[NewJobRequest, Path, Path, str]] = []
-        seen_batch: dict[str, tuple[str, str, str]] = {}
+        seen_batch: dict[str, tuple[str, str, str, str, str]] = {}
         for req in requests:
             vpath = Path(req.video_path).expanduser().resolve()
-            srt_path = compute_output_srt_path(vpath, req.output_dir, mode=req.mode)
+            explicit = str(req.explicit_output_srt or "").strip()
+            srt_path = (
+                Path(explicit).expanduser().resolve()
+                if explicit
+                else compute_output_srt_path(
+                    vpath,
+                    req.output_dir,
+                    mode=req.mode,
+                    target_lang=req.target_lang,
+                    job_kind=req.job_kind,
+                )
+            )
             srt_norm = str(srt_path).lower()
-            ident = (str(vpath).lower(), req.mode, req.target_lang)
+            ident = (str(vpath).lower(), req.mode, req.target_lang, req.job_kind, str(req.source_generation_dir or ""))
             if srt_norm in seen_batch and seen_batch[srt_norm] != ident:
                 raise OutputConflictError(str(srt_path), existing_job_id=None)
             seen_batch[srt_norm] = ident
@@ -277,7 +512,7 @@ class JobStore:
             reusable: dict[str, str] = {}
             for req, vpath, srt_path, srt_norm in planned:
                 active = self._conn.execute(
-                    "SELECT job_id, video_path, mode, target_lang, status FROM jobs "
+                    "SELECT job_id, video_path, mode, target_lang, job_kind, source_generation_dir, status FROM jobs "
                     f"WHERE output_srt_norm = ? AND status IN {_ACTIVE_SQL} LIMIT 1",
                     (srt_norm,),
                 ).fetchone()
@@ -286,6 +521,8 @@ class JobStore:
                         str(active["video_path"]).lower() == str(vpath).lower()
                         and active["mode"] == req.mode
                         and active["target_lang"] == req.target_lang
+                        and str(active["job_kind"] or "video") == str(req.job_kind or "video")
+                        and str(active["source_generation_dir"] or "") == str(req.source_generation_dir or "")
                         and active["status"] != "cancelling"
                     )
                     if not same_spec:
@@ -311,8 +548,9 @@ class JobStore:
                     "INSERT INTO jobs("
                     "job_id, run_id, status, video_path, video_name, output_dir, output_srt_path, output_srt_norm, "
                     "mode, target_lang, backend, max_workers, stage, stage_label, progress_pct, done_units, total_units, "
-                    "subtitle_cue_count, error_code, error_message, generation_dir, queue_order, created_at, updated_at, revision"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, 0, 0, NULL, '', '', '', ?, ?, ?, ?)",
+                    "subtitle_cue_count, error_code, error_message, generation_dir, job_kind, source_generation_dir, explicit_output_srt, on_exists, "
+                    "queue_order, created_at, updated_at, revision"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, 0, 0, NULL, '', '', '', ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         jid,
                         uuid.uuid4().hex[:12],
@@ -328,6 +566,10 @@ class JobStore:
                         max(1, int(req.max_workers)),
                         init_status,
                         init_label,
+                        str(req.job_kind or "video"),
+                        str(req.source_generation_dir or "").strip(),
+                        str(srt_path) if str(req.explicit_output_srt or "").strip() else "",
+                        str(req.on_exists or "overwrite") if str(req.on_exists or "overwrite") in VALID_ON_EXISTS else "overwrite",
                         next_order,
                         now,
                         now,
@@ -414,36 +656,77 @@ class JobStore:
             ).fetchall()
             return {str(r["job_id"]) for r in rows}
 
+    def active_output_srt_norms(self, *, exclude_job_id: str = "") -> set[str]:
+        """Lowercased output SRT paths currently claimed by active jobs."""
+        with self._lock:
+            if exclude_job_id:
+                rows = self._conn.execute(
+                    f"SELECT output_srt_norm FROM jobs WHERE status IN {_ACTIVE_SQL} AND job_id != ?",
+                    (exclude_job_id,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    f"SELECT output_srt_norm FROM jobs WHERE status IN {_ACTIVE_SQL}"
+                ).fetchall()
+            return {str(r["output_srt_norm"]) for r in rows if r["output_srt_norm"]}
+
+    def active_input_srt_norms(self) -> set[str]:
+        """Lowercased input `.srt` paths currently referenced by active jobs."""
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT video_path, job_kind FROM jobs WHERE status IN {_ACTIVE_SQL}"
+            ).fetchall()
+            out: set[str] = set()
+            for r in rows:
+                vp = str(r["video_path"] or "").strip()
+                if not vp:
+                    continue
+                if str(r["job_kind"] or "") == "srt" or vp.lower().endswith(".srt"):
+                    out.add(str(Path(vp).expanduser().resolve()).lower())
+            return out
+
     def protected_output_dir_names(self, outputs_root: Path) -> set[str]:
         """Top-level `outputs/<name>` dirs referenced by non-terminal or `export_failed` jobs (incl. paused retries)."""
         root_resolved = Path(outputs_root).resolve()
         protected: set[str] = set()
         with self._lock:
             rows = self._conn.execute(
-                "SELECT job_id, generation_dir FROM jobs "
+                "SELECT job_id, generation_dir, source_generation_dir FROM jobs "
                 "WHERE status IN ('queued', 'running', 'cancelling', 'paused', 'export_failed')"
             ).fetchall()
         for row in rows:
             jid = str(row["job_id"] or "").strip()
             if jid:
                 protected.add(jid)
-            raw_gen = str(row["generation_dir"] or "").strip()
-            if not raw_gen:
-                continue
-            try:
-                gen_path = Path(raw_gen).resolve()
-                if gen_path.is_relative_to(root_resolved):
-                    rel_parts = gen_path.relative_to(root_resolved).parts
-                    if rel_parts:
-                        protected.add(rel_parts[0])
-            except (OSError, ValueError):
-                continue
+            for col in ("generation_dir", "source_generation_dir"):
+                raw_gen = str(row[col] or "").strip()
+                if not raw_gen:
+                    continue
+                try:
+                    gen_path = Path(raw_gen).resolve()
+                    if gen_path.is_relative_to(root_resolved):
+                        rel_parts = gen_path.relative_to(root_resolved).parts
+                        if rel_parts:
+                            protected.add(rel_parts[0])
+                except (OSError, ValueError):
+                    continue
         return protected
 
     def submit_and_start(self, req: NewJobRequest) -> dict[str, Any]:
         """Atomically insert a single job directly in `running` state (used by CLI so Web dispatch cannot steal it)."""
         vpath = Path(req.video_path).expanduser().resolve()
-        srt_path = compute_output_srt_path(vpath, req.output_dir, mode=req.mode)
+        explicit = str(req.explicit_output_srt or "").strip()
+        srt_path = (
+            Path(explicit).expanduser().resolve()
+            if explicit
+            else compute_output_srt_path(
+                vpath,
+                req.output_dir,
+                mode=req.mode,
+                target_lang=req.target_lang,
+                job_kind=req.job_kind,
+            )
+        )
         srt_norm = str(srt_path).lower()
         with self._tx():
             active = self._conn.execute(
@@ -461,8 +744,9 @@ class JobStore:
                 "INSERT INTO jobs("
                 "job_id, run_id, status, video_path, video_name, output_dir, output_srt_path, output_srt_norm, "
                 "mode, target_lang, backend, max_workers, stage, stage_label, progress_pct, done_units, total_units, "
-                "subtitle_cue_count, error_code, error_message, generation_dir, queue_order, created_at, updated_at, revision"
-                ") VALUES (?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'probing', '读取媒体信息', 1.0, 0, 0, NULL, '', '', '', ?, ?, ?, ?)",
+                "subtitle_cue_count, error_code, error_message, generation_dir, job_kind, source_generation_dir, explicit_output_srt, on_exists, "
+                "queue_order, created_at, updated_at, revision"
+                ") VALUES (?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'probing', '读取媒体信息', 1.0, 0, 0, NULL, '', '', '', ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     jid,
                     uuid.uuid4().hex[:12],
@@ -475,6 +759,10 @@ class JobStore:
                     req.target_lang,
                     req.backend,
                     max(1, int(req.max_workers)),
+                    str(req.job_kind or "video"),
+                    str(req.source_generation_dir or "").strip(),
+                    str(srt_path) if explicit else "",
+                    str(req.on_exists or "overwrite") if str(req.on_exists or "overwrite") in VALID_ON_EXISTS else "overwrite",
                     next_order,
                     now,
                     now,
@@ -649,6 +937,7 @@ class JobStore:
         subtitle_cue_count: int | None = None,
         duration_s: float | None = None,
         generation_dir: str = "",
+        output_srt_path: str = "",
         error_code: str = "",
         error_message: str = "",
     ) -> dict[str, Any] | None:
@@ -673,12 +962,17 @@ class JobStore:
                 ).fetchone()
                 if min_row is not None and min_row["m"] is not None:
                     next_order = min(next_order, int(min_row["m"]) - 1)
+            resolved_out = str(Path(output_srt_path).expanduser().resolve()) if str(output_srt_path or "").strip() else ""
+            resolved_out_norm = resolved_out.lower() if resolved_out else ""
             self._conn.execute(
                 "UPDATE jobs SET status = ?, stage = ?, stage_label = ?, progress_pct = ?, "
                 "queue_order = ?, "
                 "subtitle_cue_count = COALESCE(?, subtitle_cue_count), "
                 "duration_s = COALESCE(?, duration_s), "
                 "generation_dir = CASE WHEN ? != '' THEN ? ELSE generation_dir END, "
+                "output_srt_path = CASE WHEN ? != '' THEN ? ELSE output_srt_path END, "
+                "output_srt_norm = CASE WHEN ? != '' THEN ? ELSE output_srt_norm END, "
+                "explicit_output_srt = CASE WHEN ? != '' THEN ? ELSE explicit_output_srt END, "
                 "error_code = ?, error_message = ?, updated_at = ?, revision = ? "
                 "WHERE job_id = ? AND run_id = ?",
                 (
@@ -691,6 +985,12 @@ class JobStore:
                     round(float(duration_s), 2) if duration_s is not None else None,
                     generation_dir,
                     generation_dir,
+                    resolved_out,
+                    resolved_out,
+                    resolved_out_norm,
+                    resolved_out_norm,
+                    resolved_out,
+                    resolved_out,
                     error_code,
                     error_message,
                     time.time(),
@@ -716,21 +1016,36 @@ class JobStore:
                 return None
             if row["status"] in ACTIVE_STATUSES:
                 raise ValueError("任务尚未结束，无需重试")
+
+            explicit_out = str(row["explicit_output_srt"] or "").strip()
+            job_kind = str(row["job_kind"] or "video")
+            is_export_retry = row["status"] == "export_failed"
+            eff_lang = str(row["target_lang"]) if is_export_retry else target_lang
+            new_srt = (
+                Path(explicit_out).expanduser().resolve()
+                if explicit_out
+                else compute_output_srt_path(
+                    Path(row["video_path"]),
+                    str(row["output_dir"]),
+                    mode=str(row["mode"]),
+                    target_lang=eff_lang,
+                    job_kind=job_kind,
+                )
+            )
+            new_srt_norm = str(new_srt).lower()
             conflict = self._conn.execute(
                 "SELECT job_id FROM jobs WHERE output_srt_norm = ? AND job_id != ? "
                 f"AND status IN {_ACTIVE_SQL} LIMIT 1",
-                (row["output_srt_norm"], job_id),
+                (new_srt_norm, job_id),
             ).fetchone()
             if conflict is not None:
-                raise OutputConflictError(str(row["output_srt_path"]), existing_job_id=str(conflict["job_id"]))
+                raise OutputConflictError(str(new_srt), existing_job_id=str(conflict["job_id"]))
 
             start_paused = self._is_queue_paused_in_tx() if paused is None else bool(paused)
             init_status = "paused" if start_paused else "queued"
             init_label = "已暂停" if start_paused else "排队等待中"
             next_order = self._next_queue_order_in_tx()
             rev = self._bump_revision_in_tx()
-            new_srt = compute_output_srt_path(Path(row["video_path"]), str(row["output_dir"]), mode=str(row["mode"]))
-            is_export_retry = row["status"] == "export_failed"
             self._conn.execute(
                 "UPDATE jobs SET run_id = ?, status = ?, stage = ?, stage_label = ?, "
                 "progress_pct = ?, done_units = 0, total_units = 0, duration_s = NULL, "
@@ -744,12 +1059,12 @@ class JobStore:
                     init_label,
                     96.0 if is_export_retry else 0.0,
                     str(row["backend"]) if is_export_retry else backend,
-                    str(row["target_lang"]) if is_export_retry else target_lang,
+                    eff_lang,
                     max(1, int(row["max_workers"] if is_export_retry else max_workers)),
                     str(row["generation_dir"] or "") if is_export_retry else "",
                     next_order,
                     str(new_srt),
-                    str(new_srt).lower(),
+                    new_srt_norm,
                     time.time(),
                     rev,
                     job_id,
@@ -782,11 +1097,17 @@ class JobStore:
 
     @staticmethod
     def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+        status = str(row["status"])
+        gen_dir = str(row["generation_dir"])
+        if status == "done" and gen_dir:
+            archive_available, archive_has_translation = peek_generation_archive(gen_dir)
+        else:
+            archive_available, archive_has_translation = (False, False)
         return {
             "id": str(row["job_id"]),
             "job_id": str(row["job_id"]),
             "run_id": str(row["run_id"]),
-            "status": str(row["status"]),
+            "status": status,
             "video_path": str(row["video_path"]),
             "video_name": str(row["video_name"]),
             "output_dir": str(row["output_dir"]),
@@ -804,7 +1125,12 @@ class JobStore:
             "duration_s": round(float(row["duration_s"]), 2) if row["duration_s"] is not None else None,
             "error_code": str(row["error_code"]),
             "error": str(row["error_message"]),
-            "generation_dir": str(row["generation_dir"]),
+            "generation_dir": gen_dir,
+            "archive_available": archive_available,
+            "archive_has_translation": archive_has_translation,
+            "job_kind": str(row["job_kind"] or "video"),
+            "source_generation_dir": str(row["source_generation_dir"] or ""),
+            "on_exists": str(row["on_exists"] or "overwrite"),
             "queue_order": int(row["queue_order"]),
             "created_at": float(row["created_at"]),
             "updated_at": float(row["updated_at"]),

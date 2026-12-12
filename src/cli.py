@@ -13,7 +13,7 @@ from typing import Any
 from core.events import EventBus
 from core.gpu import probe_nvidia_gpus
 from core.hub import check_gguf_ready, check_llama_runtime_ready
-from core.media import find_media_tool
+from core.media import SUBTITLE_EXTENSIONS, find_media_tool
 from core.model_updater import inspect_local_asr_pair
 from core.paths import WorkspaceInstanceLock, WorkspacePaths, default_paths, read_app_version
 from core.settings import (
@@ -23,7 +23,11 @@ from core.settings import (
     SettingsManager,
     mask_secret,
 )
-from core.store import JobStore, NewJobRequest
+from core.store import (
+    JobStore,
+    NewJobRequest,
+    plan_batch_outputs,
+)
 from pipeline.runner import PipelineRunner
 
 
@@ -99,10 +103,16 @@ def run_cli(argv: list[str], *, paths: WorkspacePaths | None = None) -> int:
     parser = argparse.ArgumentParser(prog="jav-sub", description="jav-sub 日语字幕生成与翻译命令行")
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
-    p_run = sub.add_parser("run", help="无头处理一个或多个视频并导出 SRT 字幕")
-    p_run.add_argument("videos", nargs="+", help="输入视频文件路径")
+    p_run = sub.add_parser("run", help="无头处理一个或多个视频 / 日文 SRT 并导出字幕")
+    p_run.add_argument("videos", nargs="+", help="输入视频或日文 .srt 文件路径")
     p_run.add_argument("--mode", choices=VALID_SUBTITLE_MODES, default="zh", help="字幕输出模式")
-    p_run.add_argument("--output-dir", default="", help="输出目录（默认保存到视频所在目录）")
+    p_run.add_argument("--output-dir", default="", help="输出目录（默认保存到源文件所在目录）")
+    p_run.add_argument(
+        "--on-exists",
+        choices=("overwrite", "skip", "rename"),
+        default="overwrite",
+        help="目标字幕已存在时的处理策略：overwrite（默认覆盖）/ skip（跳过）/ rename（另存新名）",
+    )
     p_run.add_argument("--backend", choices=VALID_TRANSLATION_BACKENDS, default="", help="覆盖翻译后端")
     p_run.add_argument("--target-lang", default="", help="覆盖目标语言")
     p_run.add_argument("--max-workers", type=int, default=0, help="API 并发请求数")
@@ -223,17 +233,73 @@ def run_cli(argv: list[str], *, paths: WorkspacePaths | None = None) -> int:
         runner = PipelineRunner(ws, settings, store, event_bus=bus)
         cancel_ev = threading.Event()
         signal.signal(signal.SIGINT, lambda *_a: cancel_ev.set())
-        reqs = [
-            NewJobRequest(
-                video_path=Path(v),
-                output_dir=args.output_dir,
-                mode=args.mode,
-                target_lang=target_lang,
-                backend=backend,
-                max_workers=workers,
+        raw_paths = [Path(raw_v).expanduser().resolve() for raw_v in args.videos]
+        for vp in raw_paths:
+            if vp.suffix.lower() in SUBTITLE_EXTENSIONS and args.mode == "ja_only":
+                msg = f"[{vp.name}] 导入日文 SRT 仅支持译文或双语模式，无法使用 --mode ja_only"
+                if args.json_output:
+                    sys.stdout.write(json.dumps({"kind": "error", "message": msg}, ensure_ascii=False) + "\n")
+                    sys.stdout.flush()
+                else:
+                    print(msg, file=sys.stderr)
+                return 2
+
+        planned = plan_batch_outputs(
+            raw_paths,
+            mode=args.mode,
+            output_dir=args.output_dir,
+            target_lang=target_lang,
+            on_exists=args.on_exists,
+            active_output_norms=store.active_output_srt_norms(),
+            active_input_srt_norms=store.active_input_srt_norms(),
+        )
+        reqs: list[NewJobRequest] = []
+        for item in planned:
+            if item.conflict_reason == "batch" and not item.skipped and args.on_exists == "overwrite":
+                msg = (
+                    f"[{item.input_path.name}] 与本批次其他任务输出路径冲突：{item.base_srt}。"
+                    "请使用 --on-exists rename（自动编号另存）或 --on-exists skip。"
+                )
+                if args.json_output:
+                    sys.stdout.write(json.dumps({"kind": "error", "message": msg}, ensure_ascii=False) + "\n")
+                    sys.stdout.flush()
+                else:
+                    print(msg, file=sys.stderr)
+                return 2
+            if item.skipped or item.resolved_srt is None:
+                results.append(
+                    {
+                        "job_id": "",
+                        "run_id": "",
+                        "status": "skipped",
+                        "srt_path": str(item.base_srt),
+                        "cue_count": 0,
+                        "duration_s": 0.0,
+                        "error_code": "",
+                        "error_message": "",
+                    }
+                )
+                if not args.json_output:
+                    print(f"[{item.input_path.name}] 已存在字幕 {item.base_srt.name}，按 --on-exists skip 跳过", flush=True)
+                continue
+            explicit_out = (
+                str(item.resolved_srt)
+                if (item.protected_input_redirected or str(item.resolved_srt).lower() != str(item.base_srt).lower())
+                else ""
             )
-            for v in args.videos
-        ]
+            reqs.append(
+                NewJobRequest(
+                    video_path=item.input_path,
+                    output_dir=args.output_dir,
+                    mode=args.mode,
+                    target_lang=target_lang,
+                    backend=backend,
+                    max_workers=workers,
+                    job_kind=item.job_kind,
+                    explicit_output_srt=explicit_out,
+                    on_exists=args.on_exists,
+                )
+            )
         for req in reqs:
             if cancel_ev.is_set():
                 exit_code = 130

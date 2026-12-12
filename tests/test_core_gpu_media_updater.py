@@ -1106,3 +1106,81 @@ def test_updater_rate_limit_redirect_fallback_and_friendly_errors(
     finally:
         st_db.close()
     assert bootstrap.run_cli_online_update(cli_ws.root, yes=True) == 1
+
+
+def test_multitrack_audio_selection_prefers_japanese_main_track_and_maps_ffmpeg(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import subprocess
+    import wave
+
+    from core import media as media_mod
+    from core.media import AudioStreamInfo, extract_audio_16k_wav, probe_media_info, select_preferred_japanese_audio_stream
+
+    s_eng = AudioStreamInfo(stream_index=1, audio_ordinal=0, language="eng", title="English Dub", is_default=True)
+    s_jpn_comm = AudioStreamInfo(stream_index=2, audio_ordinal=1, language="jpn", title="Director Commentary", is_comment=True)
+    s_jpn_main = AudioStreamInfo(stream_index=3, audio_ordinal=2, language="jpn", title="Japanese 2.0", is_default=False)
+
+    picked = select_preferred_japanese_audio_stream([s_eng, s_jpn_comm, s_jpn_main])
+    assert picked == s_jpn_main
+
+    # When no Japanese track exists, keep default non-commentary track.
+    s_unk = AudioStreamInfo(stream_index=1, audio_ordinal=0, language="und", is_default=True)
+    s_comm = AudioStreamInfo(stream_index=2, audio_ordinal=1, language="und", title="副音声")
+    assert select_preferred_japanese_audio_stream([s_unk, s_comm]) == s_unk
+
+    # Verify probe_media_info parses ffprobe JSON and selects track #1 (jpn).
+    ffprobe_json = json.dumps(
+        {
+            "format": {"duration": "123.45"},
+            "streams": [
+                {"index": 0, "codec_type": "video", "codec_name": "h264"},
+                {
+                    "index": 1,
+                    "codec_type": "audio",
+                    "codec_name": "aac",
+                    "channels": 2,
+                    "disposition": {"default": 1, "comment": 0},
+                    "tags": {"language": "eng"},
+                },
+                {
+                    "index": 2,
+                    "codec_type": "audio",
+                    "codec_name": "aac",
+                    "channels": 2,
+                    "disposition": {"default": 0, "comment": 0},
+                    "tags": {"language": "jpn", "title": "日本語"},
+                },
+            ],
+        }
+    )
+    monkeypatch.setattr(media_mod, "find_media_tool", lambda name, _p=None: Path(f"C:/bin/{name}.exe"))
+    monkeypatch.setattr(
+        media_mod,
+        "run_cancellable_command",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, stdout=ffprobe_json, stderr=""),
+    )
+    info = probe_media_info(tmp_path / "sample-a.mkv")
+    assert info.duration_s == pytest.approx(123.45)
+    assert len(info.audio_streams) == 2
+    assert info.selected_audio is not None and info.selected_audio.audio_ordinal == 1
+
+    # Verify extract_audio_16k_wav passes `-map 0:a:1` when `audio_stream_ordinal=1`.
+    captured_cmd: list[str] = []
+
+    def _fake_ffmpeg(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        captured_cmd.extend(cmd)
+        out_p = Path(cmd[-1])
+        with wave.open(str(out_p), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(b"\x00\x00" * 1600)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(media_mod, "run_cancellable_command", _fake_ffmpeg)
+    wav_out = tmp_path / "out.wav"
+    extract_audio_16k_wav(tmp_path / "sample-a.mkv", wav_out, audio_stream_ordinal=1)
+    assert wav_out.is_file()
+    map_idx = captured_cmd.index("-map")
+    assert captured_cmd[map_idx + 1] == "0:a:1"

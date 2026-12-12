@@ -667,3 +667,132 @@ def test_plan_source_cues_vocalisation_filter_default_off_and_runs_dense_rules()
         "いいですか？",
         "うん",
     ]
+
+
+def test_frame_ranged_chunk_specs_match_sliced_hashes_and_skip_disk_writes(tmp_path: Path) -> None:
+    from asr.chunking import plan_seam_window_spec, plan_wav_chunk_specs
+    from core.media import load_wav_16k_float32
+
+    wav_file = tmp_path / "full.wav"
+    sr = 16000
+    t = np.linspace(0.0, 24.0, sr * 24, endpoint=False)
+    pcm = (np.sin(2.0 * math.pi * 220.0 * t) * 12000).astype(np.int16)
+    with wave.open(str(wav_file), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+
+    spans = [(0.0, 12.0), (12.0, 24.0)]
+    sliced_dir = tmp_path / "sliced"
+    sliced = slice_wav_chunks(wav_file, spans, sliced_dir, cut_kinds=["valley", "end"])
+    planned = plan_wav_chunk_specs(wav_file, spans, cut_kinds=["valley", "end"])
+
+    assert len(planned) == len(sliced) == 2
+    for p_spec, s_spec in zip(planned, sliced):
+        assert p_spec.wav_path == wav_file
+        assert p_spec.pcm_sha256 == s_spec.pcm_sha256
+        assert p_spec.duration_s == pytest.approx(s_spec.duration_s)
+        arr_from_range = load_wav_16k_float32(
+            p_spec.wav_path, start_frame=p_spec.start_frame, end_frame=p_spec.end_frame
+        )
+        arr_from_slice = load_wav_16k_float32(s_spec.wav_path)
+        np.testing.assert_allclose(arr_from_range, arr_from_slice, atol=1e-6)
+
+    # Seam window on shared full WAV needs zero temporary disk WAV and matches sliced seam hash.
+    seam_fallback = tmp_path / "never_written_seam.wav"
+    seam_ref = tmp_path / "ref_seam.wav"
+    seam_planned = plan_seam_window_spec(planned[0], planned[1], seam_fallback, left_tail_s=4.0, right_head_s=4.0)
+    seam_sliced = slice_seam_window_wav(sliced[0].wav_path, sliced[1].wav_path, seam_ref, left_tail_s=4.0, right_head_s=4.0)
+    assert seam_planned is not None and seam_sliced is not None
+    assert seam_planned["ephemeral_wav"] is False
+    assert not seam_fallback.exists()
+    assert seam_planned["pcm_sha256"] == seam_sliced[2]
+    seam_arr_range = load_wav_16k_float32(
+        seam_planned["wav_path"],
+        start_frame=seam_planned["start_frame"],
+        end_frame=seam_planned["end_frame"],
+    )
+    seam_arr_ref = load_wav_16k_float32(seam_ref)
+    np.testing.assert_allclose(seam_arr_range, seam_arr_ref, atol=1e-6)
+
+
+def test_srt_parser_handles_bom_cp932_tags_and_rejects_empty(tmp_path: Path) -> None:
+    from core.errors import AppError
+    from subtitles.srt import load_srt_file, parse_srt_text
+
+    sample = (
+        "\ufeff1\r\n"
+        "00:00:01,250 --> 00:00:03,500\r\n"
+        "<i>おはようございます。</i>\r\n"
+        "{\\an8}今日もよろしく。\r\n\r\n"
+        "2\r\n"
+        "00:01:02.000 --> 00:01:02.010\r\n"
+        "短い台詞\r\n"
+    )
+    cues = parse_srt_text(sample)
+    assert len(cues) == 2
+    assert cues[0]["start"] == pytest.approx(1.25)
+    assert cues[0]["end"] == pytest.approx(3.5)
+    assert cues[0]["text"] == "おはようございます。\n今日もよろしく。"
+    assert cues[1]["end"] >= cues[1]["start"] + 0.05
+
+    cp932_srt = tmp_path / "sample-c.ja.srt"
+    cp932_srt.write_bytes("1\n00:00:00,500 --> 00:00:02,000\nありがとう。\n".encode("cp932"))
+    loaded = load_srt_file(cp932_srt)
+    assert len(loaded) == 1 and loaded[0]["text"] == "ありがとう。"
+
+    # Even-byte-length BOM-less CP932 file must NOT be mis-decoded as UTF-16 garbage.
+    cp932_even = tmp_path / "sample-c-even.ja.srt"
+    even_raw = "1\n00:00:00,500 --> 00:00:02,000\nありがとう!\n".encode("cp932")
+    if len(even_raw) % 2 != 0:
+        even_raw = "1\n00:00:00,500 --> 00:00:02,000\nありがとう!!\n".encode("cp932")
+    assert len(even_raw) % 2 == 0
+    cp932_even.write_bytes(even_raw)
+    loaded_even = load_srt_file(cp932_even)
+    assert len(loaded_even) == 1 and loaded_even[0]["text"].startswith("ありがとう")
+
+    # UTF-16 with BOM still decodes cleanly.
+    utf16_srt = tmp_path / "sample-u16.ja.srt"
+    utf16_srt.write_bytes("1\n00:00:00,500 --> 00:00:02,000\nおはよう。\n".encode("utf-16"))
+    assert load_srt_file(utf16_srt)[0]["text"] == "おはよう。"
+
+    # Blank lines containing spaces or tabs must cleanly separate SRT blocks.
+    ws_blank_srt = (
+        "1\n00:00:00,500 --> 00:00:02,000\n最初。\n   \n"
+        "2\n00:00:03,000 --> 00:00:05,000\n次。\n\t\n"
+        "3\n00:00:06,000 --> 00:00:08,000\n最後。\n"
+    )
+    ws_cues = parse_srt_text(ws_blank_srt)
+    assert [c["text"] for c in ws_cues] == ["最初。", "次。", "最後。"]
+
+    # Fused block missing blank separator (second timestamp in body) or reversed timestamps fail loudly.
+    fused = "1\n00:00:00,500 --> 00:00:02,000\n最初。\n2\n00:00:03,000 --> 00:00:05,000\n次。\n"
+    with pytest.raises(AppError) as ei_fused:
+        parse_srt_text(fused)
+    assert ei_fused.value.code == "INVALID_SRT"
+
+    reversed_ts = "1\n00:00:05,000 --> 00:00:02,000\n逆転。\n"
+    with pytest.raises(AppError) as ei_rev:
+        parse_srt_text(reversed_ts)
+    assert ei_rev.value.code == "INVALID_SRT"
+
+    # Malformed middle cue (single dash `->`) fails loudly instead of silently dropping cue 2,
+    # while a harmless WEBVTT header block is still tolerated.
+    broken_mid = (
+        "1\n00:00:00,500 --> 00:00:02,000\n一行目。\n\n"
+        "2\n00:00:03,000 -> 00:00:05,000\n壊れた行。\n\n"
+        "3\n00:00:06,000 --> 00:00:08,000\n三行目。\n"
+    )
+    with pytest.raises(AppError) as ei_mid:
+        parse_srt_text(broken_mid)
+    assert ei_mid.value.code == "INVALID_SRT" and "2" in ei_mid.value.user_message
+
+    vtt_header = "WEBVTT\n\n00:00:01.000 --> 00:00:02.500\nこんにちは。\n"
+    assert [c["text"] for c in parse_srt_text(vtt_header)] == ["こんにちは。"]
+
+    bad_srt = tmp_path / "bad.srt"
+    bad_srt.write_text("not an srt file", encoding="utf-8")
+    with pytest.raises(AppError) as ei:
+        load_srt_file(bad_srt)
+    assert ei.value.code == "INVALID_SRT"

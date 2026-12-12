@@ -128,8 +128,12 @@ API 翻译与本地翻译均按批处理，遇到空译文、原文回显、假�
 除桌面窗口外，也可使用无头命令行批处理或自检（加 `--json` 输出结构化 JSON / JSONL）：
 
 ```powershell
-# 命令行生成字幕（--mode 支持 zh | bilingual | ja_only；可选 --output-dir / --backend / --target-lang / --max-workers）
-.\jav-sub-cli.cmd run sample-a.mp4 --mode bilingual --json
+# 命令行生成字幕（支持视频或已有日文 .srt；--mode 支持 zh | bilingual | ja_only；
+# --on-exists 支持 overwrite | skip | rename；可选 --output-dir / --backend / --target-lang / --max-workers）
+.\jav-sub-cli.cmd run sample-a.mp4 --mode bilingual --on-exists skip --json
+
+# 直接翻译已有日文 SRT（自动跳过语音识别，不会覆盖原文件）
+.\jav-sub-cli.cmd run sample-b.ja.srt --mode zh
 
 # 环境与模型状态自检
 .\jav-sub-cli.cmd doctor --json
@@ -143,8 +147,9 @@ API 翻译与本地翻译均按批处理，遇到空译文、原文回显、假�
 Web 服务同时提供本地 HTTP 接口（仅监听本机地址）：
 
 - `GET /api/settings`、`POST /api/settings`：读取或保存界面可写配置（未知字段返回 HTTP 422）
-- `POST /api/jobs`：提交任务（输出路径冲突返回 HTTP 409）
-- `GET /api/jobs/{job_id}`：查询任务状态、进度与字幕条数（已删除返回 HTTP 410）
+- `POST /api/jobs/preflight`、`POST /api/jobs`：预检已有字幕/输出冲突并提交视频或 `.srt` 任务（支持 `on_exists=skip|rename|overwrite`，输出冲突返回 HTTP 409）
+- `GET /api/jobs/{job_id}`：查询任务状态、进度、字幕条数与归档可用性（已删除返回 HTTP 410）
+- `POST /api/jobs/{job_id}/reexport`、`POST /api/jobs/{job_id}/retranslate`：基于已完成任务的内部归档重新导出字幕或跳过识别重新翻译
 - `POST /api/jobs/{job_id}/retry`：重试失败或导出失败任务
 - `DELETE /api/jobs/{job_id}`：取消或删除任务
 - `GET /api/storage/summary`、`POST /api/storage/clean`：统计目录占用或按白名单分类执行后台清理
@@ -154,8 +159,8 @@ Web 服务同时提供本地 HTTP 接口（仅监听本机地址）：
 点击控制台右上角 **存储与清理** 图标可按分类查看空间占用并执行二次确认清理：
 
 - **推荐清理（默认勾选）**：包含 `v1.0.x` 与早期旧格式识别缓存、已完成任务的临时文件与历史 `cache/uv/` 安装缓存（自动保留待重启升级文件与未结束/失败任务音频），以及 7 天前的 `.log` 历史日志。
-- **其他可清理内容（默认折叠、不勾选）**：包含现役识别缓存（`cache/asr/chunks.db` 与未迁移的旧分块 JSON）、翻译缓存（`cache/llm/`）、失败任务保留的提取音频与升级备份（`tmp/upgrade-leftovers/`）、经清单校验的正式任务归档（`outputs/`，含陌生文件的目录自动跳过，不影响已导出 `.srt`），以及可逐项勾选的 **未使用的模型权重**（仅涵盖受管旧版本与历代官方退役仓库，现役权重与自定义模型受保护；配置或清单损坏时自动禁清）。
-- **并发与暂停规则**：存在运行中或排队中的任务、正在执行软件/模型更新，或同目录开着其他程序窗口时禁止清理；全部任务处于「已暂停」状态时允许清理，并自动保护暂停任务的音频与待重试导出归档。
+- **其他可清理内容（默认折叠、不勾选）**：包含现役识别缓存（`cache/asr/chunks.db` 与未迁移的旧分块 JSON）、翻译缓存（`cache/llm/`）、失败任务保留的提取音频与升级备份（`tmp/upgrade-leftovers/`）、经清单校验的正式任务归档（`outputs/`，含陌生文件的目录自动跳过，不影响已导出 `.srt`；清理后对应历史任务卡的 **`···` 重新导出 / 重新翻译** 入口将提示归档已清理），以及可逐项勾选的 **未使用的模型权重**（仅涵盖受管旧版本与历代官方退役仓库，现役权重与自定义模型受保护；配置或清单损坏时自动禁清）。
+- **并发与暂停规则**：存在运行中或排队中的任务、正在归档重导出、正在执行软件/模型更新，或同目录开着其他程序窗口时禁止清理；全部任务处于「已暂停」状态时允许清理，并自动保护暂停任务的音频、重译依赖的源归档与待重试导出归档。
 
 ### 目录用途与清理
 

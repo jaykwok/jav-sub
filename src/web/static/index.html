@@ -34,7 +34,7 @@
             </button>
           </div>
 
-          <div class="drop-zone" id="drop-zone" role="button" tabindex="0" aria-label="选择或拖拽视频文件">
+          <div class="drop-zone" id="drop-zone" role="button" tabindex="0" aria-label="选择或拖拽视频或日文 SRT 文件">
             <div class="drop-icon-ring">
               <svg class="drop-svg" viewBox="0 0 24 24" aria-hidden="true">
                 <path d="M12 16V4"></path>
@@ -42,8 +42,8 @@
                 <path d="M20 16v2a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-2"></path>
               </svg>
             </div>
-            <div class="drop-title">选择视频或拖入此处</div>
-            <div class="drop-meta">支持多选 · mp4 / mkv / avi / mov / ts / m2ts / wmv</div>
+            <div class="drop-title">选择视频或日文 SRT，或拖入此处</div>
+            <div class="drop-meta">支持多选 · mp4/mkv/avi/mov/ts/m2ts/wmv · srt</div>
           </div>
 
           <div class="pending-box" id="pending-files-box" hidden>
@@ -521,6 +521,97 @@
         <button class="btn btn-primary btn-sm" id="btn-storage-clean" type="button" disabled>清理所选</button>
         <button class="btn btn-ghost btn-sm" id="btn-storage-confirm-cancel" type="button" hidden>取消</button>
         <button class="btn btn-danger btn-sm" id="btn-storage-confirm-run" type="button" hidden>确认删除（不可恢复）</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- macOS Sheet-Style Existing Subtitle Conflict Modal -->
+  <div class="modal-backdrop" id="conflict-modal" hidden>
+    <div class="modal-dialog modal-dialog-wide" role="dialog" aria-modal="true" aria-labelledby="conflict-modal-title">
+      <div class="modal-header">
+        <span class="modal-title" id="conflict-modal-title">发现已有字幕</span>
+        <button class="icon-btn modal-close-btn" id="btn-conflict-close" type="button" aria-label="关闭">
+          <svg class="icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="conflict-summary" id="conflict-summary"></div>
+        <details class="conflict-details" id="conflict-files-details">
+          <summary id="conflict-files-summary">查看已有字幕文件</summary>
+          <ul class="conflict-files-list" id="conflict-files-list"></ul>
+        </details>
+        <div class="conflict-options" role="radiogroup" aria-label="已有字幕处理方式">
+          <label class="conflict-option">
+            <input type="radio" name="conflict-strategy" id="conflict-opt-skip" value="skip" checked>
+            <span class="conflict-option-body">
+              <span class="conflict-option-title">跳过已有字幕（推荐）</span>
+              <span class="conflict-option-desc">仅处理其余待处理文件，保护已有或手工修改过的字幕不被改动</span>
+            </span>
+          </label>
+          <label class="conflict-option">
+            <input type="radio" name="conflict-strategy" id="conflict-opt-rename" value="rename">
+            <span class="conflict-option-body">
+              <span class="conflict-option-title">保留原字幕，另存新文件</span>
+              <span class="conflict-option-desc">全部文件均处理，冲突项自动编号保存（如 .1.srt）</span>
+            </span>
+          </label>
+          <label class="conflict-option">
+            <input type="radio" name="conflict-strategy" id="conflict-opt-overwrite" value="overwrite">
+            <span class="conflict-option-body">
+              <span class="conflict-option-title">覆盖已有字幕</span>
+              <span class="conflict-option-desc">全部文件均处理，完成后原子替换目标路径原有字幕</span>
+            </span>
+          </label>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost btn-sm" id="btn-conflict-cancel" type="button">取消</button>
+        <span class="flex-spacer"></span>
+        <button class="btn btn-primary btn-sm" id="btn-conflict-confirm" type="button">开始处理</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- macOS Sheet-Style Archive Re-Export Save-As Modal -->
+  <div class="modal-backdrop" id="reexport-modal" hidden>
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="reexport-modal-title">
+      <div class="modal-header">
+        <span class="modal-title" id="reexport-modal-title">另存归档字幕</span>
+        <button class="icon-btn modal-close-btn" id="btn-reexport-close" type="button" aria-label="关闭">
+          <svg class="icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="reexport-job-title" id="reexport-job-title"></div>
+        <div class="field">
+          <span class="field-label">字幕格式</span>
+          <div class="segmented" id="reexport-mode-segmented" role="tablist" aria-label="另存字幕格式">
+            <button class="seg-btn is-active" type="button" data-mode="zh" role="tab" aria-selected="true">简体中文</button>
+            <button class="seg-btn" type="button" data-mode="bilingual" role="tab" aria-selected="false">双语</button>
+            <button class="seg-btn" type="button" data-mode="ja_only" role="tab" aria-selected="false">仅日文</button>
+          </div>
+          <input type="hidden" id="reexport-mode" value="zh">
+          <span class="hint-text" id="reexport-no-tr-hint" hidden>该归档仅含日文原文，如需导出译文请先使用「重新翻译」。</span>
+        </div>
+        <label class="field">
+          <span class="field-label">保存文件夹</span>
+          <div class="output-dir-row">
+            <input type="text" id="reexport-output-dir" placeholder="请选择或输入保存目录">
+            <button class="btn btn-secondary btn-sm" id="btn-reexport-browse" type="button">浏览</button>
+          </div>
+          <span class="hint-text">直接读取任务内部归档导出，即使原视频已移动或删除也可使用。</span>
+        </label>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost btn-sm" id="btn-reexport-cancel" type="button">取消</button>
+        <span class="flex-spacer"></span>
+        <button class="btn btn-primary btn-sm" id="btn-reexport-confirm" type="button">导出字幕</button>
       </div>
     </div>
   </div>

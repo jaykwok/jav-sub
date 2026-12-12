@@ -557,3 +557,246 @@ def test_storage_api_cleanup_paused_protection_and_mutual_exclusion(tmp_path: Pa
         asyncio.run(_scenario())
     finally:
         rt.shutdown()
+
+
+@pytest.mark.e2e
+def test_web_api_preflight_conflict_strategies_reexport_retranslate_and_srt_import(tmp_path: Path) -> None:
+    from pipeline.publisher import publish_job_outputs
+    from web.security import resolve_dropped_video_paths
+
+    ws = WorkspacePaths(tmp_path / "v117_api_ws")
+    ws.ensure_runtime_dirs()
+    app = create_app(paths=ws, start_background_probes=False)
+    rt = app.state.runtime
+    with rt._queue_cv:
+        rt._closed = True
+        rt._queue_cv.notify_all()
+    rt._worker_thread.join(timeout=2.0)
+
+    v1 = tmp_path / "sample-a.mp4"
+    v2 = tmp_path / "sample-b.mp4"
+    s_in = tmp_path / "sample-c.srt"
+    v1.write_bytes(b"v1")
+    v2.write_bytes(b"v2")
+    s_in.write_text("1\n00:00:00,500 --> 00:00:02,000\nおはよう。\n", encoding="utf-8")
+    existing_srt = tmp_path / "sample-a.srt"
+    existing_srt.write_text("1\n00:00:00,000 --> 00:00:01,000\n手工字幕\n", encoding="utf-8")
+
+    # Dropping a folder ignores sidecar `.srt`, while directly dropping `.srt` includes it.
+    assert str(s_in.resolve()) not in scan_video_folder(tmp_path)
+    assert str(s_in.resolve()) in resolve_dropped_video_paths([str(s_in)])
+
+    async def _scenario() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:2233") as client:
+            # 1. Preflight detects existing `sample-a.srt` while `sample-b.mp4` is new.
+            r_pre = await client.post(
+                "/api/jobs/preflight",
+                json={"video_paths": [str(v1), str(v2)], "mode": "zh", "output_dir": ""},
+            )
+            assert r_pre.status_code == 200
+            pre = r_pre.json()
+            assert pre["total"] == 2 and pre["existing_count"] == 1 and pre["new_count"] == 1
+            assert pre["existing"][0]["input_name"] == "sample-a.mp4"
+
+            # 2. Submit with `on_exists=skip` skips `sample-a.mp4` and only queues `sample-b.mp4`.
+            r_skip = await client.post(
+                "/api/jobs",
+                json={"video_paths": [str(v1), str(v2)], "mode": "zh", "output_dir": "", "on_exists": "skip"},
+            )
+            assert r_skip.status_code == 200
+            assert r_skip.json()["skipped_count"] == 1
+            assert len(r_skip.json()["ids"]) == 1
+
+            # 3. Submit `sample-a.mp4` with `on_exists=rename` creates `sample-a.1.srt`.
+            r_ren = await client.post(
+                "/api/jobs",
+                json={"video_paths": [str(v1)], "mode": "zh", "output_dir": "", "on_exists": "rename"},
+            )
+            assert r_ren.status_code == 200
+            ren_id = r_ren.json()["ids"][0]
+            ren_job = (await client.get(f"/api/jobs/{ren_id}")).json()
+            assert Path(ren_job["output_path"]).name == "sample-a.1.srt"
+
+            # 4. Importing `.srt` rejects `ja_only` (400), accepts `zh`, and blocks `/api/open-video` (400).
+            r_bad_srt = await client.post(
+                "/api/jobs",
+                json={"video_paths": [str(s_in)], "mode": "ja_only", "output_dir": ""},
+            )
+            assert r_bad_srt.status_code == 400
+            r_srt = await client.post(
+                "/api/jobs",
+                json={"video_paths": [str(s_in)], "mode": "zh", "output_dir": ""},
+            )
+            assert r_srt.status_code == 200
+            srt_jid = r_srt.json()["ids"][0]
+            srt_job = (await client.get(f"/api/jobs/{srt_jid}")).json()
+            assert srt_job["job_kind"] == "srt"
+            assert Path(srt_job["output_path"]).name == "sample-c.zh.srt"
+            assert (await client.post("/api/open-video", json={"job_id": srt_jid})).status_code == 400
+
+            # 5. Seed a completed job with verified archive -> test re-export & retranslate + protection.
+            done_vid = tmp_path / "sample-d.mp4"
+            done_vid.write_bytes(b"v4")
+            r_done = await client.post("/api/jobs", json={"video_paths": [str(done_vid)], "mode": "zh", "output_dir": ""})
+            done_id = r_done.json()["ids"][0]
+            claimed = rt.store.start_run(done_id)
+            assert claimed is not None
+            pub = publish_job_outputs(
+                ws,
+                job_id=done_id,
+                run_id=str(claimed["run_id"]),
+                video_path=done_vid,
+                target_srt_path=tmp_path / "sample-d.srt",
+                mode="zh",
+                target_lang="简体中文",
+                cues=[{"start": 0.5, "end": 2.0, "speaker": "S01", "text": "ありがとう。"}],
+                translations=["谢谢。"],
+                run_log_path=None,
+            )
+            rt.store.finish_run(done_id, str(claimed["run_id"]), status="done", subtitle_cue_count=1, generation_dir=str(pub.generation_dir))
+
+            j_done = (await client.get(f"/api/jobs/{done_id}")).json()
+            assert j_done["archive_available"] is True and j_done["archive_has_translation"] is True
+
+            # Re-export as bilingual in-place & ja_only to custom dir.
+            r_bi = await client.post(f"/api/jobs/{done_id}/reexport", json={"mode": "bilingual", "output_dir": ""})
+            assert r_bi.status_code == 200
+            assert "ありがとう\n谢谢" in (tmp_path / "sample-d.srt").read_text(encoding="utf-8")
+
+            copy_dir = tmp_path / "saved_copy"
+            r_ja = await client.post(f"/api/jobs/{done_id}/reexport", json={"mode": "ja_only", "output_dir": str(copy_dir)})
+            assert r_ja.status_code == 200
+            assert (copy_dir / "sample-d.ja.srt").is_file()
+
+            # Retranslate creates queued job and protects original job's `outputs/<done_id>` from cleanup!
+            r_rt = await client.post(f"/api/jobs/{done_id}/retranslate", json={"mode": "bilingual"})
+            assert r_rt.status_code == 200
+            rt_job = r_rt.json()["job"]
+            assert rt_job["job_kind"] == "retranslate"
+            assert done_id in rt.store.protected_output_dir_names(ws.outputs_dir)
+
+            # 6. Audit P0-1: Batch `sample-x.ja.srt` + `sample-x.srt` never targets input `sample-x.srt`,
+            # and two same-name videos from different dirs targeting one empty dir surface in preflight & work under rename.
+            p_ja = tmp_path / "sample-x.ja.srt"
+            p_raw = tmp_path / "sample-x.srt"
+            p_ja.write_text("1\n00:00:00,500 --> 00:00:02,000\nA\n", encoding="utf-8")
+            p_raw.write_text("1\n00:00:00,500 --> 00:00:02,000\nB\n", encoding="utf-8")
+            r_pre_srt = await client.post(
+                "/api/jobs/preflight",
+                json={"video_paths": [str(p_ja), str(p_raw)], "mode": "zh", "output_dir": ""},
+            )
+            assert r_pre_srt.status_code == 200
+            assert r_pre_srt.json()["existing_count"] == 1
+            assert r_pre_srt.json()["existing"][0]["reason"] == "batch"
+            # Even with overwrite, batch conflict returns 409 and never schedules writing to `sample-x.srt`.
+            r_ov_srt = await client.post(
+                "/api/jobs",
+                json={"video_paths": [str(p_ja), str(p_raw)], "mode": "zh", "output_dir": "", "on_exists": "overwrite"},
+            )
+            assert r_ov_srt.status_code == 409
+            r_ren_srt = await client.post(
+                "/api/jobs",
+                json={"video_paths": [str(p_ja), str(p_raw)], "mode": "zh", "output_dir": "", "on_exists": "rename"},
+            )
+            assert r_ren_srt.status_code == 200
+            out_names = sorted(
+                [
+                    Path((await client.get(f"/api/jobs/{jid}")).json()["output_path"]).name
+                    for jid in r_ren_srt.json()["ids"]
+                ]
+            )
+            assert out_names == ["sample-x.zh.1.srt", "sample-x.zh.srt"]
+
+            d1, d2, empty_out = tmp_path / "d1", tmp_path / "d2", tmp_path / "empty_out"
+            d1.mkdir()
+            d2.mkdir()
+            empty_out.mkdir()
+            mv1, mv2 = d1 / "dup.mp4", d2 / "dup.mp4"
+            mv1.write_bytes(b"1")
+            mv2.write_bytes(b"2")
+            r_pre_dup = await client.post(
+                "/api/jobs/preflight",
+                json={"video_paths": [str(mv1), str(mv2)], "mode": "zh", "output_dir": str(empty_out)},
+            )
+            assert r_pre_dup.status_code == 200
+            assert r_pre_dup.json()["existing_count"] == 1
+            r_ren_dup = await client.post(
+                "/api/jobs",
+                json={"video_paths": [str(mv1), str(mv2)], "mode": "zh", "output_dir": str(empty_out), "on_exists": "rename"},
+            )
+            assert r_ren_dup.status_code == 200
+            dup_outs = sorted(
+                [
+                    Path((await client.get(f"/api/jobs/{jid}")).json()["output_path"]).name
+                    for jid in r_ren_dup.json()["ids"]
+                ]
+            )
+            assert dup_outs == ["dup.1.srt", "dup.srt"]
+
+            # 7. Audit P0-3: Renamed SRT job keeps `sample-y.zh.1.srt` on same-mode re-export & retranslate,
+            # save-as avoids clobbering existing files, and active storage cleanup blocks reexport (409).
+            y_in = tmp_path / "sample-y.srt"
+            y_in.write_text("1\n00:00:00,500 --> 00:00:02,000\n元の原文\n", encoding="utf-8")
+            y_existing = tmp_path / "sample-y.zh.srt"
+            y_existing.write_text("必须保留的手工字幕\n", encoding="utf-8")
+            r_y = await client.post(
+                "/api/jobs",
+                json={"video_paths": [str(y_in)], "mode": "zh", "output_dir": "", "on_exists": "rename"},
+            )
+            y_id = r_y.json()["ids"][0]
+            y_claimed = rt.store.start_run(y_id)
+            assert y_claimed is not None and Path(y_claimed["output_path"]).name == "sample-y.zh.1.srt"
+            y_pub = publish_job_outputs(
+                ws,
+                job_id=y_id,
+                run_id=str(y_claimed["run_id"]),
+                video_path=y_in,
+                target_srt_path=Path(y_claimed["output_path"]),
+                mode="zh",
+                target_lang="简体中文",
+                cues=[{"start": 0.5, "end": 2.0, "speaker": "", "text": "元の原文"}],
+                translations=["初版译文"],
+                run_log_path=None,
+                on_exists="rename",
+            )
+            rt.store.finish_run(y_id, str(y_claimed["run_id"]), status="done", subtitle_cue_count=1, generation_dir=str(y_pub.generation_dir))
+
+            r_y_reexp = await client.post(f"/api/jobs/{y_id}/reexport", json={"mode": "zh", "output_dir": ""})
+            assert r_y_reexp.status_code == 200
+            assert r_y_reexp.json()["output_name"] == "sample-y.zh.1.srt"
+            assert y_existing.read_text(encoding="utf-8") == "必须保留的手工字幕\n"
+
+            # Save-as into a directory that already contains `sample-y.srt` auto-numbers without overwriting.
+            save_conflict_dir = tmp_path / "save_conflict"
+            save_conflict_dir.mkdir()
+            (save_conflict_dir / "sample-y.srt").write_text("已有外部字幕\n", encoding="utf-8")
+            r_y_saveas = await client.post(
+                f"/api/jobs/{y_id}/reexport",
+                json={"mode": "bilingual", "output_dir": str(save_conflict_dir)},
+            )
+            assert r_y_saveas.status_code == 200
+            assert r_y_saveas.json()["output_name"] == "sample-y.1.srt"
+            assert (save_conflict_dir / "sample-y.srt").read_text(encoding="utf-8") == "已有外部字幕\n"
+
+            # Retranslate preserves `sample-y.zh.1.srt` and never targets `sample-y.zh.srt`.
+            r_y_rt = await client.post(f"/api/jobs/{y_id}/retranslate", json={"mode": ""})
+            assert r_y_rt.status_code == 200
+            assert Path(r_y_rt.json()["job"]["output_path"]).name == "sample-y.zh.1.srt"
+
+            # Storage cleanup mutual exclusion blocks reexport with 409.
+            with rt._queue_cv:
+                rt._storage_cleaning = True
+            try:
+                assert (
+                    await client.post(f"/api/jobs/{y_id}/reexport", json={"mode": "zh", "output_dir": ""})
+                ).status_code == 409
+            finally:
+                with rt._queue_cv:
+                    rt._storage_cleaning = False
+                    rt._queue_cv.notify_all()
+
+    try:
+        asyncio.run(_scenario())
+    finally:
+        rt.shutdown()

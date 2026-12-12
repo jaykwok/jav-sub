@@ -221,11 +221,233 @@ function formatDuration(sec) {
   return `${hrs}h ${String(remMin).padStart(2, '0')}m`;
 }
 
+function isSrtSourceJob(job) {
+  return job.job_kind === 'srt' || String(job.video_path || '').toLowerCase().endsWith('.srt');
+}
+
 function formatJobMetaLabel(job) {
-  if (job.mode === 'ja_only') return '仅日文';
+  const kindPrefix =
+    job.job_kind === 'srt'
+      ? 'SRT 翻译 · '
+      : job.job_kind === 'retranslate'
+        ? '重译 · '
+        : '';
+  if (job.mode === 'ja_only') return `${kindPrefix}仅日文`;
   const modeLabel = job.mode === 'bilingual' ? '双语' : (job.target_lang || '译文');
   const backendLabel = job.backend === 'openai' ? 'API' : '本地';
-  return `${modeLabel} · ${backendLabel}`;
+  return `${kindPrefix}${modeLabel} · ${backendLabel}`;
+}
+
+let activeJobMenuEl = null;
+let activeJobMenuAnchor = null;
+let jobMenuListenersBound = false;
+
+export function closeJobMoreMenu() {
+  if (activeJobMenuEl) {
+    activeJobMenuEl.remove();
+    activeJobMenuEl = null;
+  }
+  if (activeJobMenuAnchor) {
+    activeJobMenuAnchor.setAttribute('aria-expanded', 'false');
+    activeJobMenuAnchor = null;
+  }
+}
+
+function ensureJobMenuGlobalListeners() {
+  if (jobMenuListenersBound || typeof document === 'undefined') return;
+  jobMenuListenersBound = true;
+  document.addEventListener('click', (ev) => {
+    if (!activeJobMenuEl) return;
+    if (activeJobMenuEl.contains(ev.target)) return;
+    if (activeJobMenuAnchor && activeJobMenuAnchor.contains(ev.target)) return;
+    closeJobMoreMenu();
+  });
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && activeJobMenuEl) {
+      closeJobMoreMenu();
+    }
+  });
+  if (typeof window !== 'undefined') {
+    window.addEventListener('resize', closeJobMoreMenu);
+    window.addEventListener('scroll', closeJobMoreMenu, true);
+  }
+}
+
+function openJobMoreMenu(anchorBtn, job, handlers = {}) {
+  ensureJobMenuGlobalListeners();
+  if (activeJobMenuAnchor === anchorBtn && activeJobMenuEl) {
+    closeJobMoreMenu();
+    return;
+  }
+  closeJobMoreMenu();
+
+  const menu = document.createElement('div');
+  menu.className = 'job-more-menu';
+  menu.setAttribute('role', 'menu');
+  menu.dataset.jobId = job.id;
+
+  const addHeader = (text) => {
+    const h = document.createElement('div');
+    h.className = 'job-more-header';
+    h.textContent = text;
+    menu.appendChild(h);
+  };
+
+  const addDivider = () => {
+    const d = document.createElement('div');
+    d.className = 'job-more-divider';
+    menu.appendChild(d);
+  };
+
+  const addItem = ({ label, meta = '', disabled = false, action = '', onClick = null }) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'job-more-item';
+    btn.setAttribute('role', 'menuitem');
+    if (action) btn.dataset.menuAction = action;
+    btn.disabled = Boolean(disabled);
+    const left = document.createElement('span');
+    left.textContent = label;
+    btn.appendChild(left);
+    if (meta) {
+      const right = document.createElement('span');
+      right.className = 'job-more-item-meta';
+      right.textContent = meta;
+      btn.appendChild(right);
+    }
+    if (!disabled && onClick) {
+      btn.addEventListener('click', async () => {
+        closeJobMoreMenu();
+        await onClick();
+      });
+    }
+    menu.appendChild(btn);
+  };
+
+  const targetLangLabel = job.target_lang || '简体中文';
+  const runQuickExport = async (mode, labelText) => {
+    try {
+      const { data } = await requestJson(`/api/jobs/${encodeURIComponent(job.id)}/reexport`, {
+        method: 'POST',
+        body: { mode, output_dir: '' },
+      });
+      showToast(`已导出${labelText} -> ${data.output_name || data.output_path}`, 'ok');
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  };
+
+  const runRetranslate = async (mode = '') => {
+    if (typeof handlers.onRetranslate === 'function') {
+      await handlers.onRetranslate(job, mode);
+      return;
+    }
+    try {
+      await requestJson(`/api/jobs/${encodeURIComponent(job.id)}/retranslate`, {
+        method: 'POST',
+        body: { mode },
+      });
+      showToast('已加入重新翻译队列（跳过语音识别）', 'ok');
+      if (handlers.onRefreshNeeded) handlers.onRefreshNeeded();
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  };
+
+  if (!job.archive_available) {
+    const empty = document.createElement('div');
+    empty.className = 'job-more-empty';
+    empty.textContent = '该任务内部归档已清理，无法重新导出或重新翻译。';
+    menu.appendChild(empty);
+  } else if (job.archive_has_translation) {
+    addHeader('导出字幕（基于归档，秒级完成）');
+    addItem({
+      label: `${job.mode === 'zh' ? '✓ ' : ''}导出${targetLangLabel}`,
+      meta: '.srt',
+      action: 'export-zh',
+      onClick: () => runQuickExport('zh', targetLangLabel),
+    });
+    addItem({
+      label: `${job.mode === 'bilingual' ? '✓ ' : ''}导出双语字幕`,
+      meta: '.srt',
+      action: 'export-bilingual',
+      onClick: () => runQuickExport('bilingual', '双语字幕'),
+    });
+    addItem({
+      label: '导出日文字幕',
+      meta: '.ja.srt',
+      action: 'export-ja',
+      onClick: () => runQuickExport('ja_only', '日文字幕'),
+    });
+    addItem({
+      label: '另存到其他文件夹…',
+      action: 'export-save-as',
+      onClick: () => {
+        if (typeof handlers.onOpenSaveAs === 'function') {
+          handlers.onOpenSaveAs(job);
+        }
+      },
+    });
+    addDivider();
+    addItem({
+      label: '重新翻译（按当前翻译设置）',
+      action: 'retranslate',
+      onClick: () => runRetranslate(''),
+    });
+  } else {
+    addHeader('导出字幕（基于归档，秒级完成）');
+    addItem({
+      label: '✓ 导出日文字幕',
+      meta: '.ja.srt',
+      action: 'export-ja',
+      onClick: () => runQuickExport('ja_only', '日文字幕'),
+    });
+    addItem({
+      label: '导出译文字幕（需先翻译）',
+      disabled: true,
+      action: 'export-zh-disabled',
+    });
+    addItem({
+      label: '导出双语字幕（需先翻译）',
+      disabled: true,
+      action: 'export-bilingual-disabled',
+    });
+    addItem({
+      label: '另存到其他文件夹…',
+      action: 'export-save-as',
+      onClick: () => {
+        if (typeof handlers.onOpenSaveAs === 'function') {
+          handlers.onOpenSaveAs(job);
+        }
+      },
+    });
+    addDivider();
+    addItem({
+      label: '翻译为译文字幕（跳过识别）',
+      action: 'retranslate-zh',
+      onClick: () => runRetranslate('zh'),
+    });
+    addItem({
+      label: '翻译为双语字幕（跳过识别）',
+      action: 'retranslate-bilingual',
+      onClick: () => runRetranslate('bilingual'),
+    });
+  }
+
+  document.body.appendChild(menu);
+  const rect = anchorBtn.getBoundingClientRect();
+  const menuRect = menu.getBoundingClientRect();
+  const vw = window.innerWidth || 1024;
+  const vh = window.innerHeight || 768;
+  const left = Math.max(8, Math.min(vw - menuRect.width - 8, rect.right - menuRect.width));
+  const preferBelow = rect.bottom + 6 + menuRect.height <= vh - 8;
+  const top = preferBelow ? rect.bottom + 6 : Math.max(8, rect.top - menuRect.height - 6);
+  menu.style.left = `${Math.round(left)}px`;
+  menu.style.top = `${Math.round(top)}px`;
+
+  activeJobMenuEl = menu;
+  activeJobMenuAnchor = anchorBtn;
+  anchorBtn.setAttribute('aria-expanded', 'true');
 }
 
 function createJobCardSkeleton(jobId) {
@@ -266,17 +488,25 @@ function createJobCardSkeleton(jobId) {
   return card;
 }
 
-function populateJobActions(actionsEl, job, onRefreshNeeded, { isFirstPending = false } = {}) {
+function populateJobActions(
+  actionsEl,
+  job,
+  onRefreshNeeded,
+  { isFirstPending = false, onOpenSaveAs = null, onRetranslate = null } = {}
+) {
   actionsEl.textContent = '';
 
   if (job.status === 'done') {
-    const btnPlay = makeBtn('播放', 'btn-secondary', async () => {
-      try {
-        await requestJson('/api/open-video', { method: 'POST', body: { job_id: job.id } });
-      } catch (err) {
-        showToast(err.message, 'error');
-      }
-    });
+    if (!isSrtSourceJob(job)) {
+      const btnPlay = makeBtn('播放', 'btn-secondary', async () => {
+        try {
+          await requestJson('/api/open-video', { method: 'POST', body: { job_id: job.id } });
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
+      });
+      actionsEl.appendChild(btnPlay);
+    }
     const btnFolder = makeBtn('打开文件夹', 'btn-secondary', async () => {
       try {
         await requestJson('/api/open-folder', { method: 'POST', body: { job_id: job.id } });
@@ -284,7 +514,15 @@ function populateJobActions(actionsEl, job, onRefreshNeeded, { isFirstPending = 
         showToast(err.message, 'error');
       }
     });
-    actionsEl.append(btnPlay, btnFolder);
+    const btnMore = makeBtn('···', 'btn-secondary job-more-btn', (ev) => {
+      ev.stopPropagation();
+      openJobMoreMenu(btnMore, job, { onRefreshNeeded, onOpenSaveAs, onRetranslate });
+    });
+    btnMore.title = '重新导出或重新翻译';
+    btnMore.setAttribute('aria-label', '更多操作');
+    btnMore.setAttribute('aria-haspopup', 'menu');
+    btnMore.setAttribute('aria-expanded', 'false');
+    actionsEl.append(btnFolder, btnMore);
   }
 
   if (job.status === 'failed' || job.status === 'cancelled' || job.status === 'export_failed') {
@@ -335,7 +573,7 @@ function populateJobActions(actionsEl, job, onRefreshNeeded, { isFirstPending = 
   }
 }
 
-export function renderJobsView(state, onRefreshNeeded) {
+export function renderJobsView(state, onRefreshNeeded, handlers = {}) {
   const listEl = byId('job-list');
   const emptyEl = byId('empty-state');
   const headerEl = byId('job-area-header');
@@ -413,6 +651,9 @@ export function renderJobsView(state, onRefreshNeeded) {
     if (jid) existingCards.set(jid, child);
   }
   const keepIds = new Set(jobs.map((j) => j.id));
+  if (activeJobMenuEl && !keepIds.has(activeJobMenuEl.dataset.jobId)) {
+    closeJobMoreMenu();
+  }
   for (const [jid, node] of existingCards.entries()) {
     if (!keepIds.has(jid)) {
       node.remove();
@@ -465,9 +706,14 @@ export function renderJobsView(state, onRefreshNeeded) {
     }
 
     const isFirstPending = job.id === firstPendingId;
-    const actionKey = `${job.status}:${isFirstPending ? '1' : '0'}`;
+    const srtSrc = isSrtSourceJob(job);
+    const actionKey = `${job.status}:${isFirstPending ? '1' : '0'}:${job.mode || ''}:${job.target_lang || ''}:${job.archive_available ? '1' : '0'}:${job.archive_has_translation ? '1' : '0'}:${srtSrc ? '1' : '0'}`;
     if (card.dataset.renderedStatus !== actionKey) {
-      populateJobActions(actions, job, onRefreshNeeded, { isFirstPending });
+      populateJobActions(actions, job, onRefreshNeeded, {
+        isFirstPending,
+        onOpenSaveAs: handlers.onOpenSaveAs,
+        onRetranslate: handlers.onRetranslate,
+      });
       card.dataset.renderedStatus = actionKey;
     }
 

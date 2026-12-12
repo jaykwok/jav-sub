@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from asr.cache import AsrChunkCache, compute_asr_signature
-from asr.chunking import AudioChunkSpec, slice_seam_window_wav
+from asr.chunking import AudioChunkSpec, plan_seam_window_spec, slice_seam_window_wav
 from asr.moss_spec import (
     DEFAULT_MOSS_DECODE_TOKENS_PER_SECOND,
     build_moss_prompt,
@@ -322,16 +322,19 @@ class AsrWorkerManager:
                 ):
                     continue
                 seam_wav = left.wav_path.parent / f"seam_{left.index:04d}.wav"
-                sliced = slice_seam_window_wav(
-                    left.wav_path,
-                    right.wav_path,
+                seam_spec = plan_seam_window_spec(
+                    left,
+                    right,
                     seam_wav,
                     left_tail_s=_SEAM_HALF_WINDOW_S,
                     right_head_s=_SEAM_HALF_WINDOW_S,
+                    slice_fn=slice_seam_window_wav,
                 )
-                if sliced is None:
+                if seam_spec is None:
                     continue
-                actual_l, actual_r, seam_sha = sliced
+                actual_l = float(seam_spec["actual_left_s"])
+                actual_r = float(seam_spec["actual_right_s"])
+                seam_sha = str(seam_spec["pcm_sha256"])
                 win_start = round(cut_s - actual_l, 4)
                 win_end = round(cut_s + actual_r, 4)
                 prepared.append(
@@ -339,7 +342,10 @@ class AsrWorkerManager:
                         "left": left,
                         "right": right,
                         "cut_s": cut_s,
-                        "wav_path": seam_wav,
+                        "wav_path": seam_spec["wav_path"],
+                        "start_frame": seam_spec["start_frame"],
+                        "end_frame": seam_spec["end_frame"],
+                        "ephemeral_wav": bool(seam_spec["ephemeral_wav"]),
                         "duration_s": actual_l + actual_r,
                         "win_start": win_start,
                         "win_end": win_end,
@@ -396,6 +402,8 @@ class AsrWorkerManager:
 
         def _cleanup_seam_wavs(seams: list[dict[str, Any]]) -> None:
             for item in seams:
+                if not item.get("ephemeral_wav", True):
+                    continue
                 try:
                     Path(item["wav_path"]).unlink(missing_ok=True)
                 except OSError:
@@ -485,26 +493,33 @@ class AsrWorkerManager:
                 cmd_timeout_s: float,
                 attempts: int,
                 label: str,
+                start_frame: int | None = None,
+                end_frame: int | None = None,
             ) -> tuple[dict[str, Any] | None, str]:
                 nonlocal proc
                 err_msg = ""
                 for attempt in range(attempts):
                     if cancel_event is not None and cancel_event.is_set():
                         raise JobCancelledError("任务已取消")
+                    cmd_payload: dict[str, Any] = {
+                        "op": "transcribe",
+                        "wav_path": str(wav_path),
+                        "duration_s": duration_s,
+                        "prompt": prompt,
+                        "max_new_tokens": max_new_tokens,
+                        "tokens_per_second": tok_per_s,
+                        "repetition_penalty": rep_pen,
+                        "recent_repeat_window": rec_win,
+                        "recent_repeat_min_count": rec_min,
+                        "recent_repeat_penalty": rec_pen,
+                    }
+                    if start_frame is not None:
+                        cmd_payload["start_frame"] = int(start_frame)
+                    if end_frame is not None:
+                        cmd_payload["end_frame"] = int(end_frame)
                     resp = self._send_command(
                         proc,
-                        {
-                            "op": "transcribe",
-                            "wav_path": str(wav_path),
-                            "duration_s": duration_s,
-                            "prompt": prompt,
-                            "max_new_tokens": max_new_tokens,
-                            "tokens_per_second": tok_per_s,
-                            "repetition_penalty": rep_pen,
-                            "recent_repeat_window": rec_win,
-                            "recent_repeat_min_count": rec_min,
-                            "recent_repeat_penalty": rec_pen,
-                        },
+                        cmd_payload,
                         timeout_s=cmd_timeout_s,
                         cancel_event=cancel_event,
                     )
@@ -546,6 +561,8 @@ class AsrWorkerManager:
                         cmd_timeout_s=timeout_s,
                         attempts=2,
                         label=f"ASR chunk {ch.index} ({ch.start_s:.1f}s-{ch.end_s:.1f}s)",
+                        start_frame=ch.start_frame,
+                        end_frame=ch.end_frame,
                     )
                     if resp is None:
                         raise AppError(
@@ -604,6 +621,8 @@ class AsrWorkerManager:
                         cmd_timeout_s=min(timeout_s, 120.0),
                         attempts=1,
                         label=f"ASR seam {item['left'].index}->{item['right'].index}",
+                        start_frame=item.get("start_frame"),
+                        end_frame=item.get("end_frame"),
                     )
                     if resp is None or resp.get("truncated_at_cap") or resp.get("loop_detected"):
                         logger.warning(
@@ -987,7 +1006,11 @@ def run_worker_stdio_loop() -> int:
                 if op == "transcribe":
                     if engine is None:
                         raise RuntimeError("MOSS engine is not loaded")
-                    audio = load_wav_16k_float32(req["wav_path"])
+                    audio = load_wav_16k_float32(
+                        req["wav_path"],
+                        start_frame=req.get("start_frame"),
+                        end_frame=req.get("end_frame"),
+                    )
                     duration_s = float(req.get("duration_s") or (len(audio) / 16000.0))
                     res = transcribe_audio_with_bisect(
                         engine,

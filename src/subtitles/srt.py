@@ -1,12 +1,131 @@
-"""SRT serializer and bilingual JSON sidecar builder."""
+"""SRT parser/serializer and bilingual JSON sidecar builder."""
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
+from core.errors import AppError
 from core.paths import Path, write_json_atomic, write_text_atomic
 from subtitles.ja_style import format_ja_cue
 from subtitles.zh_style import format_target_cue
+
+_SRT_TS_RE = re.compile(
+    r"^\s*(\d{1,3}):(\d{1,2}):(\d{1,2})[,.](\d{1,3})\s*-->\s*"
+    r"(\d{1,3}):(\d{1,2}):(\d{1,2})[,.](\d{1,3})(?:\s+.*)?$"
+)
+_SUSPECT_TS_HINT_RE = re.compile(r"\d{1,3}:\d{2}:\d{2}|->")
+_INLINE_TAG_RE = re.compile(r"\{\\[^}]*\}|</?(?:i|b|u|s|font|c|ruby|rt|rp)\b[^>]*>", re.IGNORECASE)
+
+
+def parse_srt_timestamp(hours: str, mins: str, secs: str, millis: str) -> float:
+    ms_padded = (millis + "000")[:3]
+    return int(hours) * 3600.0 + int(mins) * 60.0 + int(secs) + int(ms_padded) / 1000.0
+
+
+def parse_srt_text(content: str) -> list[dict[str, Any]]:
+    """Parse standard SRT text into planner-compatible cue dicts (`start`, `end`, `speaker`, `text`)."""
+    cleaned = str(content or "").lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    raw_blocks = re.split(r"\n[ \t]*\n(?:[ \t]*\n)*", cleaned.strip()) if cleaned.strip() else []
+    parsed: list[dict[str, Any]] = []
+
+    for block_idx, block in enumerate(raw_blocks, start=1):
+        lines = [ln.rstrip() for ln in block.split("\n")]
+        ts_idx = -1
+        ts_match: re.Match[str] | None = None
+        for i, ln in enumerate(lines[:3]):
+            m = _SRT_TS_RE.match(ln)
+            if m is not None:
+                ts_idx = i
+                ts_match = m
+                break
+        if ts_match is None or ts_idx < 0:
+            non_empty = [ln.strip() for ln in lines if ln.strip()]
+            if non_empty and (
+                non_empty[0].isdigit() or any(_SUSPECT_TS_HINT_RE.search(ln) for ln in non_empty[:3])
+            ):
+                raise AppError(
+                    "INVALID_SRT",
+                    f"第 {block_idx} 个字幕块时间轴格式损坏（请检查是否缺少 `-->` 或毫秒格式有误）：{non_empty[0][:60]}",
+                )
+            continue
+
+        start_s = parse_srt_timestamp(*ts_match.groups()[0:4])
+        end_s = parse_srt_timestamp(*ts_match.groups()[4:8])
+        if end_s + 0.001 < start_s:
+            raise AppError(
+                "INVALID_SRT",
+                f"字幕时间轴异常（结束时间早于开始时间）：{lines[ts_idx].strip()}",
+            )
+        if end_s < start_s + 0.05:
+            end_s = start_s + 0.05
+
+        body_lines: list[str] = []
+        for raw_ln in lines[ts_idx + 1 :]:
+            if _SRT_TS_RE.match(raw_ln) is not None:
+                raise AppError(
+                    "INVALID_SRT",
+                    f"检测到缺少空行分隔或格式损坏的字幕块：{raw_ln.strip()}",
+                )
+            stripped = _INLINE_TAG_RE.sub("", raw_ln).strip()
+            if stripped:
+                body_lines.append(stripped)
+        text = "\n".join(body_lines).strip()
+        if not text:
+            continue
+
+        parsed.append(
+            {
+                "start": round(start_s, 4),
+                "end": round(end_s, 4),
+                "speaker": "",
+                "text": text,
+                "continues_from_previous": False,
+                "continues_into_next": False,
+            }
+        )
+
+    if not parsed:
+        raise AppError(
+            "INVALID_SRT",
+            "未能从字幕文件中解析出有效时间轴与文本，请确认文件为标准 SRT 格式。",
+        )
+
+    parsed.sort(key=lambda item: (item["start"], item["end"]))
+    for idx, cue in enumerate(parsed):
+        cue["id"] = idx
+    return parsed
+
+
+def load_srt_file(path: Path) -> list[dict[str, Any]]:
+    """Read and parse a local `.srt` file (BOM-aware UTF-8/UTF-16 with CP932 fallback)."""
+    raw_bytes = Path(path).read_bytes()
+    if not raw_bytes.strip():
+        raise AppError("INVALID_SRT", f"字幕文件为空：{Path(path).name}")
+
+    encodings: list[str]
+    if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+        encodings = ["utf-16"]
+    elif raw_bytes.startswith(b"\xef\xbb\xbf"):
+        encodings = ["utf-8-sig"]
+    else:
+        encodings = ["utf-8", "cp932"]
+        if b"\x00" in raw_bytes:
+            encodings.extend(["utf-16-le", "utf-16-be"])
+
+    text: str | None = None
+    for enc in encodings:
+        try:
+            text = raw_bytes.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if text is None:
+        raise AppError(
+            "INVALID_SRT",
+            f"无法解码字幕文件 {Path(path).name}，请将其另存为 UTF-8 编码后重试。",
+        )
+    return parse_srt_text(text)
 
 
 def format_srt_timestamp(seconds: float) -> str:

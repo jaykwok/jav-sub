@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import shutil
@@ -10,6 +11,7 @@ import subprocess
 import threading
 import time
 import wave
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +26,41 @@ logger = logging.getLogger(__name__)
 VIDEO_EXTENSIONS: frozenset[str] = frozenset(
     {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm", ".ts", ".m2ts", ".m4v", ".mpg", ".mpeg"}
 )
+SUBTITLE_EXTENSIONS: frozenset[str] = frozenset({".srt"})
+INPUT_EXTENSIONS: frozenset[str] = VIDEO_EXTENSIONS | SUBTITLE_EXTENSIONS
+_JAPANESE_LANG_TAGS: frozenset[str] = frozenset({"jpn", "ja", "jap", "japanese"})
+_COMMENTARY_KEYWORDS: tuple[str, ...] = (
+    "commentary",
+    "audio description",
+    "director",
+    "副音声",
+    "コメンタリー",
+    "评论",
+    "評論",
+    "解说",
+    "解說",
+    "导评",
+)
+_JAPANESE_TITLE_KEYWORDS: tuple[str, ...] = ("日本語", "日语", "日語", "japanese", "jpn")
+
+
+@dataclass(frozen=True)
+class AudioStreamInfo:
+    stream_index: int
+    audio_ordinal: int
+    language: str = ""
+    title: str = ""
+    codec_name: str = ""
+    channels: int = 0
+    is_default: bool = False
+    is_comment: bool = False
+
+
+@dataclass(frozen=True)
+class MediaProbeInfo:
+    duration_s: float
+    audio_streams: tuple[AudioStreamInfo, ...] = ()
+    selected_audio: AudioStreamInfo | None = None
 _REGISTERED_DLL_DIRS: dict[str, Any] = {}
 _DLL_LOCK = threading.Lock()
 
@@ -157,23 +194,64 @@ def compute_media_fingerprint(video_path: Path) -> str:
     return hasher.hexdigest()
 
 
-def probe_media_duration(
+def _is_commentary_stream(stream: AudioStreamInfo) -> bool:
+    if stream.is_comment:
+        return True
+    title_l = stream.title.lower()
+    return any(kw in title_l for kw in _COMMENTARY_KEYWORDS)
+
+
+def _is_japanese_stream(stream: AudioStreamInfo) -> bool:
+    lang = stream.language.strip().lower()
+    if lang in _JAPANESE_LANG_TAGS or lang.startswith("ja-"):
+        return True
+    title_l = stream.title.lower()
+    return any(kw in title_l for kw in _JAPANESE_TITLE_KEYWORDS)
+
+
+def select_preferred_japanese_audio_stream(
+    streams: list[AudioStreamInfo] | tuple[AudioStreamInfo, ...],
+) -> AudioStreamInfo | None:
+    """Pick the best Japanese non-commentary audio track when multiple tracks exist."""
+    if not streams:
+        return None
+    if len(streams) == 1:
+        return streams[0]
+
+    ja_main = [s for s in streams if _is_japanese_stream(s) and not _is_commentary_stream(s)]
+    if ja_main:
+        ja_main.sort(key=lambda s: (0 if s.is_default else 1, s.audio_ordinal))
+        return ja_main[0]
+
+    defaults = [s for s in streams if s.is_default and not _is_commentary_stream(s)]
+    if defaults:
+        return defaults[0]
+
+    non_comment = [s for s in streams if not _is_commentary_stream(s)]
+    if non_comment:
+        return non_comment[0]
+
+    return streams[0]
+
+
+def probe_media_info(
     video_path: Path,
     *,
     paths: WorkspacePaths | None = None,
     timeout_s: float = 60.0,
     cancel_event: threading.Event | None = None,
-) -> float:
+) -> MediaProbeInfo:
+    """Probe media duration and audio stream metadata in a single ffprobe call."""
     ffprobe = find_media_tool("ffprobe", paths)
     res = run_cancellable_command(
         [
             str(ffprobe),
             "-v",
             "error",
+            "-print_format",
+            "json",
             "-show_entries",
-            "format=duration",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
+            "format=duration:stream=index,codec_type,codec_name,channels:stream_disposition=default,comment:stream_tags=language,title",
             str(video_path),
         ],
         cancel_event=cancel_event,
@@ -182,14 +260,60 @@ def probe_media_duration(
     if res.returncode != 0:
         detail = res.stderr.strip()[-240:]
         raise AppError("MEDIA_PROBE_FAILED", f"无法读取视频时长或文件已损坏：{detail}")
-    raw = res.stdout.strip()
     try:
-        duration = float(raw)
+        payload = json.loads(res.stdout or "{}")
     except ValueError as exc:
-        raise AppError("MEDIA_PROBE_FAILED", f"ffprobe 返回了无效的视频时长：{raw!r}") from exc
+        raise AppError("MEDIA_PROBE_FAILED", f"ffprobe 返回了无效的媒体元数据：{res.stdout[:120]!r}") from exc
+
+    raw_dur = (payload.get("format") or {}).get("duration")
+    try:
+        duration = float(raw_dur)
+    except (TypeError, ValueError) as exc:
+        raise AppError("MEDIA_PROBE_FAILED", f"ffprobe 返回了无效的视频时长：{raw_dur!r}") from exc
     if duration <= 0.0:
         raise AppError("MEDIA_EMPTY", "视频时长为 0 秒，无法提取音轨。")
-    return duration
+
+    streams: list[AudioStreamInfo] = []
+    audio_ord = 0
+    for st in payload.get("streams") or []:
+        if not isinstance(st, dict) or st.get("codec_type") != "audio":
+            continue
+        tags = st.get("tags") if isinstance(st.get("tags"), dict) else {}
+        disp = st.get("disposition") if isinstance(st.get("disposition"), dict) else {}
+        lang = str(tags.get("language") or tags.get("LANGUAGE") or "").strip().lower()
+        title = str(tags.get("title") or tags.get("TITLE") or "").strip()
+        streams.append(
+            AudioStreamInfo(
+                stream_index=int(st.get("index") or 0),
+                audio_ordinal=audio_ord,
+                language=lang,
+                title=title,
+                codec_name=str(st.get("codec_name") or ""),
+                channels=int(st.get("channels") or 0),
+                is_default=bool(disp.get("default")),
+                is_comment=bool(disp.get("comment")),
+            )
+        )
+        audio_ord += 1
+
+    stream_tuple = tuple(streams)
+    selected = select_preferred_japanese_audio_stream(stream_tuple)
+    return MediaProbeInfo(duration_s=duration, audio_streams=stream_tuple, selected_audio=selected)
+
+
+def probe_media_duration(
+    video_path: Path,
+    *,
+    paths: WorkspacePaths | None = None,
+    timeout_s: float = 60.0,
+    cancel_event: threading.Event | None = None,
+) -> float:
+    return probe_media_info(
+        video_path,
+        paths=paths,
+        timeout_s=timeout_s,
+        cancel_event=cancel_event,
+    ).duration_s
 
 
 def get_wav_duration(wav_path: Path) -> float:
@@ -221,6 +345,7 @@ def extract_audio_16k_wav(
     paths: WorkspacePaths | None = None,
     dynaudnorm: bool = True,
     loudnorm: bool = False,
+    audio_stream_ordinal: int | None = None,
     cancel_event: threading.Event | None = None,
 ) -> Path:
     """Extract 16 kHz mono PCM16 WAV via `.partial.wav` and publish atomically."""
@@ -246,19 +371,25 @@ def extract_audio_16k_wav(
         "-y",
         "-i",
         str(video_path),
-        "-vn",
-        "-sn",
-        "-dn",
-        "-af",
-        ",".join(filters),
-        "-ac",
-        "1",
-        "-ar",
-        "16000",
-        "-c:a",
-        "pcm_s16le",
-        str(partial),
     ]
+    if audio_stream_ordinal is not None:
+        cmd.extend(["-map", f"0:a:{int(audio_stream_ordinal)}"])
+    cmd.extend(
+        [
+            "-vn",
+            "-sn",
+            "-dn",
+            "-af",
+            ",".join(filters),
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c:a",
+            "pcm_s16le",
+            str(partial),
+        ]
+    )
     try:
         res = run_cancellable_command(cmd, cancel_event=cancel_event)
         if res.returncode != 0:
@@ -273,14 +404,25 @@ def extract_audio_16k_wav(
         raise
 
 
-def load_wav_16k_float32(wav_path: Path | str) -> np.ndarray:
-    """Load a PCM WAV file into a 1-D 16 kHz float32 array in [-1, 1] using stdlib wave."""
+def load_wav_16k_float32(
+    wav_path: Path | str,
+    *,
+    start_frame: int | None = None,
+    end_frame: int | None = None,
+) -> np.ndarray:
+    """Load a PCM WAV file (or frame slice) into a 1-D 16 kHz float32 array in [-1, 1]."""
     with wave.open(str(wav_path), "rb") as wf:
         channels = wf.getnchannels()
         sampwidth = wf.getsampwidth()
         rate = wf.getframerate()
         nframes = wf.getnframes()
-        raw = wf.readframes(nframes)
+        if start_frame is not None or end_frame is not None:
+            s = max(0, min(nframes, int(start_frame or 0)))
+            e = nframes if end_frame is None else max(s, min(nframes, int(end_frame)))
+            wf.setpos(s)
+            raw = wf.readframes(e - s) if e > s else b""
+        else:
+            raw = wf.readframes(nframes)
 
     if not raw or channels <= 0 or rate <= 0:
         return np.zeros(0, dtype=np.float32)

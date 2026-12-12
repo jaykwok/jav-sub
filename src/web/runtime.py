@@ -6,9 +6,10 @@ import logging
 import shutil
 import threading
 import time
+from pathlib import Path
 from typing import Any, Callable
 
-from core.errors import AppError
+from core.errors import AppError, OutputConflictError
 
 logger = logging.getLogger(__name__)
 from core.events import AppEvent, EventBus
@@ -19,6 +20,7 @@ from core.hub import (
     check_llama_runtime_ready,
     start_llama_runtime_prefetch,
 )
+from core.media import SUBTITLE_EXTENSIONS
 from core.model_updater import AsrModelUpdateManager
 from core.paths import WorkspaceInstanceLock, WorkspacePaths, default_paths
 from core.settings import SettingsManager
@@ -28,8 +30,17 @@ from core.storage import (
     scan_storage,
     validate_cleanup_selection,
 )
-from core.store import ACTIVE_STATUSES, JobStore, NewJobRequest
+from core.store import (
+    ACTIVE_STATUSES,
+    VALID_ON_EXISTS,
+    JobStore,
+    NewJobRequest,
+    compute_output_srt_path,
+    compute_unique_output_srt_path,
+    plan_batch_outputs,
+)
 from core.updater import UpdateManager
+from pipeline.publisher import reexport_from_generation, verify_generation_dir
 from pipeline.runner import PipelineRunner
 
 
@@ -69,6 +80,7 @@ class WebRuntime:
         self._active_job_id: str | None = None
         self._resume_after_pause = False
         self._storage_cleaning = False
+        self._reexport_inflight = 0
         self._storage_seq = 0
         self._storage_last_result: dict[str, Any] | None = None
         self._storage_thread: threading.Thread | None = None
@@ -268,6 +280,306 @@ class WebRuntime:
                 )
         return (all_ids, rev)
 
+    def preflight_jobs(
+        self,
+        input_paths: list[Path],
+        *,
+        mode: str,
+        output_dir: str = "",
+    ) -> dict[str, Any]:
+        """Inspect disk, batch, and active-queue output collisions using the shared output planner."""
+        snap = self.settings.current()
+        plans = plan_batch_outputs(
+            input_paths,
+            mode=mode,
+            output_dir=output_dir,
+            target_lang=snap.target_lang,
+            on_exists="skip",
+            active_output_norms=self.store.active_output_srt_norms(),
+            active_input_srt_norms=self.store.active_input_srt_norms(),
+        )
+        existing: list[dict[str, str]] = []
+        srt_count = 0
+        for item in plans:
+            if item.job_kind == "srt":
+                srt_count += 1
+            if item.conflict:
+                existing.append(
+                    {
+                        "input_path": str(item.input_path),
+                        "input_name": item.input_path.name,
+                        "output_path": str(item.base_srt),
+                        "output_name": item.base_srt.name,
+                        "reason": item.conflict_reason,
+                    }
+                )
+        total = len(plans)
+        return {
+            "total": total,
+            "existing_count": len(existing),
+            "new_count": total - len(existing),
+            "existing": existing,
+            "srt_count": srt_count,
+            "has_srt": srt_count > 0,
+        }
+
+    def submit_user_paths(
+        self,
+        input_paths: list[Path],
+        *,
+        mode: str,
+        output_dir: str = "",
+        max_workers: int = 4,
+        on_exists: str = "overwrite",
+    ) -> dict[str, Any]:
+        """Submit video and/or `.srt` inputs applying `on_exists` (`overwrite` | `skip` | `rename`)."""
+        strategy = str(on_exists or "overwrite").strip().lower()
+        if strategy not in VALID_ON_EXISTS:
+            raise ValueError(f"无效的已有字幕处理策略：{on_exists}")
+
+        snap = self.settings.current()
+        resolved_inputs = [Path(raw_p).expanduser().resolve() for raw_p in input_paths]
+        for p in resolved_inputs:
+            if p.suffix.lower() in SUBTITLE_EXTENSIONS and mode == "ja_only":
+                raise AppError("INVALID_MODE", "导入日文 SRT 仅支持翻译导出（译文或双语模式），无法选择仅日文。")
+
+        plans = plan_batch_outputs(
+            resolved_inputs,
+            mode=mode,
+            output_dir=output_dir,
+            target_lang=snap.target_lang,
+            on_exists=strategy,
+            active_output_norms=self.store.active_output_srt_norms(),
+            active_input_srt_norms=self.store.active_input_srt_norms(),
+        )
+        reqs: list[NewJobRequest] = []
+        skipped_paths: list[str] = []
+
+        for item in plans:
+            if item.skipped or item.resolved_srt is None:
+                skipped_paths.append(str(item.input_path))
+                continue
+            explicit_out = (
+                str(item.resolved_srt)
+                if (item.protected_input_redirected or str(item.resolved_srt).lower() != str(item.base_srt).lower())
+                else ""
+            )
+            reqs.append(
+                NewJobRequest(
+                    video_path=item.input_path,
+                    output_dir=output_dir,
+                    mode=mode,
+                    target_lang=snap.target_lang,
+                    backend=snap.translation_backend,
+                    max_workers=max_workers,
+                    job_kind=item.job_kind,
+                    explicit_output_srt=explicit_out,
+                    on_exists=strategy,
+                )
+            )
+
+        if not reqs:
+            return {
+                "ids": [],
+                "skipped_count": len(skipped_paths),
+                "epoch": self.store.epoch,
+                "revision": self.store.current_revision(),
+            }
+
+        ids, rev = self.submit_jobs(reqs)
+        return {
+            "ids": ids,
+            "skipped_count": len(skipped_paths),
+            "epoch": self.store.epoch,
+            "revision": rev,
+        }
+
+    def reexport_job(
+        self,
+        job_id: str,
+        *,
+        mode: str,
+        output_dir: str = "",
+    ) -> dict[str, Any]:
+        """Re-format and export a finished job's verified `.bilingual.json` archive without GPU."""
+        with self._queue_cv:
+            if self._storage_cleaning:
+                raise AppError("STORAGE_CLEANUP_IN_PROGRESS", "正在清理存储空间，请等待完成后再导出字幕。")
+            self._reexport_inflight += 1
+        try:
+            job, _, _, _ = self.store.get_job(job_id)
+            if job is None:
+                raise KeyError(job_id)
+            if job["status"] != "done":
+                raise AppError("JOB_NOT_DONE", "仅已完成的任务支持从归档重新导出字幕。")
+            gen_str = str(job.get("generation_dir") or "").strip()
+            if not gen_str:
+                raise AppError("CORRUPT_GENERATION", "该任务未关联内部归档，无法重新导出。")
+
+            out_dir_clean = str(output_dir or "").strip()
+            if out_dir_clean:
+                out_dir_p = Path(out_dir_clean).expanduser()
+                if out_dir_p.is_file():
+                    raise ValueError(f"输出目录不能是已有文件：{out_dir_clean}")
+
+            orig_video = Path(job["video_path"]).expanduser().resolve()
+            orig_out = Path(job["output_path"]).expanduser().resolve()
+            orig_mode = str(job["mode"])
+            orig_lang = str(job.get("target_lang") or "简体中文")
+            orig_kind = str(job.get("job_kind") or "video")
+            is_srt_src = orig_kind == "srt" or orig_video.suffix.lower() in SUBTITLE_EXTENSIONS
+
+            protected_inputs = self.store.active_input_srt_norms()
+            if is_srt_src:
+                protected_inputs.add(str(orig_video).lower())
+
+            if out_dir_clean:
+                target_srt = compute_output_srt_path(
+                    orig_video,
+                    out_dir_clean,
+                    mode=mode,
+                    target_lang=orig_lang,
+                    job_kind="srt" if is_srt_src else "video",
+                )
+                export_policy = "rename"
+            elif mode == orig_mode or (
+                not is_srt_src and mode in ("zh", "bilingual") and orig_mode in ("zh", "bilingual")
+            ):
+                target_srt = orig_out
+                export_policy = "overwrite"
+            else:
+                target_srt = compute_output_srt_path(
+                    orig_video,
+                    str(orig_out.parent),
+                    mode=mode,
+                    target_lang=orig_lang,
+                    job_kind="srt" if is_srt_src else "video",
+                )
+                export_policy = "overwrite" if str(target_srt).lower() == str(orig_out).lower() else "rename"
+
+            active_outs = self.store.active_output_srt_norms()
+            if str(target_srt.resolve()).lower() in active_outs:
+                raise OutputConflictError(str(target_srt), existing_job_id=None)
+
+            exported_path, cue_count = reexport_from_generation(
+                Path(gen_str),
+                mode=mode,
+                target_srt_path=target_srt,
+                target_lang=orig_lang,
+                on_exists=export_policy,
+                protected_norms=protected_inputs,
+                reserved_output_norms=active_outs,
+            )
+            return {
+                "ok": True,
+                "job_id": job_id,
+                "mode": mode,
+                "output_path": str(exported_path),
+                "output_name": exported_path.name,
+                "cue_count": cue_count,
+            }
+        finally:
+            with self._queue_cv:
+                self._reexport_inflight = max(0, self._reexport_inflight - 1)
+                self._queue_cv.notify_all()
+
+    def retranslate_job(
+        self,
+        job_id: str,
+        *,
+        mode: str = "",
+    ) -> dict[str, Any]:
+        """Enqueue a translation-only job from a finished job's verified archive using current settings."""
+        job, _, _, _ = self.store.get_job(job_id)
+        if job is None:
+            raise KeyError(job_id)
+        if job["status"] != "done":
+            raise AppError("JOB_NOT_DONE", "仅已完成的任务支持从归档重新翻译。")
+        gen_str = str(job.get("generation_dir") or "").strip()
+        if not gen_str or verify_generation_dir(Path(gen_str)) is None:
+            raise AppError("CORRUPT_GENERATION", "该任务内部归档已被清理或校验失败，无法重新翻译。")
+
+        orig_mode = str(job["mode"])
+        eff_mode = str(mode or "").strip()
+        if not eff_mode:
+            eff_mode = "bilingual" if orig_mode == "bilingual" else "zh"
+        if eff_mode not in ("zh", "bilingual"):
+            raise AppError("INVALID_MODE", "重新翻译仅支持译文或双语模式。")
+
+        snap = self.settings.current()
+        orig_video = Path(job["video_path"]).expanduser().resolve()
+        orig_out = Path(job["output_path"]).expanduser().resolve()
+        orig_out_dir = str(job.get("output_dir") or "").strip()
+        orig_lang = str(job.get("target_lang") or snap.target_lang)
+        orig_kind = str(job.get("job_kind") or "video")
+        is_srt_src = orig_kind == "srt" or orig_video.suffix.lower() in SUBTITLE_EXTENSIONS
+
+        default_for_orig = compute_output_srt_path(
+            orig_video,
+            orig_out_dir,
+            mode=orig_mode,
+            target_lang=orig_lang,
+            job_kind="srt" if is_srt_src else "video",
+        )
+        was_custom_out = str(orig_out).lower() != str(default_for_orig).lower()
+
+        if eff_mode == orig_mode or (not is_srt_src and orig_mode in ("zh", "bilingual")):
+            target_srt = (
+                orig_out
+                if was_custom_out
+                else compute_output_srt_path(
+                    orig_video,
+                    orig_out_dir,
+                    mode=eff_mode,
+                    target_lang=snap.target_lang,
+                    job_kind="srt" if is_srt_src else "video",
+                )
+            )
+        else:
+            target_srt = compute_output_srt_path(
+                orig_video,
+                orig_out_dir,
+                mode=eff_mode,
+                target_lang=snap.target_lang,
+                job_kind="srt" if is_srt_src else "video",
+            )
+
+        protected_inputs = self.store.active_input_srt_norms()
+        if is_srt_src:
+            protected_inputs.add(str(orig_video).lower())
+        same_as_orig_out = str(target_srt).lower() == str(orig_out).lower() and str(target_srt).lower() not in protected_inputs
+        on_exists_policy = "overwrite" if same_as_orig_out else "rename"
+
+        explicit_out = ""
+        if str(target_srt).lower() in protected_inputs or (on_exists_policy == "rename" and target_srt.is_file()):
+            reserved = self.store.active_output_srt_norms() | protected_inputs
+            target_srt = compute_unique_output_srt_path(target_srt, reserved)
+            explicit_out = str(target_srt)
+        elif was_custom_out and same_as_orig_out:
+            explicit_out = str(orig_out)
+
+        req = NewJobRequest(
+            video_path=orig_video,
+            output_dir=orig_out_dir,
+            mode=eff_mode,
+            target_lang=snap.target_lang,
+            backend=snap.translation_backend,
+            max_workers=int(snap.get("TRANSLATION_MAX_WORKERS", 4)),
+            job_kind="retranslate",
+            source_generation_dir=gen_str,
+            explicit_output_srt=explicit_out,
+            on_exists=on_exists_policy,
+        )
+        ids, rev = self.submit_jobs([req])
+        new_id = ids[0]
+        new_job, _, epoch, _ = self.store.get_job(new_id)
+        return {
+            "id": new_id,
+            "job": new_job,
+            "epoch": epoch,
+            "revision": rev,
+        }
+
     def retry_job(self, job_id: str) -> dict[str, Any]:
         snap = self.settings.current()
         with self._queue_cv:
@@ -425,6 +737,8 @@ class WebRuntime:
     def _can_start_storage_cleanup_locked(self) -> tuple[bool, str]:
         if self._storage_cleaning:
             return (False, "正在清理存储空间，请等待当前清理完成。")
+        if self._reexport_inflight > 0:
+            return (False, "正在从归档导出字幕，请稍后再清理。")
         if self._active_job_id is not None or self._pausing_job_ids or self.store.has_inflight_jobs():
             return (False, "队列中仍有运行中或排队中的任务，请等待完成或先点击「全部暂停」后再清理。")
         if self.updater.is_updating():

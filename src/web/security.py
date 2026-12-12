@@ -13,7 +13,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from core.media import VIDEO_EXTENSIONS
+from core.media import INPUT_EXTENSIONS, VIDEO_EXTENSIONS
 
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
@@ -188,14 +188,15 @@ def scan_video_folder(folder: Path, *, max_depth: int = 4, limit: int = 500) -> 
 def pick_native_videos() -> list[str]:
     if os.name != "nt":
         return []
-    exts = ";".join(f"*{e}" for e in sorted(VIDEO_EXTENSIONS))
+    video_exts = ";".join(f"*{e}" for e in sorted(VIDEO_EXTENSIONS))
+    all_exts = ";".join(f"*{e}" for e in sorted(INPUT_EXTENSIONS))
     script = (
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
         "Add-Type -AssemblyName System.Windows.Forms; "
         "$dlg = New-Object System.Windows.Forms.OpenFileDialog; "
         "$dlg.Multiselect = $true; "
-        "$dlg.Title = '选择视频文件'; "
-        f"$dlg.Filter = '视频文件 ({exts})|{exts}|所有文件 (*.*)|*.*'; "
+        "$dlg.Title = '选择视频或日文 SRT 文件'; "
+        f"$dlg.Filter = '视频与字幕 ({all_exts})|{all_exts}|视频文件 ({video_exts})|{video_exts}|日文字幕 (*.srt)|*.srt|所有文件 (*.*)|*.*'; "
         "if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { "
         "  ConvertTo-Json -Compress @($dlg.FileNames) "
         "} else { '[]' }"
@@ -249,7 +250,7 @@ def pick_native_folder() -> list[str]:
 
 
 def resolve_dropped_video_paths(raw_paths: list[str]) -> list[str]:
-    """Expand dropped files and folders into resolved supported video file paths."""
+    """Expand dropped files (video or `.srt`) and folders (video only) into resolved paths."""
     found: list[str] = []
     seen: set[str] = set()
     for raw in raw_paths:
@@ -263,7 +264,7 @@ def resolve_dropped_video_paths(raw_paths: list[str]) -> list[str]:
         candidates: list[str]
         if p.is_dir():
             candidates = scan_video_folder(p)
-        elif p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS:
+        elif p.is_file() and p.suffix.lower() in INPUT_EXTENSIONS:
             candidates = [str(p)]
         else:
             continue

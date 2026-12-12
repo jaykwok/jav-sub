@@ -52,10 +52,20 @@ def compute_overall_percent(
     total: int = 0,
     *,
     skip_translation: bool = False,
+    skip_asr: bool = False,
 ) -> float:
     frac = (max(0, min(done, total)) / total) if total > 0 else 0.0
-    if skip_translation:
+    if skip_asr:
         ranges: dict[str, tuple[float, float]] = {
+            StageId.QUEUED.value: (0.0, 0.0),
+            StageId.PROBING.value: (1.0, 5.0),
+            StageId.TRANSLATING.value: (5.0, 86.0),
+            StageId.REPAIRING.value: (86.0, 95.0),
+            StageId.EXPORTING.value: (95.0, 99.0),
+            StageId.DONE.value: (100.0, 100.0),
+        }
+    elif skip_translation:
+        ranges = {
             StageId.QUEUED.value: (0.0, 0.0),
             StageId.PROBING.value: (1.0, 3.0),
             StageId.EXTRACTING_AUDIO.value: (3.0, 12.0),

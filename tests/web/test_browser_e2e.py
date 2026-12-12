@@ -256,7 +256,9 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
         on_restart_for_update=restarted.set,
         start_background_probes=False,
     )
-    # Stub job execution so submitted job completes cleanly in E2E.
+    # Stub job execution so submitted job completes cleanly with a real verified archive in E2E.
+    from pipeline.publisher import publish_job_outputs
+
     def _fast_done(
         job_id: str,
         cancel_event: Any = None,
@@ -266,8 +268,24 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
         del cancel_event, is_pause_requested
         rec = claimed_job if claimed_job is not None else app.state.runtime.store.start_run(job_id)
         if rec:
+            pub = publish_job_outputs(
+                ws,
+                job_id=job_id,
+                run_id=str(rec["run_id"]),
+                video_path=Path(rec["video_path"]),
+                target_srt_path=Path(rec["output_path"]),
+                mode=str(rec["mode"]),
+                target_lang=str(rec["target_lang"]),
+                cues=[{"start": 0.5, "end": 2.5, "speaker": "S01", "text": "おはよう。"}],
+                translations=None if rec["mode"] == "ja_only" else ["早安。"],
+                run_log_path=None,
+            )
             done_rec = app.state.runtime.store.finish_run(
-                job_id, rec["run_id"], status="done", subtitle_cue_count=12
+                job_id,
+                rec["run_id"],
+                status="done",
+                subtitle_cue_count=12,
+                generation_dir=str(pub.generation_dir),
             )
             app.state.runtime.runner._emit_terminal(done_rec)
 
@@ -608,6 +626,61 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                     assert await _eval("document.getElementById('btn-save-translation').classList.contains('btn-save-dirty')") is False
                     assert "本地" in str(await _eval("document.querySelector('.job-meta-tag').textContent"))
                     assert "耗时 --" in str(await _eval("document.querySelector('.job-detail').textContent"))
+
+                    # Verify completed card `···` archive menu: quick re-export bilingual, save-as modal, and retranslate.
+                    await _eval("document.querySelector('.job-more-btn').click()")
+                    await asyncio.sleep(0.15)
+                    assert await _eval("Boolean(document.querySelector('.job-more-menu'))") is True
+                    await _eval("document.querySelector('[data-menu-action=\"export-bilingual\"]').click()")
+                    for _ in range(40):
+                        if (tmp_path / "sample-a.srt").is_file() and "おはよう\n早安" in (tmp_path / "sample-a.srt").read_text(encoding="utf-8"):
+                            break
+                        await asyncio.sleep(0.05)
+                    assert "おはよう\n早安" in (tmp_path / "sample-a.srt").read_text(encoding="utf-8")
+
+                    save_as_dir = tmp_path / "e2e_save_as"
+                    await _eval("document.querySelector('.job-more-btn').click()")
+                    await asyncio.sleep(0.1)
+                    await _eval("document.querySelector('[data-menu-action=\"export-save-as\"]').click()")
+                    assert await _eval("!document.getElementById('reexport-modal').hidden") is True
+                    await _eval(
+                        f"document.querySelector('#reexport-mode-segmented [data-mode=\"ja_only\"]').click();"
+                        f"document.getElementById('reexport-output-dir').value = {json.dumps(str(save_as_dir))};"
+                        "document.getElementById('btn-reexport-confirm').click();"
+                    )
+                    for _ in range(40):
+                        if await _eval("document.getElementById('reexport-modal').hidden") and (save_as_dir / "sample-a.ja.srt").is_file():
+                            break
+                        await asyncio.sleep(0.05)
+                    assert (save_as_dir / "sample-a.ja.srt").is_file()
+
+                    await _eval("document.querySelector('.job-more-btn').click()")
+                    await asyncio.sleep(0.1)
+                    await _eval("document.querySelector('[data-menu-action=\"retranslate\"]').click()")
+                    for _ in range(40):
+                        if await _eval("document.querySelectorAll('.status-pill.done').length") == 2:
+                            break
+                        await asyncio.sleep(0.1)
+                    assert await _eval("document.querySelectorAll('.status-pill.done').length") == 2
+
+                    # Re-submit sample-a.mp4 while sample-a.srt exists -> conflict modal opens -> pick rename -> completes cleanly.
+                    await _eval("document.getElementById('drop-zone').click()")
+                    await asyncio.sleep(0.2)
+                    await _eval("document.getElementById('btn-submit').click()")
+                    for _ in range(40):
+                        if await _eval("!document.getElementById('conflict-modal').hidden"):
+                            break
+                        await asyncio.sleep(0.05)
+                    assert await _eval("!document.getElementById('conflict-modal').hidden") is True
+                    assert await _eval("document.getElementById('btn-conflict-confirm').disabled") is True
+                    await _eval("document.getElementById('conflict-opt-rename').click()")
+                    assert await _eval("document.getElementById('btn-conflict-confirm').disabled") is False
+                    await _eval("document.getElementById('btn-conflict-confirm').click()")
+                    for _ in range(40):
+                        if await _eval("document.querySelectorAll('.status-pill.done').length") == 3 and (tmp_path / "sample-a.1.srt").is_file():
+                            break
+                        await asyncio.sleep(0.1)
+                    assert (tmp_path / "sample-a.1.srt").is_file()
 
                     # Verify opt-in ASR model update notice appears in sidebar & version pill, then dismisses cleanly.
                     for _ in range(40):
