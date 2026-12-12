@@ -229,11 +229,28 @@ class AsrWorkerManager:
         """Transcribe audio chunks on CUDA with content-addressed caching."""
         if not chunks:
             return []
-
-        cache = AsrChunkCache(
+        with AsrChunkCache(
             self.paths.asr_cache_dir,
             enabled=bool(snapshot.get("ASR_RESULT_CACHE_ENABLED", True)),
-        )
+            workspace_root=self.paths.root,
+        ) as cache:
+            return self._transcribe_chunks_with_cache(
+                chunks,
+                snapshot,
+                cache,
+                cancel_event=cancel_event,
+                on_stage=on_stage,
+            )
+
+    def _transcribe_chunks_with_cache(
+        self,
+        chunks: list[AudioChunkSpec],
+        snapshot: ConfigSnapshot,
+        cache: AsrChunkCache,
+        *,
+        cancel_event: threading.Event | None = None,
+        on_stage: Callable[[str, int, int], None] | None = None,
+    ) -> list[dict[str, Any]]:
         # Inspect local active model identity strictly offline before touching CUDA or Hub.
         local_pair = inspect_local_asr_pair(self.paths, snapshot, allow_compute_hash=True)
         sig = (

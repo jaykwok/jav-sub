@@ -389,3 +389,171 @@ def test_runtime_shutdown_preserves_paused_ids_and_dispatcher_survives_lock_erro
     assert rt.preserved_job_ids is not None and p_ids[0] in rt.preserved_job_ids
     deadline = time.monotonic() + 1.0
     assert rt._worker_thread.is_alive() is False or time.monotonic() >= deadline
+
+
+def test_storage_api_cleanup_paused_protection_and_mutual_exclusion(tmp_path: Path) -> None:
+    import asyncio
+    import time
+
+    from core.store import NewJobRequest
+
+    ws = WorkspacePaths(tmp_path / "storage_api_ws")
+    ws.ensure_runtime_dirs()
+    v_paused = tmp_path / "sample-a.mp4"
+    v_done = tmp_path / "sample-b.mp4"
+    v_paused.write_bytes(b"a")
+    v_done.write_bytes(b"b")
+
+    app = create_app(paths=ws, start_background_probes=False)
+    rt = app.state.runtime
+
+    # Seed legacy ASR cache + uv cache + orphaned tmp/jobs + paused job with retry generation_dir.
+    legacy = ws.asr_cache_dir / "4a4dcc17177d"
+    legacy.mkdir(parents=True)
+    (legacy / "signature.json").write_text('{"schema":"asr_result_cache_v1","stage":"text"}', encoding="utf-8")
+    (legacy / ("f" * 64 + ".json")).write_text('{"schema":"asr_result_cache_v1"}', encoding="utf-8")
+    (ws.uv_cache_dir / "archive-v0").mkdir(parents=True)
+    (ws.uv_cache_dir / "archive-v0" / "wheel.whl").write_bytes(b"w" * 2048)
+
+    p_ids, _, _ = rt.store.submit_batch(
+        [NewJobRequest(video_path=v_paused, output_dir="", mode="ja_only", target_lang="简体中文", backend="llamacpp")],
+        paused=True,
+    )
+    paused_id = p_ids[0]
+    paused_tmp = ws.jobs_tmp_dir / paused_id
+    paused_tmp.mkdir(parents=True)
+    (paused_tmp / "audio.wav").write_bytes(b"p" * 1024)
+
+    # Simulate an export_failed job retried while paused, preserving its generation_dir under outputs/.
+    from pipeline.publisher import GENERATION_MANIFEST_SCHEMA
+
+    paused_gen_dir = ws.outputs_dir / "export_retry_archive" / "generations" / "gen-1"
+    paused_gen_dir.mkdir(parents=True)
+    paused_manifest = {
+        "schema": GENERATION_MANIFEST_SCHEMA,
+        "job_id": paused_id,
+        "run_id": "1",
+        "files": {"sample-a.srt": "0" * 64},
+    }
+    (paused_gen_dir / "sample-a.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\na\n", encoding="utf-8")
+    (paused_gen_dir / "manifest.json").write_text(json.dumps(paused_manifest), encoding="utf-8")
+    (ws.outputs_dir / "export_retry_archive" / "latest.json").write_text(
+        json.dumps({"generation": "gen-1", "manifest": paused_manifest}),
+        encoding="utf-8",
+    )
+    with rt.store._tx():
+        rt.store._conn.execute(
+            "UPDATE jobs SET generation_dir = ? WHERE job_id = ?",
+            (str(paused_gen_dir), paused_id),
+        )
+
+    # Also seed a completed job archive that CAN be cleaned.
+    done_archive = ws.outputs_dir / "completed_old_job"
+    done_gen = done_archive / "generations" / "gen-9"
+    done_gen.mkdir(parents=True)
+    done_manifest = {
+        "schema": GENERATION_MANIFEST_SCHEMA,
+        "job_id": "completed_old_job",
+        "run_id": "9",
+        "files": {"sample-b.srt": "1" * 64},
+    }
+    (done_gen / "sample-b.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nb\n", encoding="utf-8")
+    (done_gen / "manifest.json").write_text(json.dumps(done_manifest), encoding="utf-8")
+    (done_archive / "latest.json").write_text(
+        json.dumps({"generation": "gen-9", "manifest": done_manifest}),
+        encoding="utf-8",
+    )
+
+    # Seed a retired flat model dir to verify config_error fail-closed via API.
+    retired_flat = ws.models_dir / "jaykwok-Qwen3-ASR-1.7B-JA-Anime-Galgame-hf"
+    retired_flat.mkdir(parents=True)
+    (retired_flat / "w.bin").write_bytes(b"q" * 1024)
+
+    async def _scenario() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client:
+            # Validation errors: unknown category (400), empty selection (400), extra field (422).
+            assert (await client.post("/api/storage/clean", json={"categories": ["bogus"]})).status_code == 400
+            assert (await client.post("/api/storage/clean", json={"categories": []})).status_code == 400
+            assert (
+                await client.post("/api/storage/clean", json={"categories": ["temp_and_uv"], "extra": 1})
+            ).status_code == 422
+
+            # Corrupt config file_error disables unused model cleanup while keeping other categories usable.
+            rt.settings._file_error = "invalid json"
+            r_err_sum = await client.get("/api/storage/summary")
+            assert r_err_sum.status_code == 200
+            assert r_err_sum.json()["obsolete_models"] == []
+            assert "配置文件" in r_err_sum.json()["model_cleanup_disabled_reason"]
+            rt.settings._file_error = ""
+
+            # Summary allows cleanup while all remaining jobs are paused and reports has_paused_jobs=True.
+            r_sum = await client.get("/api/storage/summary")
+            assert r_sum.status_code == 200
+            data = r_sum.json()
+            assert data["can_clean"] is True
+            assert data["has_paused_jobs"] is True
+            assert len(data["obsolete_models"]) == 1
+            cats = {c["id"]: c for c in data["categories"]}
+            assert cats["legacy_asr_cache"]["files"] == 2
+            assert cats["outputs"]["files"] == 3  # Only completed_old_job; export_retry_archive is protected!
+
+            # Run real async cleanup across legacy + temp_and_uv + outputs while paused job exists.
+            r_clean = await client.post(
+                "/api/storage/clean",
+                json={"categories": ["legacy_asr_cache", "temp_and_uv", "outputs"]},
+            )
+            assert r_clean.status_code == 200
+            assert r_clean.json()["seq"] == 1
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                st = (await client.get("/api/storage/summary")).json()
+                if not st["cleaning"] and st["last_result"]:
+                    break
+                await asyncio.sleep(0.05)
+            final_sum = (await client.get("/api/storage/summary")).json()
+            assert final_sum["cleaning"] is False
+            assert final_sum["seq"] == 1
+            assert final_sum["last_result"]["seq"] == 1
+            assert final_sum["last_result"]["error"] == ""
+            assert not legacy.exists()
+            assert not (ws.uv_cache_dir / "archive-v0" / "wheel.whl").exists()
+            assert not done_archive.exists()
+            assert (paused_tmp / "audio.wav").is_file()
+            assert (paused_gen_dir / "manifest.json").is_file()
+
+            # Mutual exclusion while _storage_cleaning is active: block submit, resume, updates, and concurrent clean.
+            with rt._queue_cv:
+                rt._storage_cleaning = True
+            try:
+                assert (
+                    await client.post("/api/jobs", json={"video_paths": [str(v_done)], "mode": "ja_only"})
+                ).status_code == 409
+                assert (await client.post("/api/jobs/resume-all")).status_code == 409
+                assert (await client.post("/api/update/start")).status_code == 409
+                assert (await client.post("/api/model-update/start")).status_code == 409
+                assert (
+                    await client.post("/api/storage/clean", json={"categories": ["temp_and_uv"]})
+                ).status_code == 409
+            finally:
+                with rt._queue_cv:
+                    rt._storage_cleaning = False
+                    rt._queue_cv.notify_all()
+
+            # Inflight (queued) job blocks cleanup with HTTP 409.
+            with rt._queue_cv:
+                rt._closed = True
+                rt._queue_cv.notify_all()
+            rt._worker_thread.join(timeout=2.0)
+            rt.store.submit_batch(
+                [NewJobRequest(video_path=v_done, output_dir="", mode="ja_only", target_lang="简体中文", backend="llamacpp")],
+                paused=False,
+            )
+            r_blocked = await client.post("/api/storage/clean", json={"categories": ["temp_and_uv"]})
+            assert r_blocked.status_code == 409
+            assert "暂停" in r_blocked.json()["detail"]
+
+    try:
+        asyncio.run(_scenario())
+    finally:
+        rt.shutdown()

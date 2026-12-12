@@ -329,6 +329,13 @@
         </div>
 
         <div class="toolbar-right">
+          <button class="icon-btn toolbar-icon-btn" id="btn-storage-trigger" type="button" title="存储与清理" aria-label="存储与清理">
+            <svg class="icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+              <ellipse cx="12" cy="5" rx="9" ry="3"></ellipse>
+              <path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"></path>
+              <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"></path>
+            </svg>
+          </button>
           <button class="icon-btn toolbar-icon-btn" id="btn-theme-toggle" type="button" title="切换浅色 / 深色外观" aria-label="切换浅色或深色外观">
             <svg class="icon-sm" id="icon-theme-sun" viewBox="0 0 24 24" aria-hidden="true" hidden>
               <circle cx="12" cy="12" r="4"></circle>
@@ -436,6 +443,84 @@
         <span class="flex-spacer"></span>
         <button class="btn btn-ghost btn-sm" id="btn-update-cancel" type="button" hidden>取消</button>
         <button class="btn btn-primary btn-sm" id="btn-update-start" type="button" hidden>立即升级</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- macOS Sheet-Style Storage & Cleanup Modal -->
+  <div class="modal-backdrop" id="storage-modal" hidden>
+    <div class="modal-dialog modal-dialog-wide" role="dialog" aria-modal="true" aria-labelledby="storage-modal-title">
+      <div class="modal-header">
+        <span class="modal-title" id="storage-modal-title">存储与清理</span>
+        <button class="icon-btn modal-close-btn" id="btn-storage-close" type="button" aria-label="关闭">
+          <svg class="icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body storage-modal-body">
+        <div class="storage-overview" id="storage-overview">
+          <span class="storage-overview-label">已统计占用</span>
+          <span class="storage-cleaning-badge" id="storage-cleaning-badge" hidden>正在清理...</span>
+          <span class="storage-overview-size" id="storage-total-size">--</span>
+        </div>
+
+        <div class="storage-loading" id="storage-loading">正在统计存储占用...</div>
+
+        <div class="storage-content" id="storage-content" hidden>
+          <div class="storage-group">
+            <div class="storage-group-label">推荐清理</div>
+            <div class="storage-list" id="storage-recommended-list"></div>
+          </div>
+
+          <details class="storage-advanced" id="storage-advanced-details">
+            <summary class="storage-advanced-summary">
+              <span>其他可清理内容</span>
+              <span class="storage-advanced-meta" id="storage-advanced-meta"></span>
+            </summary>
+            <div class="storage-advanced-body">
+              <div class="storage-list" id="storage-advanced-list"></div>
+
+              <div class="storage-models-obsolete" id="storage-obsolete-models-wrap" hidden>
+                <div class="storage-subhead">
+                  <span>未使用的模型权重</span>
+                  <span class="storage-subhead-size" id="storage-obsolete-models-size"></span>
+                </div>
+                <div class="storage-inline-hint" id="storage-model-disabled-hint" hidden></div>
+                <div class="storage-list" id="storage-obsolete-models-list"></div>
+              </div>
+            </div>
+          </details>
+
+          <div class="storage-inline-hint storage-inline-warn" id="storage-paused-hint" hidden>
+            当前存在已暂停任务：清理现役识别缓存后，恢复任务将重新执行语音识别阶段。
+          </div>
+
+          <div class="storage-protected-card" id="storage-protected-row">
+            <div class="storage-protected-info">
+              <div class="storage-protected-title">
+                <svg class="icon-xs" viewBox="0 0 24 24" aria-hidden="true">
+                  <rect x="3" y="11" width="18" height="11" rx="2"></rect>
+                  <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+                </svg>
+                <span>生效模型与运行库</span>
+              </div>
+              <div class="storage-row-desc" id="storage-protected-meta">--</div>
+            </div>
+            <button class="btn btn-secondary btn-sm" id="btn-storage-open-models" type="button">打开目录</button>
+          </div>
+
+          <div class="update-blocked-hint" id="storage-blocked-hint" hidden></div>
+          <div class="storage-last-result" id="storage-last-result" hidden></div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary btn-sm" id="btn-storage-refresh" type="button">重新统计</button>
+        <span class="flex-spacer"></span>
+        <button class="btn btn-primary btn-sm" id="btn-storage-clean" type="button" disabled>清理所选</button>
+        <button class="btn btn-ghost btn-sm" id="btn-storage-confirm-cancel" type="button" hidden>取消</button>
+        <button class="btn btn-danger btn-sm" id="btn-storage-confirm-run" type="button" hidden>确认删除（不可恢复）</button>
       </div>
     </div>
   </div>

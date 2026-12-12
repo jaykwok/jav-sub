@@ -372,6 +372,24 @@ class JobStore:
                 is not None
             )
 
+    def has_inflight_jobs(self) -> bool:
+        with self._lock:
+            return (
+                self._conn.execute(
+                    f"SELECT 1 FROM jobs WHERE status IN {_INFLIGHT_SQL} LIMIT 1"
+                ).fetchone()
+                is not None
+            )
+
+    def has_paused_jobs(self) -> bool:
+        with self._lock:
+            return (
+                self._conn.execute(
+                    "SELECT 1 FROM jobs WHERE status = 'paused' LIMIT 1"
+                ).fetchone()
+                is not None
+            )
+
     def failed_job_ids(self) -> set[str]:
         """Return job IDs whose extracted audio under `tmp/jobs/` should be retained on exit."""
         with self._lock:
@@ -379,6 +397,48 @@ class JobStore:
                 "SELECT job_id FROM jobs WHERE status IN ('failed', 'export_failed', 'paused')"
             ).fetchall()
             return {str(r["job_id"]) for r in rows}
+
+    def protected_tmp_job_ids(self) -> set[str]:
+        """Job IDs whose `tmp/jobs/<id>/` must never be removed by storage cleanup."""
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT job_id FROM jobs WHERE status IN {_ACTIVE_SQL}"
+            ).fetchall()
+            return {str(r["job_id"]) for r in rows}
+
+    def failed_tmp_job_ids(self) -> set[str]:
+        """Failed / export_failed job IDs whose `tmp/jobs/<id>/` audio is kept for retry unless user opts to clear."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT job_id FROM jobs WHERE status IN ('failed', 'export_failed')"
+            ).fetchall()
+            return {str(r["job_id"]) for r in rows}
+
+    def protected_output_dir_names(self, outputs_root: Path) -> set[str]:
+        """Top-level `outputs/<name>` dirs referenced by non-terminal or `export_failed` jobs (incl. paused retries)."""
+        root_resolved = Path(outputs_root).resolve()
+        protected: set[str] = set()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT job_id, generation_dir FROM jobs "
+                "WHERE status IN ('queued', 'running', 'cancelling', 'paused', 'export_failed')"
+            ).fetchall()
+        for row in rows:
+            jid = str(row["job_id"] or "").strip()
+            if jid:
+                protected.add(jid)
+            raw_gen = str(row["generation_dir"] or "").strip()
+            if not raw_gen:
+                continue
+            try:
+                gen_path = Path(raw_gen).resolve()
+                if gen_path.is_relative_to(root_resolved):
+                    rel_parts = gen_path.relative_to(root_resolved).parts
+                    if rel_parts:
+                        protected.add(rel_parts[0])
+            except (OSError, ValueError):
+                continue
+        return protected
 
     def submit_and_start(self, req: NewJobRequest) -> dict[str, Any]:
         """Atomically insert a single job directly in `running` state (used by CLI so Web dispatch cannot steal it)."""

@@ -8,12 +8,15 @@ import logging
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -28,6 +31,81 @@ logger = logging.getLogger(__name__)
 _VERSION_RE = re.compile(r'^\s*version\s*=\s*"([^"]+)"', re.M)
 _ATOMIC_REPLACE_RETRIES = 8
 _ATOMIC_REPLACE_BASE_SLEEP_S = 0.025
+
+
+def is_reparse_point(path: Path) -> bool:
+    """Return True for symlinks, Windows junctions, or any reparse point (fail-closed on OSError)."""
+    try:
+        if path.is_symlink():
+            return True
+        is_junction = getattr(os.path, "isjunction", None)
+        if callable(is_junction) and is_junction(path):
+            return True
+        st = os.lstat(path)
+        attrs = getattr(st, "st_file_attributes", 0)
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+        if reparse_flag and (attrs & reparse_flag):
+            return True
+    except OSError:
+        return True
+    return False
+
+
+def _lexical_relative_parts(target: Path, root: Path) -> tuple[str, ...] | None:
+    """Return path components of `target` below `root` without resolving symlinks/junctions."""
+    t_abs = os.path.normpath(os.path.abspath(str(target)))
+    r_abs = os.path.normpath(os.path.abspath(str(root)))
+    t_cmp = os.path.normcase(t_abs)
+    r_cmp = os.path.normcase(r_abs)
+    if t_cmp == r_cmp:
+        return ()
+    prefix = r_cmp if r_cmp.endswith(os.sep) else r_cmp + os.sep
+    if not t_cmp.startswith(prefix):
+        return None
+    rel = t_abs[len(prefix):]
+    if not rel:
+        return ()
+    return Path(rel).parts
+
+
+def has_reparse_point_between(target: Path, *, workspace_root: Path) -> bool:
+    """Check every lexical component from `workspace_root` down to `target` BEFORE resolving."""
+    ws_abs = Path(os.path.normpath(os.path.abspath(str(workspace_root))))
+    parts = _lexical_relative_parts(target, ws_abs)
+    if parts is None:
+        return True
+    cur = ws_abs
+    for part in parts:
+        cur = cur / part
+        if is_reparse_point(cur):
+            return True
+    return False
+
+
+def is_safe_workspace_path(
+    target: Path,
+    *,
+    allowed_root: Path,
+    workspace_root: Path,
+) -> bool:
+    """Verify `target` and all ancestors back to `workspace_root` contain no reparse points and stay within bounds."""
+    ws_abs = Path(os.path.normpath(os.path.abspath(str(workspace_root))))
+    allowed_abs = Path(os.path.normpath(os.path.abspath(str(allowed_root))))
+    target_abs = Path(os.path.normpath(os.path.abspath(str(target))))
+
+    if has_reparse_point_between(allowed_abs, workspace_root=ws_abs):
+        return False
+    if has_reparse_point_between(target_abs, workspace_root=ws_abs):
+        return False
+    if _lexical_relative_parts(target_abs, allowed_abs) is None:
+        return False
+    try:
+        ws_res = ws_abs.resolve()
+        allowed_res = allowed_abs.resolve()
+        target_res = target_abs.resolve()
+    except OSError:
+        return False
+    return target_res.is_relative_to(allowed_res) and target_res.is_relative_to(ws_res)
 
 
 def is_frozen() -> bool:
@@ -53,7 +131,7 @@ def read_app_version(root: Path | None = None) -> str:
             return match.group(1).strip()
     except OSError:
         pass
-    return "1.1.5"
+    return "1.1.6"
 
 
 @dataclass(frozen=True)
@@ -100,6 +178,10 @@ class WorkspacePaths:
         return self.cache_dir / "web"
 
     @property
+    def uv_cache_dir(self) -> Path:
+        return self.cache_dir / "uv"
+
+    @property
     def web_db_path(self) -> Path:
         return self.web_cache_dir / "state.db"
 
@@ -126,6 +208,10 @@ class WorkspacePaths:
     @property
     def updates_tmp_dir(self) -> Path:
         return self.tmp_dir / "updates"
+
+    @property
+    def upgrade_leftovers_dir(self) -> Path:
+        return self.tmp_dir / "upgrade-leftovers"
 
     @property
     def launcher_tmp_dir(self) -> Path:
@@ -287,6 +373,26 @@ class WorkspaceInstanceLock:
             if self._slot_is_alive(entry):
                 peers += 1
         return peers
+
+    @contextmanager
+    def exclusive_maintenance(self, *, timeout_s: float = 1.0) -> Iterator[None]:
+        """Hold `workspace.gate` exclusively across a maintenance operation after checking no peer exists."""
+        self.slots_dir.mkdir(parents=True, exist_ok=True)
+        lock = FileLock(str(self.gate_path), timeout=max(0.1, float(timeout_s)))
+        try:
+            lock.acquire()
+        except Timeout as exc:
+            raise RuntimeError("另一个 jav-sub 窗口正在操作工作区，请先关闭后再试。") from exc
+        try:
+            self._prune_dead_slots()
+            if self.active_peer_count() > 0:
+                raise RuntimeError("检测到其他正在运行的 jav-sub 窗口，请先关闭后再执行存储清理。")
+            yield
+        finally:
+            try:
+                lock.release()
+            except OSError:
+                pass
 
     def release(self, *, preserve_job_ids: set[str] | None = None, sweep_tmp: bool = True) -> None:
         if not self._acquired:

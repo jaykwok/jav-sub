@@ -415,6 +415,98 @@ def inspect_local_asr_pair(
     return AsrModelPairInfo(repo, model_file, mmproj_file, m_loc, p_loc, m_sha, p_sha, revision=inferred_rev)
 
 
+def collect_asr_model_protection(
+    paths: WorkspacePaths,
+    snapshot: ConfigSnapshot,
+) -> dict[str, Any]:
+    """Collect read-only active ASR model paths for storage cleanup protection (fail-closed on corruption)."""
+    manifest_path = paths.models_dir / ASR_MANIFEST_FILENAME
+    if manifest_path.is_file():
+        manifest = read_active_asr_manifest(paths)
+        if manifest is None:
+            return {
+                "ok": False,
+                "reason": "语音模型清单文件已损坏，已暂禁旧模型清理以防误删。",
+                "protected_files": set(),
+                "active_in_managed": False,
+                "active_pair": None,
+            }
+
+    protected_files: set[Path] = set()
+    for key in ("ASR_GGUF_PATH", "ASR_MMPROJ_PATH"):
+        raw = str(snapshot.raw(key, "") or "").strip()
+        if not raw:
+            continue
+        candidate = Path(raw).expanduser()
+        if not candidate.is_absolute():
+            candidate = paths.root / candidate
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            return {
+                "ok": False,
+                "reason": "自定义语音模型路径无法解析，已暂禁旧模型清理。",
+                "protected_files": set(),
+                "active_in_managed": False,
+                "active_pair": None,
+            }
+        if not resolved.is_file():
+            return {
+                "ok": False,
+                "reason": "自定义语音模型文件不存在，已暂禁旧模型清理。",
+                "protected_files": set(),
+                "active_in_managed": False,
+                "active_pair": None,
+            }
+        protected_files.add(candidate)
+        protected_files.add(resolved)
+
+    try:
+        active = inspect_local_asr_pair(paths, snapshot, allow_compute_hash=False)
+    except Exception:
+        return {
+            "ok": False,
+            "reason": "读取当前语音模型状态失败，已暂禁旧模型清理。",
+            "protected_files": set(),
+            "active_in_managed": False,
+            "active_pair": None,
+        }
+
+    if active is None and manifest_path.is_file():
+        return {
+            "ok": False,
+            "reason": "当前语音模型清单指向的文件缺失，已暂禁旧模型清理。",
+            "protected_files": set(),
+            "active_in_managed": False,
+            "active_pair": None,
+        }
+
+    active_in_managed = False
+    if active is not None:
+        managed_root = (paths.models_dir / "asr-managed").resolve()
+        for p in (active.model_path, active.mmproj_path):
+            protected_files.add(p)
+            try:
+                protected_files.add(p.resolve())
+            except OSError:
+                pass
+        try:
+            active_in_managed = (
+                active.model_path.resolve().is_relative_to(managed_root)
+                and active.mmproj_path.resolve().is_relative_to(managed_root)
+            )
+        except OSError:
+            active_in_managed = False
+
+    return {
+        "ok": True,
+        "reason": "",
+        "protected_files": protected_files,
+        "active_in_managed": active_in_managed,
+        "active_pair": active,
+    }
+
+
 def _stream_verified_hf_file(
     snapshot: ConfigSnapshot,
     *,

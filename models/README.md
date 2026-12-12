@@ -6,3 +6,5 @@
 - `jaykwok-MOSS-Transcribe-Diarize-JA-NSFW-GGUF/`：旧版默认 MOSS 权重目录。若已包含完整的一对旧权重，程序升级后会自动识别并继续使用，不会强制重新下载。
 - `hub/` 与 `xet/`：Hugging Face 下载缓存（含本地翻译模型 `Hy-MT3-7B-Q4_K_M.gguf`，约 4.8 GB）。删除后下次执行对应阶段会重新下载。
 - `runtime/llama-cpp/`：受管官方 Windows x64 CUDA `llama.cpp` 运行库（`b12977` 及配套 `cudart` DLL，约 630 MB），由 MOSS 语音识别与本地 `llama-server` 翻译共用。
+
+如需释放旧版官方权重或更新后留下的历史 `asr-managed/` 版本，可在控制台右上角 **存储与清理 → 其他可清理内容 → 未使用的模型权重** 中逐项勾选清理；当前生效的权重、运行库以及用户自行放入的未知模型目录均受保护。

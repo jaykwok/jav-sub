@@ -640,7 +640,82 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                             break
                         await asyncio.sleep(0.1)
                     assert "推荐版本" in str(await _eval("document.getElementById('model-update-active-info').textContent"))
+                    await _eval("document.getElementById('btn-update-close').click()")
+                    await asyncio.sleep(0.15)
 
+                    # Seed legacy ASR cache + uv cache, open Storage modal, verify inline two-step confirm & cleanup.
+                    legacy_dir = ws.asr_cache_dir / "4a4dcc17177d"
+                    legacy_dir.mkdir(parents=True, exist_ok=True)
+                    (legacy_dir / "signature.json").write_text(
+                        '{"schema":"asr_result_cache_v1","stage":"text"}', encoding="utf-8"
+                    )
+                    (legacy_dir / ("e" * 64 + ".json")).write_text(
+                        '{"schema":"asr_result_cache_v1"}', encoding="utf-8"
+                    )
+                    (ws.uv_cache_dir / "archive-v0").mkdir(parents=True, exist_ok=True)
+                    (ws.uv_cache_dir / "archive-v0" / "sample.whl").write_bytes(b"z" * 4096)
+
+                    await _eval("document.getElementById('btn-storage-trigger').click()")
+                    for _ in range(40):
+                        ready = await _eval("!document.getElementById('storage-content').hidden")
+                        if ready:
+                            break
+                        await asyncio.sleep(0.1)
+                    assert await _eval("!document.getElementById('storage-modal').hidden") is True
+                    assert await _eval("document.getElementById('btn-storage-clean').disabled") is False
+
+                    # Verify re-opening modal immediately clears old checkboxes & disables clean while loading (delayed fetch),
+                    # and that a late POST /api/storage/clean response arriving after SSE finished never re-locks the modal.
+                    await _eval("document.getElementById('btn-storage-close').click()")
+                    await _eval(
+                        "window.__origFetch = window.fetch.bind(window);"
+                        "window.fetch = async (url, opts) => {"
+                        "  const res = await window.__origFetch(url, opts);"
+                        "  if (String(url).includes('/api/storage/summary') && !window.__summaryDelayedOnce) {"
+                        "    window.__summaryDelayedOnce = true;"
+                        "    await new Promise((r) => setTimeout(r, 250));"
+                        "  } else if (String(url).includes('/api/storage/clean')) {"
+                        "    await new Promise((r) => setTimeout(r, 350));"
+                        "  }"
+                        "  return res;"
+                        "};"
+                    )
+                    try:
+                        await _eval("document.getElementById('btn-storage-trigger').click()")
+                        # Immediately during loading: old DOM cleared and clean/confirm disabled.
+                        assert await _eval("document.getElementById('btn-storage-clean').disabled") is True
+                        assert await _eval("document.querySelectorAll('input[data-storage-cat]').length") == 0
+                        for _ in range(40):
+                            if await _eval("!document.getElementById('storage-content').hidden"):
+                                break
+                            await asyncio.sleep(0.05)
+                        assert await _eval("document.getElementById('btn-storage-clean').disabled") is False
+
+                        await _eval("document.getElementById('btn-storage-clean').click()")
+                        assert await _eval("!document.getElementById('btn-storage-confirm-run').hidden") is True
+                        await _eval("document.getElementById('btn-storage-confirm-run').click()")
+                        for _ in range(60):
+                            if not legacy_dir.exists() and not (ws.uv_cache_dir / "archive-v0" / "sample.whl").exists():
+                                badge_hidden = await _eval("document.getElementById('storage-cleaning-badge').hidden")
+                                close_ok = await _eval("!document.getElementById('btn-storage-close').disabled")
+                                if badge_hidden and close_ok:
+                                    break
+                            await asyncio.sleep(0.1)
+                        # Wait past the 350ms delayed POST response and verify late cleaning=true did NOT re-lock UI.
+                        await asyncio.sleep(0.45)
+                        assert await _eval("document.getElementById('storage-cleaning-badge').hidden") is True
+                        assert await _eval("document.getElementById('btn-storage-close').disabled") is False
+                    finally:
+                        await _eval("if (window.__origFetch) { window.fetch = window.__origFetch; delete window.__origFetch; }")
+                    assert not legacy_dir.exists()
+                    assert not (ws.uv_cache_dir / "archive-v0" / "sample.whl").exists()
+                    assert "共删除" in str(await _eval("document.getElementById('storage-last-result').textContent"))
+                    await _eval("document.getElementById('btn-storage-close').click()")
+                    await asyncio.sleep(0.15)
+                    assert await _eval("document.getElementById('storage-modal').hidden") is True
+
+                    await _eval("document.getElementById('btn-update-trigger').click()")
+                    await asyncio.sleep(0.2)
                     await _eval("document.getElementById('btn-update-check').click()")
                     for _ in range(40):
                         can_start = await _eval("!document.getElementById('btn-update-start').hidden")

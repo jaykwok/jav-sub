@@ -90,6 +90,13 @@ class AutoUpdateBody(BaseModel):
     enabled: bool
 
 
+class StorageCleanBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    categories: list[str] = Field(default_factory=list)
+    model_item_ids: list[str] = Field(default_factory=list)
+
+
 def _state_headers(epoch: int, revision: int) -> dict[str, str]:
     return {
         "X-Jobs-Epoch": str(epoch),
@@ -145,6 +152,10 @@ def create_app(
         status_map = {
             "UPDATE_IN_PROGRESS": 409,
             "UPDATE_CONFLICT": 409,
+            "MODEL_UPDATE_IN_PROGRESS": 409,
+            "MODEL_UPDATE_BLOCKED": 409,
+            "STORAGE_CLEANUP_IN_PROGRESS": 409,
+            "STORAGE_CLEANUP_BLOCKED": 409,
             "GIT_WORKTREE": 409,
             "API_KEY_MISSING": 400,
             "MODEL_NAME_MISSING": 400,
@@ -531,7 +542,7 @@ def create_app(
 
     @app.post("/api/update/start")
     async def api_update_start() -> dict[str, Any]:
-        return rt().updater.start_upgrade()
+        return rt().start_software_update()
 
     @app.post("/api/update/cancel")
     async def api_update_cancel() -> dict[str, Any]:
@@ -559,7 +570,7 @@ def create_app(
 
     @app.post("/api/model-update/start")
     async def api_model_update_start() -> dict[str, Any]:
-        return rt().model_updater.start_update()
+        return rt().start_model_update()
 
     @app.post("/api/model-update/cancel")
     async def api_model_update_cancel() -> dict[str, Any]:
@@ -568,6 +579,29 @@ def create_app(
     @app.post("/api/model-update/dismiss")
     async def api_model_update_dismiss() -> dict[str, Any]:
         return rt().model_updater.dismiss_current_update()
+
+    # --- Storage Summary & Cleanup Routes ------------------------------------
+
+    @app.get("/api/storage/summary")
+    async def api_storage_summary() -> dict[str, Any]:
+        return await asyncio.to_thread(rt().storage_summary)
+
+    @app.post("/api/storage/clean")
+    async def api_storage_clean(body: StorageCleanBody) -> dict[str, Any]:
+        try:
+            return rt().start_storage_cleanup(body.categories, body.model_item_ids)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/storage/open-models")
+    async def api_storage_open_models() -> dict[str, Any]:
+        models_dir = rt().paths.models_dir
+        models_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            await asyncio.to_thread(reveal_in_folder, models_dir)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        return {"ok": True}
 
     # --- SSE Event Stream ----------------------------------------------------
 
@@ -589,6 +623,7 @@ def create_app(
                     "gpu": r.gpu.status_snapshot(),
                     "update": r.updater.status(),
                     "model_update": r.model_updater.status(refresh=True),
+                    "storage": r.storage_status(),
                 }
                 yield f"data: {json.dumps(init_payload, ensure_ascii=False)}\n\n"
 

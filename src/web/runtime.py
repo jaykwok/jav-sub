@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import shutil
 import threading
+import time
 from typing import Any, Callable
 
 from core.errors import AppError
@@ -21,6 +22,12 @@ from core.hub import (
 from core.model_updater import AsrModelUpdateManager
 from core.paths import WorkspaceInstanceLock, WorkspacePaths, default_paths
 from core.settings import SettingsManager
+from core.storage import (
+    build_storage_protection,
+    clean_storage,
+    scan_storage,
+    validate_cleanup_selection,
+)
 from core.store import ACTIVE_STATUSES, JobStore, NewJobRequest
 from core.updater import UpdateManager
 from pipeline.runner import PipelineRunner
@@ -55,12 +62,16 @@ class WebRuntime:
             event_bus=self.event_bus,
         )
 
-        self._mutation_lock = threading.Lock()
+        self._mutation_lock = threading.RLock()
         self._queue_cv = threading.Condition(self._mutation_lock)
         self._cancel_events: dict[str, threading.Event] = {}
         self._pausing_job_ids: set[str] = set()
         self._active_job_id: str | None = None
         self._resume_after_pause = False
+        self._storage_cleaning = False
+        self._storage_seq = 0
+        self._storage_last_result: dict[str, Any] | None = None
+        self._storage_thread: threading.Thread | None = None
         self.preserved_job_ids: set[str] | None = None
         self._closed = False
         self._shutdown_done = False
@@ -121,6 +132,9 @@ class WebRuntime:
                 ev.set()
             self._queue_cv.notify_all()
         self._worker_thread.join(timeout=4.0)
+        storage_t = self._storage_thread
+        if storage_t is not None and storage_t.is_alive():
+            storage_t.join(timeout=4.0)
         self.runner.shutdown()
         try:
             self.preserved_job_ids = self.store.failed_job_ids()
@@ -143,18 +157,32 @@ class WebRuntime:
         )
 
     def _can_start_update(self) -> tuple[bool, str]:
+        if self._storage_cleaning:
+            return (False, "正在清理存储空间，请等待完成后再更新。")
         if self.store.has_active_jobs():
             return (False, "队列中仍有未结束的任务，请完成或取消后再更新。")
         if self.instance_lock is not None and self.instance_lock.active_peer_count() > 0:
             return (False, "同目录下还有其他正在运行的 jav-sub 窗口，请先关闭后再升级。")
         return (True, "")
 
+    def start_software_update(self) -> dict[str, Any]:
+        with self._queue_cv:
+            if self._storage_cleaning:
+                raise AppError("STORAGE_CLEANUP_IN_PROGRESS", "正在清理存储空间，请等待完成后再更新。")
+            return self.updater.start_upgrade()
+
+    def start_model_update(self) -> dict[str, Any]:
+        with self._queue_cv:
+            if self._storage_cleaning:
+                raise AppError("STORAGE_CLEANUP_IN_PROGRESS", "正在清理存储空间，请等待完成后再更新。")
+            return self.model_updater.start_update()
+
     def _dispatch_loop(self) -> None:
         while True:
             with self._queue_cv:
                 if self._closed:
                     return
-                if self._pausing_job_ids:
+                if self._pausing_job_ids or self._storage_cleaning:
                     self._queue_cv.wait(timeout=0.5)
                     continue
                 try:
@@ -213,6 +241,8 @@ class WebRuntime:
 
     def submit_jobs(self, requests: list[NewJobRequest]) -> tuple[list[str], int]:
         with self._queue_cv:
+            if self._storage_cleaning:
+                raise AppError("STORAGE_CLEANUP_IN_PROGRESS", "正在清理存储空间，请等待完成后再提交任务。")
             if self.updater.is_updating():
                 raise AppError("UPDATE_IN_PROGRESS", "正在下载或准备版本升级，暂时无法提交新任务。")
             if self.model_updater.is_updating():
@@ -241,6 +271,8 @@ class WebRuntime:
     def retry_job(self, job_id: str) -> dict[str, Any]:
         snap = self.settings.current()
         with self._queue_cv:
+            if self._storage_cleaning:
+                raise AppError("STORAGE_CLEANUP_IN_PROGRESS", "正在清理存储空间，请等待完成后再重试任务。")
             if self.updater.is_updating():
                 raise AppError("UPDATE_IN_PROGRESS", "正在下载或准备版本升级，暂时无法重试任务。")
             if self.model_updater.is_updating():
@@ -298,6 +330,12 @@ class WebRuntime:
 
     def resume_all_jobs(self) -> dict[str, Any]:
         with self._queue_cv:
+            if self._storage_cleaning:
+                raise AppError("STORAGE_CLEANUP_IN_PROGRESS", "正在清理存储空间，请等待完成后再恢复任务。")
+            if self.updater.is_updating():
+                raise AppError("UPDATE_IN_PROGRESS", "正在下载或准备版本升级，暂时无法恢复任务。")
+            if self.model_updater.is_updating():
+                raise AppError("MODEL_UPDATE_IN_PROGRESS", "正在更新语音识别模型，请等待完成后再恢复任务。")
             resumed, rev = self.store.resume_all()
             if self._pausing_job_ids:
                 self._resume_after_pause = True
@@ -375,6 +413,135 @@ class WebRuntime:
                 )
             )
         return {"action": "deleted", "epoch": self.store.epoch, "revision": new_rev}
+
+    def storage_status(self) -> dict[str, Any]:
+        with self._mutation_lock:
+            return {
+                "seq": int(self._storage_seq),
+                "cleaning": bool(self._storage_cleaning),
+                "last_result": dict(self._storage_last_result) if self._storage_last_result is not None else None,
+            }
+
+    def _can_start_storage_cleanup_locked(self) -> tuple[bool, str]:
+        if self._storage_cleaning:
+            return (False, "正在清理存储空间，请等待当前清理完成。")
+        if self._active_job_id is not None or self._pausing_job_ids or self.store.has_inflight_jobs():
+            return (False, "队列中仍有运行中或排队中的任务，请等待完成或先点击「全部暂停」后再清理。")
+        if self.updater.is_updating():
+            return (False, "正在执行软件版本更新，请等待完成后再清理。")
+        if self.model_updater.is_updating():
+            return (False, "正在更新语音识别模型，请等待完成后再清理。")
+        peer_lock = self.instance_lock if self.instance_lock is not None else WorkspaceInstanceLock(self.paths)
+        if peer_lock.active_peer_count() > 0:
+            return (False, "同目录下还有其他正在运行的 jav-sub 窗口，请先关闭后再清理。")
+        return (True, "")
+
+    def _build_storage_protection(self, snap: Any) -> Any:
+        return build_storage_protection(
+            self.paths,
+            snap,
+            config_error=self.settings.file_error,
+            protected_tmp_ids=self.store.protected_tmp_job_ids(),
+            failed_tmp_ids=self.store.failed_tmp_job_ids(),
+            protected_output_dirs=self.store.protected_output_dir_names(self.paths.outputs_dir),
+        )
+
+    def storage_summary(self) -> dict[str, Any]:
+        snap = self.settings.current()
+        prot = self._build_storage_protection(snap)
+        summary = scan_storage(self.paths, snap, prot)
+        with self._queue_cv:
+            can_clean, blocked_reason = self._can_start_storage_cleanup_locked()
+            cleaning = bool(self._storage_cleaning)
+            seq = int(self._storage_seq)
+            last_result = dict(self._storage_last_result) if self._storage_last_result is not None else None
+        summary.update(
+            {
+                "seq": seq,
+                "can_clean": can_clean,
+                "blocked_reason": blocked_reason,
+                "has_paused_jobs": self.store.has_paused_jobs(),
+                "cleaning": cleaning,
+                "last_result": last_result,
+            }
+        )
+        return summary
+
+    def start_storage_cleanup(
+        self,
+        categories: list[str],
+        model_item_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        clean_cats, clean_models = validate_cleanup_selection(categories, model_item_ids)
+        with self._queue_cv:
+            ok, reason = self._can_start_storage_cleanup_locked()
+            if not ok:
+                raise AppError("STORAGE_CLEANUP_BLOCKED", reason)
+            self._storage_cleaning = True
+            self._storage_seq += 1
+            cleanup_seq = self._storage_seq
+            worker = threading.Thread(
+                target=self._run_storage_cleanup,
+                args=(clean_cats, clean_models, cleanup_seq),
+                name="storage-cleaner",
+                daemon=True,
+            )
+            self._storage_thread = worker
+            status = self.storage_status()
+        self.event_bus.publish(AppEvent(kind="storage", stage="started", extra={"storage": status}))
+        try:
+            worker.start()
+        except BaseException:
+            with self._queue_cv:
+                self._storage_cleaning = False
+                self._queue_cv.notify_all()
+            raise
+        return status
+
+    def _run_storage_cleanup(self, categories: list[str], model_item_ids: list[str], cleanup_seq: int) -> None:
+        result: dict[str, Any]
+        maint_lock = self.instance_lock if self.instance_lock is not None else WorkspaceInstanceLock(self.paths)
+        try:
+            with maint_lock.exclusive_maintenance(timeout_s=1.0):
+                if "asr_cache" in categories or model_item_ids:
+                    try:
+                        self.runner.asr_worker.shutdown()
+                    except Exception:
+                        logger.debug("Evicting idle ASR worker before storage cleanup failed", exc_info=True)
+                snap = self.settings.current()
+                prot = self._build_storage_protection(snap)
+                result = clean_storage(
+                    self.paths,
+                    snap,
+                    prot,
+                    categories=categories,
+                    model_item_ids=model_item_ids,
+                )
+        except Exception as exc:
+            logger.warning("Storage cleanup failed: %s", exc)
+            result = {
+                "categories": list(categories),
+                "model_item_ids": list(model_item_ids),
+                "freed_bytes": 0,
+                "freed_size_label": "0 B",
+                "deleted_files": 0,
+                "skipped_files": 0,
+                "finished_at": time.time(),
+                "error": str(exc),
+            }
+        finally:
+            result["seq"] = cleanup_seq
+            with self._queue_cv:
+                self._storage_cleaning = False
+                self._storage_last_result = result
+                status = self.storage_status()
+                self._queue_cv.notify_all()
+            self.event_bus.publish(AppEvent(kind="storage", stage="finished", extra={"storage": status}))
+            if model_item_ids and not result.get("error"):
+                try:
+                    self.model_updater.refresh_local_status(allow_compute_hash=False, emit=True)
+                except Exception:
+                    logger.debug("Refresh model status after storage cleanup skipped", exc_info=True)
 
     def clear_finished(self) -> tuple[list[str], int]:
         removed, rev = self.store.clear_finished_jobs()

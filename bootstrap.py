@@ -35,7 +35,7 @@ ROOT = (
     else Path(__file__).resolve().parent
 )
 
-USER_AGENT = "jav-sub/1.1.5"
+USER_AGENT = "jav-sub/1.1.6"
 GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/jaykwok/jav-sub/releases/latest"
 PYPI_UV_JSON_URL = "https://pypi.org/pypi/uv/json"
 PYPI_PROBE_HOST_URL = "https://pypi.org/simple/"
@@ -269,7 +269,7 @@ def read_local_version(base: Path = ROOT) -> str:
             return m.group(1).strip()
     except OSError:
         pass
-    return "1.1.5"
+    return "1.1.6"
 
 
 def parse_semver(raw: str) -> tuple[int, int, int] | None:
@@ -665,6 +665,8 @@ def sync_environment(
 
     print("正在同步 Python 运行环境（约 75 MB，支持断点续传）...", flush=True)
     cmd = [str(uv_exe), "sync", "--frozen", "--no-dev"]
+    if not (base / ".git").exists():
+        cmd.append("--no-cache")
     sync_kw = _child_console_kwargs()
     if stdout_to_stderr and "stderr" in sync_kw:
         sync_kw["stdout"] = sync_kw["stderr"]
