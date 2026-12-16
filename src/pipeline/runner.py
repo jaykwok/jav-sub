@@ -288,6 +288,8 @@ class PipelineRunner:
                 cues, orig_meta = extract_source_cues_from_archive(Path(source_gen_str))
                 if orig_meta.get("video_duration_s") is not None:
                     publish_meta["video_duration_s"] = orig_meta["video_duration_s"]
+                if isinstance(orig_meta.get("asr_degraded_ranges"), list) and orig_meta["asr_degraded_ranges"]:
+                    publish_meta["asr_degraded_ranges"] = orig_meta["asr_degraded_ranges"]
                 publish_meta["source_generation_dir"] = source_gen_str
                 _log(f"已从历史归档读取 {len(cues)} 条日文原文，准备按当前设置重新翻译")
             elif job_kind == "srt":
@@ -386,12 +388,17 @@ class PipelineRunner:
                 )
                 _log(f"音频时长 {wav_dur:.1f}s，规划为 {len(chunk_specs)} 个识别分块（按帧直接读取）")
 
+                asr_degraded_ranges: list[dict[str, Any]] = []
                 raw_segments = self.asr_worker.transcribe_chunks(
                     chunk_specs,
                     snapshot,
                     cancel_event=cancel_event,
                     on_stage=_report_stage,
+                    on_warning=lambda msg: _log(msg, level="warn"),
+                    out_degraded_ranges=asr_degraded_ranges,
                 )
+                if asr_degraded_ranges:
+                    publish_meta["asr_degraded_ranges"] = asr_degraded_ranges
 
                 _report_stage(StageId.PLANNING_CUES.value, 0, 1)
                 filter_vocalisations = snapshot.filter_vocalisations

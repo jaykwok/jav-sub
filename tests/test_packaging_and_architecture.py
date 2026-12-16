@@ -213,3 +213,95 @@ def test_cli_cmd_propagates_nonzero_exit_code_and_bootstrap_doctor_and_gui_failu
             timeout=15,
         )
         assert r_boot.returncode == 2
+
+
+def test_bootstrap_no_window_passthrough_and_detached_console_guard(monkeypatch, tmp_path: Path) -> None:
+    import io
+    import os
+    import subprocess
+    import types
+
+    import launcher
+
+    # 1. `--no-window` uses python.exe (not pythonw.exe), forwards `--no-window`, and never allocates a console.
+    scripts = tmp_path / ".venv" / "Scripts"
+    scripts.mkdir(parents=True)
+    py_exe = scripts / "python.exe"
+    pyw_exe = scripts / "pythonw.exe"
+    py_exe.write_bytes(b"")
+    pyw_exe.write_bytes(b"")
+
+    monkeypatch.setattr(bootstrap, "ROOT", tmp_path)
+    monkeypatch.setattr(bootstrap, "FROZEN", True)
+    monkeypatch.setattr(bootstrap, "environment_is_current", lambda _base: True)
+    monkeypatch.setattr(bootstrap, "_attach_parent_console_if_needed", lambda: False)
+
+    console_allocs: list[bool] = []
+    monkeypatch.setattr(bootstrap, "_ensure_interactive_console", lambda: console_allocs.append(True) or True)
+    monkeypatch.setattr(bootstrap, "_release_allocated_console", lambda: None)
+
+    recorded: list[tuple[list[str], dict[str, object]]] = []
+
+    def _fake_call(cmd, **kw) -> int:
+        recorded.append((list(cmd), dict(kw)))
+        return 0
+
+    monkeypatch.setattr(bootstrap.subprocess, "call", _fake_call)
+    assert bootstrap.main(["--no-window"]) == 0
+    assert console_allocs == []
+    assert len(recorded) == 1
+    cmd0 = recorded[0][0]
+    assert Path(cmd0[0]) == bootstrap.venv_python_exe(tmp_path)
+    assert cmd0[-2:] == [str(tmp_path / "launcher.py"), "--no-window"]
+
+    # Non-zero exit in frozen `--no-window` mode must neither pop up a console nor wait on stdin.
+    monkeypatch.setattr(bootstrap.subprocess, "call", lambda *_a, **_kw: 17)
+    assert bootstrap.main(["--no-window"]) == 17
+    assert console_allocs == []
+
+    # 2. `_child_console_kwargs()` replaces CONOUT$ with DEVNULL when CREATE_NO_WINDOW is set,
+    # while keeping real pipes/files intact and replacing invalid fds with DEVNULL.
+    if os.name == "nt":
+        real_file = (tmp_path / "pipe_sim.log").open("w+", encoding="utf-8")
+        con_file = (tmp_path / "con_sim.log").open("w+", encoding="utf-8")
+        closed_file = (tmp_path / "closed_sim.log").open("w+", encoding="utf-8")
+        bad_fd = closed_file.fileno()
+        closed_file.close()
+
+        class _BadFdStream:
+            def fileno(self) -> int:
+                return bad_fd
+
+        fake_ctypes = types.SimpleNamespace(
+            windll=types.SimpleNamespace(kernel32=types.SimpleNamespace(GetConsoleWindow=lambda: 0))
+        )
+        try:
+            monkeypatch.setattr(bootstrap, "ctypes", fake_ctypes)
+            monkeypatch.setattr(bootstrap, "_CON_STREAMS", [con_file])
+            monkeypatch.setattr(bootstrap.sys, "stdin", _BadFdStream())
+            monkeypatch.setattr(bootstrap.sys, "stdout", con_file)
+            monkeypatch.setattr(bootstrap.sys, "stderr", real_file)
+
+            kw = bootstrap._child_console_kwargs()
+            assert kw["stdin"] == subprocess.DEVNULL
+            assert kw["stdout"] == subprocess.DEVNULL
+            assert kw["stderr"] is real_file
+            assert kw.get("creationflags") == getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+            # When a real console window exists, CONOUT$ is forwarded normally without CREATE_NO_WINDOW.
+            fake_ctypes_visible = types.SimpleNamespace(
+                windll=types.SimpleNamespace(kernel32=types.SimpleNamespace(GetConsoleWindow=lambda: 12345))
+            )
+            monkeypatch.setattr(bootstrap, "ctypes", fake_ctypes_visible)
+            kw_vis = bootstrap._child_console_kwargs()
+            assert kw_vis["stdout"] is con_file
+            assert "creationflags" not in kw_vis
+
+            # 3. launcher._stream_is_usable() distinguishes usable streams vs closed/missing fds.
+            assert launcher._stream_is_usable(None) is False
+            assert launcher._stream_is_usable(_BadFdStream()) is False
+            assert launcher._stream_is_usable(real_file) is True
+            assert launcher._stream_is_usable(io.StringIO()) is True
+        finally:
+            real_file.close()
+            con_file.close()

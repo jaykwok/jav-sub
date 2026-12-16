@@ -125,12 +125,28 @@ def _hide_console_window_if_requested(keep_console: bool) -> None:
         pass
 
 
+def _stream_is_usable(stream: object | None) -> bool:
+    if stream is None:
+        return False
+    try:
+        fd = stream.fileno()  # type: ignore[attr-defined]
+    except Exception:
+        return True
+    if fd < 0:
+        return False
+    try:
+        os.fstat(fd)
+    except OSError:
+        return False
+    return True
+
+
 def _configure_utf8_stdio() -> None:
     os.environ.setdefault("PYTHONIOENCODING", "utf-8")
     os.environ.setdefault("PYTHONUTF8", "1")
-    if sys.stdout is None:
+    if not _stream_is_usable(sys.stdout):
         sys.stdout = open(os.devnull, "w", encoding="utf-8", errors="replace")
-    if sys.stderr is None:
+    if not _stream_is_usable(sys.stderr):
         sys.stderr = open(os.devnull, "w", encoding="utf-8", errors="replace")
     for stream in (sys.stdout, sys.stderr):
         reconf = getattr(stream, "reconfigure", None)
@@ -200,10 +216,16 @@ def main(argv: list[str] | None = None) -> int:
         time.sleep(0.05)
     if not server.started:
         instance_lock.release()
-        print("启动本地控制台服务失败，请查看 logs/ 日志。", file=sys.stderr)
+        try:
+            print("启动本地控制台服务失败，请查看 logs/ 日志。", file=sys.stderr, flush=True)
+        except OSError:
+            pass
         return 1
 
-    print(f"jav-sub 已启动: {url}", flush=True)
+    try:
+        print(f"jav-sub 已启动: {url}", flush=True)
+    except OSError:
+        logging.getLogger(__name__).debug("Stdout unavailable while printing startup URL: %s", url)
 
     window_ref: list[object] = []
 

@@ -225,6 +225,8 @@ class AsrWorkerManager:
         *,
         cancel_event: threading.Event | None = None,
         on_stage: Callable[[str, int, int], None] | None = None,
+        on_warning: Callable[[str], None] | None = None,
+        out_degraded_ranges: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
         """Transcribe audio chunks on CUDA with content-addressed caching."""
         if not chunks:
@@ -240,6 +242,8 @@ class AsrWorkerManager:
                 cache,
                 cancel_event=cancel_event,
                 on_stage=on_stage,
+                on_warning=on_warning,
+                out_degraded_ranges=out_degraded_ranges,
             )
 
     def _transcribe_chunks_with_cache(
@@ -250,6 +254,8 @@ class AsrWorkerManager:
         *,
         cancel_event: threading.Event | None = None,
         on_stage: Callable[[str, int, int], None] | None = None,
+        on_warning: Callable[[str], None] | None = None,
+        out_degraded_ranges: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
         # Inspect local active model identity strictly offline before touching CUDA or Hub.
         local_pair = inspect_local_asr_pair(self.paths, snapshot, allow_compute_hash=True)
@@ -524,14 +530,8 @@ class AsrWorkerManager:
                         cancel_event=cancel_event,
                     )
                     if resp.get("ok"):
-                        if not (resp.get("segments") or []) and (
-                            resp.get("truncated_at_cap") or resp.get("loop_detected")
-                        ):
-                            err_msg = "解码持续截断或重复循环且未产出有效字幕"
-                        else:
-                            return (resp, "")
-                    else:
-                        err_msg = str(resp.get("error") or "未知转写异常")
+                        return (resp, "")
+                    err_msg = str(resp.get("error") or "未知转写异常")
                     if resp.get("fatal_cuda") or is_fatal_cuda_error(RuntimeError(err_msg)):
                         raise FatalCudaError(err_msg)
                     if resp.get("timeout"):
@@ -546,6 +546,19 @@ class AsrWorkerManager:
                     if attempt + 1 < attempts:
                         logger.warning("%s failed on attempt %d, retrying: %s", label, attempt + 1, err_msg)
                 return (None, err_msg)
+
+            def _emit_warning(msg: str) -> None:
+                logger.warning("%s", msg)
+                if on_warning is not None:
+                    on_warning(msg)
+
+            total_audio_duration_s = sum(max(0.0, float(c.duration_s)) for c in chunks)
+            max_allowed_empty_s = min(
+                _DEGRADED_EMPTY_MAX_SECONDS,
+                total_audio_duration_s * _DEGRADED_EMPTY_MAX_RATIO,
+            )
+            global_degraded_ranges: list[dict[str, Any]] = []
+            degraded_empty_duration_s = 0.0
 
             try:
                 for ch in uncached:
@@ -568,22 +581,101 @@ class AsrWorkerManager:
                         raise AppError(
                             "ASR_CHUNK_FAILED",
                             f"语音分块 #{ch.index + 1}（{ch.start_s:.1f}s–{ch.end_s:.1f}s）重试后仍转写失败：{err_msg}。"
-                            "其余已完成分块已缓存，点击重试将自动复用。",
+                            "其余已完成分块已缓存，排查异常后可点击重试复用。",
                         )
 
                     segs = list(resp.get("segments") or [])
                     raw_text = str(resp.get("raw_text") or "")
-                    if resp.get("bisected"):
+                    trunc_flag = bool(resp.get("truncated_at_cap"))
+                    loop_flag = bool(resp.get("loop_detected"))
+                    used_enhanced_retry = bool(resp.get("used_enhanced_retry", False))
+
+                    chunk_degraded_global: list[dict[str, Any]] = []
+                    raw_ranges = resp.get("degraded_ranges")
+                    if isinstance(raw_ranges, list):
+                        for rng in raw_ranges:
+                            if not isinstance(rng, dict):
+                                continue
+                            rs = round(
+                                max(ch.start_s, min(ch.end_s, ch.start_s + float(rng.get("start", 0.0)))),
+                                4,
+                            )
+                            re_ = round(
+                                max(rs, min(ch.end_s, ch.start_s + float(rng.get("end", ch.duration_s)))),
+                                4,
+                            )
+                            reason = str(
+                                rng.get("reason") or ("loop_detected" if loop_flag else "truncated_at_cap")
+                            )
+                            if reason not in ("loop_detected", "truncated_at_cap"):
+                                reason = "loop_detected" if loop_flag else "truncated_at_cap"
+                            chunk_degraded_global.append(
+                                {
+                                    "start": rs,
+                                    "end": re_,
+                                    "reason": reason,
+                                    "empty": bool(rng.get("empty", len(segs) == 0)),
+                                }
+                            )
+                    elif trunc_flag or loop_flag:
+                        chunk_degraded_global.append(
+                            {
+                                "start": round(ch.start_s, 4),
+                                "end": round(ch.end_s, 4),
+                                "reason": "loop_detected" if loop_flag else "truncated_at_cap",
+                                "empty": len(segs) == 0,
+                            }
+                        )
+
+                    chunk_empty_ranges = [r for r in chunk_degraded_global if r["empty"]]
+                    chunk_empty_dur = sum(
+                        max(0.0, float(r["end"]) - float(r["start"])) for r in chunk_empty_ranges
+                    )
+                    degraded_empty_duration_s += chunk_empty_dur
+                    global_degraded_ranges.extend(chunk_degraded_global)
+
+                    if chunk_empty_ranges and degraded_empty_duration_s > max_allowed_empty_s + 1e-6:
+                        span_desc = "、".join(
+                            f"{_format_hms(r['start'])}–{_format_hms(r['end'])}"
+                            for r in chunk_empty_ranges
+                        )
+                        raise AppError(
+                            "ASR_CHUNK_FAILED",
+                            f"语音识别在 {span_desc} 持续截断或重复循环且未产出有效字幕，"
+                            f"累计异常空段 {degraded_empty_duration_s:.1f}s 已超过安全降级上限"
+                            "（全片 5% 且不超过 60s）。该异常分块未写入缓存，请检查音频或重试。",
+                        )
+
+                    if resp.get("bisected") and not chunk_degraded_global:
                         logger.warning(
                             "ASR chunk %s (%.1fs) hit loop/cap and was recovered via automatic sub-chunk bisection (%d segments).",
                             ch.index,
                             ch.duration_s,
                             len(segs),
                         )
+
+                    if chunk_empty_ranges:
+                        span_desc = "、".join(
+                            f"{_format_hms(r['start'])}–{_format_hms(r['end'])}"
+                            for r in chunk_empty_ranges
+                        )
+                        _emit_warning(
+                            f"语音识别存在未恢复区间：{span_desc} 经细分与重试后仍未能正常解码，"
+                            "已跳过该区间并继续处理（未写入缓存），其余字幕正常保留，建议检查对应时间段。"
+                        )
+                    elif chunk_degraded_global:
+                        span_desc = "、".join(
+                            f"{_format_hms(r['start'])}–{_format_hms(r['end'])}"
+                            for r in chunk_degraded_global
+                        )
+                        _emit_warning(
+                            f"语音识别区间 {span_desc} 存在局部截断或循环，已保留有效片段（未写入缓存），建议复核该段字幕。"
+                        )
+
                     by_index[ch.index] = segs
-                    if resp.get("truncated_at_cap") or resp.get("loop_detected"):
+                    if trunc_flag or loop_flag or chunk_degraded_global or used_enhanced_retry:
                         logger.warning(
-                            "ASR chunk %s (%.1fs) ended with truncation/loop flag; skipping cache write (%d segments).",
+                            "ASR chunk %s (%.1fs) ended with degraded/enhanced flag; skipping cache write (%d segments).",
                             ch.index,
                             ch.duration_s,
                             len(segs),
@@ -600,6 +692,18 @@ class AsrWorkerManager:
                     done_count += 1
                     if on_stage is not None:
                         on_stage("asr_transcribing", done_count, total)
+
+                has_empty_degraded = any(r["empty"] for r in global_degraded_ranges)
+                has_any_valid_segment = any(
+                    str(seg.get("text") or "").strip()
+                    for seg_list in by_index.values()
+                    for seg in seg_list
+                )
+                if has_empty_degraded and not has_any_valid_segment:
+                    raise AppError(
+                        "ASR_CHUNK_FAILED",
+                        "语音识别存在未恢复的解码循环或截断区间，且全片未产出任何有效字幕，任务已中止。该异常分块未写入缓存，请检查音频内容。",
+                    )
 
                 global_map = _to_global_map()
                 if not seams:
@@ -624,7 +728,12 @@ class AsrWorkerManager:
                         start_frame=item.get("start_frame"),
                         end_frame=item.get("end_frame"),
                     )
-                    if resp is None or resp.get("truncated_at_cap") or resp.get("loop_detected"):
+                    if (
+                        resp is None
+                        or resp.get("truncated_at_cap")
+                        or resp.get("loop_detected")
+                        or resp.get("degraded_ranges")
+                    ):
                         logger.warning(
                             "Skipping failed seam repair %s->%s: %s",
                             item["left"].index,
@@ -634,17 +743,22 @@ class AsrWorkerManager:
                         continue
                     seam_segs = list(resp.get("segments") or [])
                     item["cached_segs"] = seam_segs
-                    cache.put(
-                        sig,
-                        str(item["pcm_sha256"]),
-                        seam_segs,
-                        raw_text=str(resp.get("raw_text") or ""),
-                        duration_s=seam_dur,
-                    )
+                    if not resp.get("used_enhanced_retry"):
+                        cache.put(
+                            sig,
+                            str(item["pcm_sha256"]),
+                            seam_segs,
+                            raw_text=str(resp.get("raw_text") or ""),
+                            duration_s=seam_dur,
+                        )
             finally:
                 _cleanup_seam_wavs(seams)
                 max_idle = float(snapshot.get("ASR_STAGE_WORKER_MAX_IDLE_S", 300.0))
                 self._schedule_idle_shutdown(max_idle)
+
+        if out_degraded_ranges is not None and global_degraded_ranges:
+            global_degraded_ranges.sort(key=lambda item: (item["start"], item["end"]))
+            out_degraded_ranges.extend(global_degraded_ranges)
 
         _apply_seam_repairs(global_map, seams)
         return self._flatten_global_segments(chunks, global_map)
@@ -780,9 +894,20 @@ def reconcile_seam_segments(
     return (new_left, new_right, True)
 
 
-_BISECT_MIN_DURATION_S = 35.0
+_BISECT_MIN_DURATION_S = 20.0
 _BISECT_MAX_DEPTH = 3
 _BISECT_SAMPLE_RATE = 16000
+_LEAF_RETRY_MIN_REPETITION_PENALTY = 1.25
+_LEAF_RETRY_MIN_RECENT_REPEAT_PENALTY = 1.00
+_DEGRADED_EMPTY_MAX_RATIO = 0.05
+_DEGRADED_EMPTY_MAX_SECONDS = 60.0
+
+
+def _format_hms(seconds: float) -> str:
+    total = max(0, int(round(float(seconds))))
+    hours, rem = divmod(total, 3600)
+    mins, secs = divmod(rem, 60)
+    return f"{hours:02d}:{mins:02d}:{secs:02d}"
 
 
 def _pick_low_energy_split_index(audio: Any, *, sr: int = _BISECT_SAMPLE_RATE) -> int:
@@ -947,6 +1072,19 @@ def transcribe_audio_with_bisect(
                 }
             )
         merged.sort(key=lambda item: (item["start"], item["end"]))
+        merged_degraded: list[dict[str, Any]] = [dict(r) for r in left_res.get("degraded_ranges") or ()]
+        for rng in right_res.get("degraded_ranges") or ():
+            s = round(max(0.0, min(duration_s, split_offset + float(rng["start"]))), 4)
+            e = round(max(s, min(duration_s, split_offset + float(rng["end"]))), 4)
+            merged_degraded.append(
+                {
+                    "start": s,
+                    "end": e,
+                    "reason": str(rng["reason"]),
+                    "empty": bool(rng.get("empty", False)),
+                }
+            )
+        merged_degraded.sort(key=lambda item: (item["start"], item["end"]))
         return {
             "raw_text": "\n".join(p for p in (left_res["raw_text"], right_res["raw_text"]) if p),
             "segments": merged,
@@ -954,16 +1092,64 @@ def transcribe_audio_with_bisect(
             "loop_detected": bool(left_res["loop_detected"] or right_res["loop_detected"]),
             "generated_tokens": int(left_res["generated_tokens"]) + int(right_res["generated_tokens"]),
             "bisected": True,
+            "degraded_ranges": merged_degraded,
+            "used_enhanced_retry": bool(
+                left_res.get("used_enhanced_retry") or right_res.get("used_enhanced_retry")
+            ),
         }
 
     segments = _extract_segments_from_decode(out, duration_s, loop_detected=loop_hit)
+    trunc_hit = bool(out.truncated_at_cap)
+    raw_text = out.text
+    gen_tokens = int(out.generated_tokens)
+    used_enhanced_retry = False
+
+    # Retry ONLY empty looping leaves with tightened penalties (skip if caller already set >= enhanced values).
+    if loop_hit and not segments:
+        enh_rep = max(float(repetition_penalty), _LEAF_RETRY_MIN_REPETITION_PENALTY)
+        enh_rec = max(float(recent_repeat_penalty), _LEAF_RETRY_MIN_RECENT_REPEAT_PENALTY)
+        if enh_rep > float(repetition_penalty) or enh_rec > float(recent_repeat_penalty):
+            used_enhanced_retry = True
+            retry_out = engine.transcribe(
+                audio,
+                prompt,
+                max_new_tokens=int(max_new_tokens),
+                repetition_penalty=enh_rep,
+                recent_repeat_window=int(recent_repeat_window),
+                recent_repeat_min_count=int(recent_repeat_min_count),
+                recent_repeat_penalty=enh_rec,
+            )
+            retry_loop = bool(getattr(retry_out, "loop_detected", False)) or detect_moss_repetition_loop(
+                retry_out.text
+            )
+            retry_trunc = bool(retry_out.truncated_at_cap)
+            retry_segs = _extract_segments_from_decode(retry_out, duration_s, loop_detected=retry_loop)
+            gen_tokens += int(retry_out.generated_tokens)
+            raw_text = retry_out.text
+            segments = retry_segs
+            loop_hit = retry_loop
+            trunc_hit = retry_trunc
+
+    degraded_ranges: list[dict[str, Any]] = []
+    if loop_hit or trunc_hit:
+        degraded_ranges.append(
+            {
+                "start": 0.0,
+                "end": round(max(0.0, float(duration_s)), 4),
+                "reason": "loop_detected" if loop_hit else "truncated_at_cap",
+                "empty": len(segments) == 0,
+            }
+        )
+
     return {
-        "raw_text": out.text,
+        "raw_text": raw_text,
         "segments": segments,
-        "truncated_at_cap": bool(out.truncated_at_cap),
+        "truncated_at_cap": trunc_hit,
         "loop_detected": loop_hit,
-        "generated_tokens": int(out.generated_tokens),
+        "generated_tokens": gen_tokens,
         "bisected": False,
+        "degraded_ranges": degraded_ranges,
+        "used_enhanced_retry": used_enhanced_retry,
     }
 
 
@@ -1036,6 +1222,8 @@ def run_worker_stdio_loop() -> int:
                                 "loop_detected": res["loop_detected"],
                                 "generated_tokens": res["generated_tokens"],
                                 "bisected": res["bisected"],
+                                "degraded_ranges": res["degraded_ranges"],
+                                "used_enhanced_retry": res["used_enhanced_retry"],
                             },
                             ensure_ascii=False,
                         )

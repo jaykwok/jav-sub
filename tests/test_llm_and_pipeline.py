@@ -261,8 +261,14 @@ def test_pipeline_runner_end_to_end_and_failed_audio_retention(
 
 
 def test_headless_cli_config_and_doctor_json(
-    capsys: pytest.CaptureFixture[str], tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
+    import io
+    import sys
+
+    from core.events import AppEvent
+    from pipeline.runner import JobRunResult, PipelineRunner
+
     ws = WorkspacePaths(tmp_path / "cli_ws")
     rc_set = run_cli(["config", "set", "TARGET_LANG=繁體中文", "--json"], paths=ws)
     assert rc_set == 0
@@ -272,6 +278,40 @@ def test_headless_cli_config_and_doctor_json(
     run_cli(["doctor", "--json"], paths=ws)
     doc = json.loads(capsys.readouterr().out)
     assert "ffmpeg" in doc and "cuda" in doc and "models" in doc
+
+    # Verify `run --json` flushes stdout on every streamed JSONL event (no `write() or flush()` short-circuit).
+    sample_vid = tmp_path / "sample-flush.mp4"
+    sample_vid.write_bytes(b"fake")
+
+    class _TrackingStdout(io.StringIO):
+        def __init__(self) -> None:
+            super().__init__()
+            self.flush_count = 0
+
+        def flush(self) -> None:
+            self.flush_count += 1
+            super().flush()
+
+    def _fake_exec(self: PipelineRunner, job_id: str, **_kw: Any) -> JobRunResult:
+        self.event_bus.publish(AppEvent(kind="log", job_id=job_id, message="progress 1"))
+        self.event_bus.publish(AppEvent(kind="job", job_id=job_id, stage="done", percent=100.0))
+        return JobRunResult(
+            job_id=job_id,
+            run_id="r1",
+            status="done",
+            srt_path=str(tmp_path / "sample-flush.srt"),
+            cue_count=1,
+            duration_s=0.1,
+        )
+
+    tracker = _TrackingStdout()
+    monkeypatch.setattr(PipelineRunner, "execute_job", _fake_exec)
+    monkeypatch.setattr(sys, "stdout", tracker)
+    rc_run = run_cli(["run", str(sample_vid), "--mode", "ja_only", "--json"], paths=ws)
+    assert rc_run == 0
+    lines = [json.loads(ln) for ln in tracker.getvalue().splitlines() if ln.strip()]
+    assert [ev["kind"] for ev in lines] == ["log", "job", "summary"]
+    assert tracker.flush_count >= 3
 
 
 def test_local_translator_adapts_sampling_and_budget_on_single_cue_truncation(
@@ -616,18 +656,392 @@ def test_asr_worker_rejects_truncated_empty_chunk_and_skips_degraded_cache(
         mgr.transcribe_chunks([c_silent, c_trunc], snap)
     assert exc_info.value.code == "ASR_CHUNK_FAILED"
     assert calls[str(wav_silent)] == 1
-    assert calls[str(wav_trunc)] == 2
+    assert calls[str(wav_trunc)] == 1
 
-    # Clean silence stays cached (no second RPC), while the truncated empty chunk is re-attempted.
+    # Clean silence stays cached (no second RPC), while the truncated empty chunk is not cached and runs again.
     with pytest.raises(AppError):
         mgr.transcribe_chunks([c_silent, c_trunc], snap)
     assert calls[str(wav_silent)] == 1
-    assert calls[str(wav_trunc)] == 4
+    assert calls[str(wav_trunc)] == 2
 
     # Degraded non-empty output returns segments once without persisting to cache.
     assert len(mgr.transcribe_chunks([c_partial], snap)) == 1
     assert len(mgr.transcribe_chunks([c_partial], snap)) == 1
     assert calls[str(wav_partial)] == 2
+
+
+def test_asr_worker_bounded_degradation_limits_cuda_fatal_seam_and_retranslate_inheritance(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from types import SimpleNamespace
+
+    from asr import worker as worker_mod
+    from asr.chunking import AudioChunkSpec
+    from core.errors import AppError, FatalCudaError, classify_job_error
+    from pipeline.publisher import load_verified_bilingual_archive
+
+    ws = WorkspacePaths(tmp_path / "asr_deg_ws")
+    ws.ensure_runtime_dirs()
+    snap = SettingsManager(ws).current()
+    wav_base = tmp_path / "base.wav"
+    wav_base.write_bytes(b"RIFF")
+    pair = SimpleNamespace(model_path=wav_base, mmproj_path=wav_base, model_sha256="msha", mmproj_sha256="psha")
+
+    def _make_mgr() -> worker_mod.AsrWorkerManager:
+        mgr = worker_mod.AsrWorkerManager(ws, gpu=translator_mod.GpuCoordinator())
+        monkeypatch.setattr(worker_mod, "require_cuda_gpu", lambda **_kw: None)
+        monkeypatch.setattr(worker_mod, "ensure_llama_runtime", lambda *_a, **_kw: tmp_path)
+        monkeypatch.setattr(worker_mod, "inspect_local_asr_pair", lambda *_a, **_kw: pair)
+        monkeypatch.setattr(worker_mod, "ensure_asr_model_pair", lambda *_a, **_kw: pair)
+        monkeypatch.setattr(mgr, "_ensure_worker_loaded", lambda *_a, **_kw: object())
+        monkeypatch.setattr(mgr, "_schedule_idle_shutdown", lambda *_a, **_kw: None)
+        return mgr
+
+    # 1. Issue #13 scenario: 44s empty looping chunk #1 + 19 normal chunks (total 3011.5s, 1.46% <= 5% and <= 60s).
+    # Degrades with clear warning, preserves 19 chunks, skips caching chunk #1, caches remaining 19.
+    mgr1 = _make_mgr()
+    chunks_20: list[AudioChunkSpec] = [
+        AudioChunkSpec(index=0, start_s=0.0, end_s=44.0, duration_s=44.0, wav_path=wav_base, pcm_sha256="ch_bad_0")
+    ]
+    t_cur = 44.0
+    for idx in range(1, 20):
+        dur = 156.18 if idx < 19 else 3011.5 - t_cur
+        chunks_20.append(
+            AudioChunkSpec(
+                index=idx,
+                start_s=round(t_cur, 2),
+                end_s=round(t_cur + dur, 2),
+                duration_s=round(dur, 2),
+                wav_path=wav_base,
+                pcm_sha256=f"ch_ok_{idx}",
+            )
+        )
+        t_cur += dur
+
+    rpc_counts = {"bad": 0, "ok": 0}
+
+    def _send_issue13(_proc: Any, payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        if abs(float(payload["duration_s"]) - 44.0) < 0.2:
+            rpc_counts["bad"] += 1
+            return {
+                "ok": True,
+                "segments": [],
+                "truncated_at_cap": False,
+                "loop_detected": True,
+                "degraded_ranges": [{"start": 0.0, "end": 44.0, "reason": "loop_detected", "empty": True}],
+                "used_enhanced_retry": True,
+            }
+        rpc_counts["ok"] += 1
+        return {
+            "ok": True,
+            "segments": [{"start": 1.0, "end": 3.0, "text": "正常台詞。", "speaker": "S01"}],
+            "truncated_at_cap": False,
+            "loop_detected": False,
+            "degraded_ranges": [],
+            "used_enhanced_retry": False,
+        }
+
+    monkeypatch.setattr(mgr1, "_send_command", _send_issue13)
+    warns: list[str] = []
+    degraded_out: list[dict[str, Any]] = []
+    segs_20 = mgr1.transcribe_chunks(
+        chunks_20,
+        snap,
+        on_warning=warns.append,
+        out_degraded_ranges=degraded_out,
+    )
+    assert len(segs_20) == 19
+    assert rpc_counts == {"bad": 1, "ok": 19}
+    assert any("00:00:00–00:00:44" in w for w in warns)
+    assert degraded_out == [{"start": 0.0, "end": 44.0, "reason": "loop_detected", "empty": True}]
+
+    # Re-running hits cache for all 19 good chunks (0 RPCs) and only retries uncached chunk #1.
+    segs_20_again = mgr1.transcribe_chunks(chunks_20, snap)
+    assert len(segs_20_again) == 19
+    assert rpc_counts == {"bad": 2, "ok": 19}
+
+    # 2. Enhanced-retry clean recovery succeeds without degraded flag, and does NOT write to normal-params cache.
+    enh_calls = 0
+
+    def _send_enh(_proc: Any, _payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        nonlocal enh_calls
+        enh_calls += 1
+        return {
+            "ok": True,
+            "segments": [{"start": 1.0, "end": 3.0, "text": "強化回復。", "speaker": "S01"}],
+            "truncated_at_cap": False,
+            "loop_detected": False,
+            "degraded_ranges": [],
+            "used_enhanced_retry": True,
+        }
+
+    monkeypatch.setattr(mgr1, "_send_command", _send_enh)
+    c_enh = AudioChunkSpec(index=0, start_s=0.0, end_s=44.0, duration_s=44.0, wav_path=wav_base, pcm_sha256="enh_only")
+    enh_deg: list[dict[str, Any]] = []
+    assert len(mgr1.transcribe_chunks([c_enh], snap, out_degraded_ranges=enh_deg)) == 1
+    assert enh_deg == []
+    assert len(mgr1.transcribe_chunks([c_enh], snap)) == 1
+    assert enh_calls == 2  # Not cached under normal signature.
+
+    # 3. Normal pure silent video (no loop/cap) succeeds and writes empty cache normally.
+    sil_calls = 0
+
+    def _send_silent(_proc: Any, _payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        nonlocal sil_calls
+        sil_calls += 1
+        return {
+            "ok": True,
+            "segments": [],
+            "truncated_at_cap": False,
+            "loop_detected": False,
+            "degraded_ranges": [],
+            "used_enhanced_retry": False,
+        }
+
+    monkeypatch.setattr(mgr1, "_send_command", _send_silent)
+    c_sil = AudioChunkSpec(index=0, start_s=0.0, end_s=60.0, duration_s=60.0, wav_path=wav_base, pcm_sha256="pure_sil")
+    assert mgr1.transcribe_chunks([c_sil], snap) == []
+    assert mgr1.transcribe_chunks([c_sil], snap) == []
+    assert sil_calls == 1
+
+    # 4. Empty degraded duration > 5% (10s / 120s = 8.3%) -> raises ASR_CHUNK_FAILED.
+    def _send_over_ratio(_proc: Any, payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        if abs(float(payload["duration_s"]) - 10.0) < 0.2:
+            return {
+                "ok": True,
+                "segments": [],
+                "loop_detected": True,
+                "truncated_at_cap": False,
+                "degraded_ranges": [{"start": 0.0, "end": 10.0, "reason": "loop_detected", "empty": True}],
+                "used_enhanced_retry": True,
+            }
+        return {"ok": True, "segments": [{"start": 1.0, "end": 2.0, "text": "台詞", "speaker": "S01"}]}
+
+    monkeypatch.setattr(mgr1, "_send_command", _send_over_ratio)
+    with pytest.raises(AppError) as e_ratio:
+        mgr1.transcribe_chunks(
+            [
+                AudioChunkSpec(index=0, start_s=0.0, end_s=10.0, duration_s=10.0, wav_path=wav_base, pcm_sha256="r0"),
+                AudioChunkSpec(index=1, start_s=10.0, end_s=120.0, duration_s=110.0, wav_path=wav_base, pcm_sha256="r1"),
+            ],
+            snap,
+        )
+    assert e_ratio.value.code == "ASR_CHUNK_FAILED"
+
+    # 5. Empty degraded duration > 60s (65s / 3600s = 1.8% <= 5% but > 60s) -> raises ASR_CHUNK_FAILED.
+    def _send_over_60(_proc: Any, payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        if abs(float(payload["duration_s"]) - 65.0) < 0.2:
+            return {
+                "ok": True,
+                "segments": [],
+                "loop_detected": True,
+                "truncated_at_cap": False,
+                "degraded_ranges": [{"start": 0.0, "end": 65.0, "reason": "loop_detected", "empty": True}],
+                "used_enhanced_retry": True,
+            }
+        return {"ok": True, "segments": [{"start": 1.0, "end": 2.0, "text": "台詞", "speaker": "S01"}]}
+
+    monkeypatch.setattr(mgr1, "_send_command", _send_over_60)
+    with pytest.raises(AppError) as e_cap:
+        mgr1.transcribe_chunks(
+            [
+                AudioChunkSpec(index=0, start_s=0.0, end_s=65.0, duration_s=65.0, wav_path=wav_base, pcm_sha256="c65"),
+                AudioChunkSpec(index=1, start_s=65.0, end_s=3600.0, duration_s=3535.0, wav_path=wav_base, pcm_sha256="c3535"),
+            ],
+            snap,
+        )
+    assert e_cap.value.code == "ASR_CHUNK_FAILED"
+
+    # 6. Empty degraded range within 5%/60s, but entire video has 0 valid segments -> raises ASR_CHUNK_FAILED.
+    def _send_all_empty_with_deg(_proc: Any, payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        if abs(float(payload["duration_s"]) - 10.0) < 0.2:
+            return {
+                "ok": True,
+                "segments": [],
+                "loop_detected": True,
+                "truncated_at_cap": False,
+                "degraded_ranges": [{"start": 0.0, "end": 10.0, "reason": "loop_detected", "empty": True}],
+                "used_enhanced_retry": True,
+            }
+        return {"ok": True, "segments": [], "loop_detected": False, "truncated_at_cap": False}
+
+    monkeypatch.setattr(mgr1, "_send_command", _send_all_empty_with_deg)
+    with pytest.raises(AppError) as e_zero:
+        mgr1.transcribe_chunks(
+            [
+                AudioChunkSpec(index=0, start_s=0.0, end_s=10.0, duration_s=10.0, wav_path=wav_base, pcm_sha256="z0"),
+                AudioChunkSpec(index=1, start_s=10.0, end_s=1000.0, duration_s=990.0, wav_path=wav_base, pcm_sha256="z1"),
+            ],
+            snap,
+        )
+    assert e_zero.value.code == "ASR_CHUNK_FAILED"
+
+    # 7. Fatal CUDA error stays FatalCudaError -> CUDA_FATAL (never downgraded to ASR_CHUNK_FAILED or skipped).
+    monkeypatch.setattr(
+        mgr1,
+        "_send_command",
+        lambda *_a, **_kw: {"ok": False, "fatal_cuda": True, "error": "CUDA error: illegal memory access"},
+    )
+    with pytest.raises(FatalCudaError) as e_cuda:
+        mgr1.transcribe_chunks(
+            [AudioChunkSpec(index=0, start_s=0.0, end_s=10.0, duration_s=10.0, wav_path=wav_base, pcm_sha256="cuda0")],
+            snap,
+        )
+    assert classify_job_error(e_cuda.value)[0] == "CUDA_FATAL"
+
+    # 8. Seam repair using enhanced retry applies cleanly without caching, and seam failure never pollutes degraded_ranges.
+    wav_s0, wav_s1 = tmp_path / "seam_a.wav", tmp_path / "seam_b.wav"
+    wav_s0.write_bytes(b"RIFF0")
+    wav_s1.write_bytes(b"RIFF1")
+    monkeypatch.setattr(worker_mod, "has_boundary_speech", lambda *_a, **_kw: True)
+    monkeypatch.setattr(
+        worker_mod,
+        "slice_seam_window_wav",
+        lambda _l, _r, out, **_kw: (out.write_bytes(b"S"), (2.0, 2.0, "seam_enh_sha"))[1],
+    )
+    seam_enh_calls = 0
+
+    def _send_seam_enh(_proc: Any, payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        nonlocal seam_enh_calls
+        wp = payload["wav_path"]
+        if wp == str(wav_s0):
+            return {"ok": True, "segments": [{"start": 8.5, "end": 10.0, "text": "前半", "speaker": "S01"}]}
+        if wp == str(wav_s1):
+            return {"ok": True, "segments": [{"start": 0.0, "end": 1.5, "text": "后半", "speaker": "S01"}]}
+        seam_enh_calls += 1
+        return {
+            "ok": True,
+            "segments": [{"start": 0.8, "end": 3.2, "text": "结合句", "speaker": "S01"}],
+            "truncated_at_cap": False,
+            "loop_detected": False,
+            "degraded_ranges": [],
+            "used_enhanced_retry": True,
+        }
+
+    monkeypatch.setattr(mgr1, "_send_command", _send_seam_enh)
+    seam_chunks = [
+        AudioChunkSpec(index=0, start_s=0.0, end_s=10.0, duration_s=10.0, wav_path=wav_s0, pcm_sha256="se0", cut_kind="valley"),
+        AudioChunkSpec(index=1, start_s=10.0, end_s=20.0, duration_s=10.0, wav_path=wav_s1, pcm_sha256="se1", cut_kind="end"),
+    ]
+    seam_deg: list[dict[str, Any]] = []
+    assert [s["text"] for s in mgr1.transcribe_chunks(seam_chunks, snap, out_degraded_ranges=seam_deg)] == ["结合句"]
+    assert [s["text"] for s in mgr1.transcribe_chunks(seam_chunks, snap, out_degraded_ranges=seam_deg)] == ["结合句"]
+    assert seam_enh_calls == 2  # Enhanced-retry seam result was NOT written to normal-signature cache.
+    assert seam_deg == []
+
+    # 9. End-to-end PipelineRunner writes asr_degraded_ranges + run.log warning, and retranslate inherits it.
+    import wave
+
+    import numpy as np
+
+    import pipeline.runner as runner_mod
+
+    store = JobStore(ws.web_db_path)
+    runner = PipelineRunner(ws, SettingsManager(ws), store)
+    vid = tmp_path / "sample-deg.mp4"
+    vid.write_bytes(b"fake-video")
+
+    def _fake_extract(_video: Path, out_wav: Path, **_kw: Any) -> Path:
+        out_wav.parent.mkdir(parents=True, exist_ok=True)
+        with wave.open(str(out_wav), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(np.zeros(16000 * 3, dtype=np.int16).tobytes())
+        return out_wav
+
+    monkeypatch.setattr(runner_mod, "probe_media_duration", lambda *_a, **_kw: 3.0)
+    monkeypatch.setattr(runner_mod, "extract_audio_16k_wav", _fake_extract)
+
+    def _fake_transcribe_with_deg(
+        _chunks: Any,
+        _snap: Any,
+        *,
+        on_warning: Any = None,
+        out_degraded_ranges: Any = None,
+        **_kw: Any,
+    ) -> list[dict[str, Any]]:
+        if on_warning is not None:
+            on_warning("语音识别存在未恢复区间：00:00:00–00:00:44 已跳过。")
+        if out_degraded_ranges is not None:
+            out_degraded_ranges.append(
+                {"start": 0.0, "end": 44.0, "reason": "loop_detected", "empty": True}
+            )
+        return [{"start": 45.0, "end": 47.0, "speaker": "S01", "text": "おはよう。"}]
+
+    monkeypatch.setattr(runner.asr_worker, "transcribe_chunks", _fake_transcribe_with_deg)
+    monkeypatch.setattr(runner.translator, "translate_cues", lambda cues, *_a, **_kw: [f"译:{c['text']}" for c in cues])
+
+    ids_orig, _, _ = store.submit_batch(
+        [NewJobRequest(video_path=vid, output_dir="", mode="zh", target_lang="简体中文", backend="llamacpp")]
+    )
+    res_orig = runner.execute_job(ids_orig[0])
+    assert res_orig is not None and res_orig.status == "done"
+    rec_orig, _, _, _ = store.get_job(ids_orig[0])
+    assert rec_orig is not None
+    _man1, arch1 = load_verified_bilingual_archive(Path(rec_orig["generation_dir"]))
+    assert arch1["metadata"]["asr_degraded_ranges"] == [
+        {"start": 0.0, "end": 44.0, "reason": "loop_detected", "empty": True}
+    ]
+    run_log_txt = (ws.job_logs_dir / ids_orig[0] / "sample-deg.run.log").read_text(encoding="utf-8")
+    assert "00:00:00–00:00:44" in run_log_txt
+
+    # Retranslate inherits `asr_degraded_ranges` into the new generation archive.
+    ids_rt, _, _ = store.submit_batch(
+        [
+            NewJobRequest(
+                video_path=vid,
+                output_dir="",
+                mode="bilingual",
+                target_lang="简体中文",
+                backend="llamacpp",
+                job_kind="retranslate",
+                source_generation_dir=str(rec_orig["generation_dir"]),
+            )
+        ]
+    )
+    res_rt = runner.execute_job(ids_rt[0])
+    assert res_rt is not None and res_rt.status == "done"
+    rec_rt, _, _, _ = store.get_job(ids_rt[0])
+    assert rec_rt is not None
+    _man2, arch2 = load_verified_bilingual_archive(Path(rec_rt["generation_dir"]))
+    assert arch2["metadata"]["asr_degraded_ranges"] == [
+        {"start": 0.0, "end": 44.0, "reason": "loop_detected", "empty": True}
+    ]
+
+    # 10. Degraded job whose remaining cues filter/export down to 0 aborts BEFORE overwriting existing SRT.
+    vid_zero = tmp_path / "sample-deg-zero.mp4"
+    vid_zero.write_bytes(b"fake-video-zero")
+    existing_zero_srt = tmp_path / "sample-deg-zero.ja.srt"
+    existing_zero_srt.write_text("1\n00:00:00,000 --> 00:00:02,000\n既存の手動字幕\n", encoding="utf-8")
+
+    def _fake_transcribe_only_vocalisations(
+        _chunks: Any,
+        _snap: Any,
+        *,
+        out_degraded_ranges: Any = None,
+        **_kw: Any,
+    ) -> list[dict[str, Any]]:
+        if out_degraded_ranges is not None:
+            out_degraded_ranges.append(
+                {"start": 0.0, "end": 4.0, "reason": "loop_detected", "empty": True}
+            )
+        return [
+            {"start": 10.0, "end": 11.0, "speaker": "S01", "text": "あっ"},
+            {"start": 11.2, "end": 12.2, "speaker": "S01", "text": "あっ"},
+            {"start": 12.4, "end": 13.4, "speaker": "S01", "text": "んっ"},
+            {"start": 13.6, "end": 14.6, "speaker": "S01", "text": "ふっ"},
+        ]
+
+    runner.settings.save({"SUBTITLE_FILTER_VOCALISATIONS": "1"})
+    monkeypatch.setattr(runner.asr_worker, "transcribe_chunks", _fake_transcribe_only_vocalisations)
+    ids_zero, _, _ = store.submit_batch(
+        [NewJobRequest(video_path=vid_zero, output_dir="", mode="ja_only", target_lang="简体中文", backend="llamacpp")]
+    )
+    res_zero = runner.execute_job(ids_zero[0])
+    assert res_zero is not None and res_zero.status == "failed" and res_zero.error_code == "ASR_CHUNK_FAILED"
+    assert existing_zero_srt.read_text(encoding="utf-8") == "1\n00:00:00,000 --> 00:00:02,000\n既存の手動字幕\n"
+    store.close()
 
 
 def test_cli_run_holds_workspace_instance_lock_during_execution(

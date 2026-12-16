@@ -25,6 +25,7 @@
 | `--update` | 检查 GitHub Releases 最新稳定版并在线覆盖升级 |
 | `--doctor` | 检查环境与依赖完整性，自动修复缺失依赖 |
 | `--keep-console` | 打开主窗口后保留控制台，便于查看实时日志 |
+| `--no-window` | 仅启动本地 HTTP / SSE 服务，不打开桌面窗口（用于外部工具对接） |
 | `--proxy <地址>` | 指定本次启动使用的 HTTP / HTTPS / SOCKS5 代理 |
 | `--yes` | 安装、自检和升级过程中跳过交互确认 |
 | `--reinstall` | 重新安装 `.venv` 运行环境 |
@@ -125,34 +126,17 @@ API 翻译与本地翻译均按批处理，遇到空译文、原文回显、假�
 
 ### 命令行与本地接口
 
-除桌面窗口外，也可使用无头命令行批处理或自检（加 `--json` 输出结构化 JSON / JSONL）：
+除桌面窗口外，`jav-sub` 也提供无头命令行（`run` / `doctor` / `config`，支持 `--json`）、无窗口本地服务（`--no-window`）以及本地 HTTP + SSE 接口：
 
 ```powershell
-# 命令行生成字幕（支持视频或已有日文 .srt；--mode 支持 zh | bilingual | ja_only；
-# --on-exists 支持 overwrite | skip | rename；可选 --output-dir / --backend / --target-lang / --max-workers）
+# 命令行生成字幕（输出结构化 JSONL）
 .\jav-sub-cli.cmd run sample-a.mp4 --mode bilingual --on-exists skip --json
 
-# 直接翻译已有日文 SRT（自动跳过语音识别，不会覆盖原文件）
-.\jav-sub-cli.cmd run sample-b.ja.srt --mode zh
-
-# 环境与模型状态自检
-.\jav-sub-cli.cmd doctor --json
-
-# 查看、校验或修改配置
-.\jav-sub-cli.cmd config show --json
-.\jav-sub-cli.cmd config validate --json
-.\jav-sub-cli.cmd config set TARGET_LANG=繁體中文 SUBTITLE_FILTER_VOCALISATIONS=1
+# 仅启动本地 HTTP + SSE 服务（不打开桌面窗口）
+.\jav-sub-cli.cmd --no-window
 ```
 
-Web 服务同时提供本地 HTTP 接口（仅监听本机地址）：
-
-- `GET /api/settings`、`POST /api/settings`：读取或保存界面可写配置（未知字段返回 HTTP 422）
-- `POST /api/jobs/preflight`、`POST /api/jobs`：预检已有字幕/输出冲突并提交视频或 `.srt` 任务（支持 `on_exists=skip|rename|overwrite`，输出冲突返回 HTTP 409）
-- `GET /api/jobs/{job_id}`：查询任务状态、进度、字幕条数与归档可用性（已删除返回 HTTP 410）
-- `POST /api/jobs/{job_id}/reexport`、`POST /api/jobs/{job_id}/retranslate`：基于已完成任务的内部归档重新导出字幕或跳过识别重新翻译
-- `POST /api/jobs/{job_id}/retry`：重试失败或导出失败任务
-- `DELETE /api/jobs/{job_id}`：取消或删除任务
-- `GET /api/storage/summary`、`POST /api/storage/clean`：统计目录占用或按白名单分类执行后台清理
+完整的 CLI 参数、退出码、HTTP 端点、SSE 事件断线对账方式、结构化双语字幕读取接口（`GET /api/jobs/{job_id}/subtitles`）与 Python 示例，详见 [本地自动化与 API 对接](API.md)。
 
 ### 存储与清理
 

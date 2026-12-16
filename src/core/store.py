@@ -1099,6 +1099,7 @@ class JobStore:
     def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         status = str(row["status"])
         gen_dir = str(row["generation_dir"])
+        generation_id = Path(gen_dir).name if gen_dir.strip() else ""
         if status == "done" and gen_dir:
             archive_available, archive_has_translation = peek_generation_archive(gen_dir)
         else:
@@ -1126,6 +1127,7 @@ class JobStore:
             "error_code": str(row["error_code"]),
             "error": str(row["error_message"]),
             "generation_dir": gen_dir,
+            "generation_id": generation_id,
             "archive_available": archive_available,
             "archive_has_translation": archive_has_translation,
             "job_kind": str(row["job_kind"] or "video"),

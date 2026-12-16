@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import logging
+import math
 import shutil
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable
 
@@ -40,7 +43,11 @@ from core.store import (
     plan_batch_outputs,
 )
 from core.updater import UpdateManager
-from pipeline.publisher import reexport_from_generation, verify_generation_dir
+from pipeline.publisher import (
+    load_verified_bilingual_archive,
+    reexport_from_generation,
+    verify_generation_dir,
+)
 from pipeline.runner import PipelineRunner
 
 
@@ -80,7 +87,7 @@ class WebRuntime:
         self._active_job_id: str | None = None
         self._resume_after_pause = False
         self._storage_cleaning = False
-        self._reexport_inflight = 0
+        self._archive_reads_inflight = 0
         self._storage_seq = 0
         self._storage_last_result: dict[str, Any] | None = None
         self._storage_thread: threading.Thread | None = None
@@ -394,6 +401,132 @@ class WebRuntime:
             "revision": rev,
         }
 
+    @contextmanager
+    def _archive_read_guard(self, busy_message: str) -> Iterator[None]:
+        """Prevent concurrent storage cleanup while reading or exporting a job archive."""
+        with self._queue_cv:
+            if self._storage_cleaning:
+                raise AppError("STORAGE_CLEANUP_IN_PROGRESS", busy_message)
+            self._archive_reads_inflight += 1
+        try:
+            yield
+        finally:
+            with self._queue_cv:
+                self._archive_reads_inflight = max(0, self._archive_reads_inflight - 1)
+                self._queue_cv.notify_all()
+
+    def get_job_subtitles(self, job_id: str) -> tuple[dict[str, Any] | None, bool, int, int]:
+        """Return verified structured bilingual subtitles for a completed job."""
+        with self._archive_read_guard("正在清理存储空间，请等待完成后再读取归档字幕。"):
+            job, is_tomb, epoch, rev = self.store.get_job(job_id)
+            if job is None:
+                return (None, is_tomb, epoch, rev)
+            if job["status"] != "done":
+                raise AppError("JOB_NOT_DONE", "仅已完成的任务支持读取结构化字幕。")
+            gen_str = str(job.get("generation_dir") or "").strip()
+            if not gen_str:
+                raise AppError("CORRUPT_GENERATION", "该任务未关联内部归档，无法读取结构化字幕。")
+
+            gen_dir = Path(gen_str)
+            manifest, archive = load_verified_bilingual_archive(gen_dir)
+            meta = archive.get("metadata") if isinstance(archive.get("metadata"), dict) else {}
+            raw_cues = archive.get("cues") or []
+            cues: list[dict[str, Any]] = []
+            for idx, rec in enumerate(raw_cues):
+                if not isinstance(rec, dict):
+                    raise AppError("CORRUPT_GENERATION", "归档字幕条目格式损坏。")
+                raw_id = rec.get("id", idx)
+                raw_start = rec.get("start")
+                raw_end = rec.get("end")
+                if not isinstance(raw_id, int) or isinstance(raw_id, bool):
+                    raise AppError("CORRUPT_GENERATION", "归档字幕条目编号无效。")
+                if isinstance(raw_start, bool) or isinstance(raw_end, bool):
+                    raise AppError("CORRUPT_GENERATION", "归档字幕条目类型无效。")
+                try:
+                    cue_id = raw_id
+                    start_s = float(raw_start)
+                    end_s = float(raw_end)
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise AppError("CORRUPT_GENERATION", "归档字幕时间轴格式损坏。") from exc
+                if not (math.isfinite(start_s) and math.isfinite(end_s)):
+                    raise AppError("CORRUPT_GENERATION", "归档字幕时间轴包含无效数值。")
+                cues.append(
+                    {
+                        "id": cue_id,
+                        "start": start_s,
+                        "end": end_s,
+                        "speaker": str(rec.get("speaker") or ""),
+                        "ja": str(rec.get("ja") or ""),
+                        "translation": str(rec.get("translation") or ""),
+                        "exported": bool(rec.get("exported", False)),
+                    }
+                )
+
+            raw_degraded = meta.get("asr_degraded_ranges")
+            asr_degraded_ranges: list[dict[str, Any]] = []
+            if raw_degraded is not None:
+                if not isinstance(raw_degraded, list):
+                    raise AppError("CORRUPT_GENERATION", "归档降级区间元数据格式损坏。")
+                for item in raw_degraded:
+                    if not isinstance(item, dict):
+                        raise AppError("CORRUPT_GENERATION", "归档降级区间条目格式损坏。")
+                    d_start = item.get("start")
+                    d_end = item.get("end")
+                    d_reason = item.get("reason")
+                    d_empty = item.get("empty")
+                    if (
+                        isinstance(d_start, bool)
+                        or isinstance(d_end, bool)
+                        or not isinstance(d_empty, bool)
+                        or d_reason not in ("loop_detected", "truncated_at_cap")
+                    ):
+                        raise AppError("CORRUPT_GENERATION", "归档降级区间条目类型或枚举无效。")
+                    try:
+                        ds = float(d_start)
+                        de = float(d_end)
+                    except (TypeError, ValueError, OverflowError) as exc:
+                        raise AppError("CORRUPT_GENERATION", "归档降级区间时间轴格式损坏。") from exc
+                    if not (math.isfinite(ds) and math.isfinite(de)) or ds < 0.0 or de <= ds:
+                        raise AppError("CORRUPT_GENERATION", "归档降级区间时间轴范围无效。")
+                    asr_degraded_ranges.append(
+                        {
+                            "start": ds,
+                            "end": de,
+                            "reason": d_reason,
+                            "empty": d_empty,
+                        }
+                    )
+
+            gen_id = str(job.get("generation_id") or gen_dir.name)
+            has_translation = (
+                bool(manifest.get("has_translation"))
+                if "has_translation" in manifest
+                else any(bool(c["translation"].strip()) for c in cues)
+            )
+            payload: dict[str, Any] = {
+                "schema_version": 1,
+                "job_id": str(job["job_id"]),
+                "run_id": str(job["run_id"]),
+                "generation_id": gen_id,
+                "job_kind": str(job.get("job_kind") or "video"),
+                "video_path": str(job["video_path"]),
+                "output_path": str(job["output_path"]),
+                "mode": str(manifest.get("mode") or job.get("mode") or ""),
+                "target_lang": str(
+                    manifest.get("target_lang")
+                    or meta.get("target_lang")
+                    or job.get("target_lang")
+                    or ""
+                ),
+                "has_translation": has_translation,
+                "asr_degraded": bool(asr_degraded_ranges),
+                "asr_degraded_ranges": asr_degraded_ranges,
+                "cue_count": len(cues),
+                "exported_cue_count": sum(1 for c in cues if c["exported"]),
+                "cues": cues,
+            }
+            return (payload, False, epoch, rev)
+
     def reexport_job(
         self,
         job_id: str,
@@ -402,11 +535,7 @@ class WebRuntime:
         output_dir: str = "",
     ) -> dict[str, Any]:
         """Re-format and export a finished job's verified `.bilingual.json` archive without GPU."""
-        with self._queue_cv:
-            if self._storage_cleaning:
-                raise AppError("STORAGE_CLEANUP_IN_PROGRESS", "正在清理存储空间，请等待完成后再导出字幕。")
-            self._reexport_inflight += 1
-        try:
+        with self._archive_read_guard("正在清理存储空间，请等待完成后再导出字幕。"):
             job, _, _, _ = self.store.get_job(job_id)
             if job is None:
                 raise KeyError(job_id)
@@ -478,10 +607,6 @@ class WebRuntime:
                 "output_name": exported_path.name,
                 "cue_count": cue_count,
             }
-        finally:
-            with self._queue_cv:
-                self._reexport_inflight = max(0, self._reexport_inflight - 1)
-                self._queue_cv.notify_all()
 
     def retranslate_job(
         self,
@@ -737,8 +862,8 @@ class WebRuntime:
     def _can_start_storage_cleanup_locked(self) -> tuple[bool, str]:
         if self._storage_cleaning:
             return (False, "正在清理存储空间，请等待当前清理完成。")
-        if self._reexport_inflight > 0:
-            return (False, "正在从归档导出字幕，请稍后再清理。")
+        if self._archive_reads_inflight > 0:
+            return (False, "正在读取或导出任务归档，请稍后再清理。")
         if self._active_job_id is not None or self._pausing_job_ids or self.store.has_inflight_jobs():
             return (False, "队列中仍有运行中或排队中的任务，请等待完成或先点击「全部暂停」后再清理。")
         if self.updater.is_updating():

@@ -35,7 +35,7 @@ ROOT = (
     else Path(__file__).resolve().parent
 )
 
-USER_AGENT = "jav-sub/1.1.6"
+USER_AGENT = "jav-sub/1.1.8"
 GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/jaykwok/jav-sub/releases/latest"
 PYPI_UV_JSON_URL = "https://pypi.org/pypi/uv/json"
 PYPI_PROBE_HOST_URL = "https://pypi.org/simple/"
@@ -86,20 +86,39 @@ def _no_window_kwargs() -> dict[str, Any]:
 
 def _child_console_kwargs() -> dict[str, Any]:
     """Forward active console or redirected pipe handles to child CLI processes."""
-    kw: dict[str, Any] = {}
-    for name, stream in (("stdin", sys.stdin), ("stdout", sys.stdout), ("stderr", sys.stderr)):
-        if stream is not None:
-            try:
-                stream.fileno()
-            except Exception:
-                continue
-            kw[name] = stream
+    no_window = False
     if os.name == "nt":
         try:
-            if not ctypes.windll.kernel32.GetConsoleWindow():
-                kw.update(_no_window_kwargs())
+            no_window = not ctypes.windll.kernel32.GetConsoleWindow()
         except Exception:
-            pass
+            no_window = False
+
+    con_stream_ids = {id(s) for s in _CON_STREAMS}
+    kw: dict[str, Any] = {}
+    for name, stream in (("stdin", sys.stdin), ("stdout", sys.stdout), ("stderr", sys.stderr)):
+        if stream is None:
+            continue
+        if no_window and (
+            id(stream) in con_stream_ids
+            or getattr(stream, "name", "") in ("CONIN$", "CONOUT$")
+        ):
+            kw[name] = subprocess.DEVNULL
+            continue
+        try:
+            fd = stream.fileno()
+        except Exception:
+            continue
+        if fd < 0:
+            kw[name] = subprocess.DEVNULL
+            continue
+        try:
+            os.fstat(fd)
+        except OSError:
+            kw[name] = subprocess.DEVNULL
+            continue
+        kw[name] = stream
+    if no_window:
+        kw.update(_no_window_kwargs())
     return kw
 
 
@@ -269,7 +288,7 @@ def read_local_version(base: Path = ROOT) -> str:
             return m.group(1).strip()
     except OSError:
         pass
-    return "1.1.6"
+    return "1.1.8"
 
 
 def parse_semver(raw: str) -> tuple[int, int, int] | None:
@@ -1271,6 +1290,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--update", action="store_true", help="检查并在线升级到最新稳定版")
     parser.add_argument("--doctor", action="store_true", help="自检并修复运行环境")
     parser.add_argument("--keep-console", action="store_true", help="窗口打开后保留命令行窗口")
+    parser.add_argument("--no-window", action="store_true", help="仅启动本地 HTTP/SSE 服务，不打开桌面窗口")
     parser.add_argument("--proxy", default="", help="指定本次使用的 HTTP/HTTPS/SOCKS5 代理地址")
     parser.add_argument("--yes", action="store_true", help="自动确认提示，不等待交互输入")
     parser.add_argument("--reinstall", action="store_true", help="重新安装 .venv 运行环境")
@@ -1314,7 +1334,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.install_only:
             return 0
 
-        if args.keep_console:
+        if args.no_window:
+            rc = subprocess.call(
+                [str(venv_python_exe(ROOT)), str(ROOT / "launcher.py"), "--no-window"],
+                cwd=str(ROOT),
+                **_child_console_kwargs(),
+            )
+        elif args.keep_console:
             _ensure_interactive_console()
             rc = subprocess.call(
                 [str(venv_python_exe(ROOT)), str(ROOT / "launcher.py"), "--keep-console"],
@@ -1329,27 +1355,45 @@ def main(argv: list[str] | None = None) -> int:
                 **_no_window_kwargs(),
             )
         if rc == RESTART_FOR_UPDATE_EXIT_CODE:
-            _ensure_interactive_console()
+            if not args.no_window:
+                _ensure_interactive_console()
             if apply_pending_update_if_present(ROOT) == "applied":
                 _release_allocated_console()
                 return relaunch_clean_executable(ROOT, raw_args)
             return 0
         if rc != 0 and FROZEN:
-            _ensure_interactive_console()
-            print(
-                f"\n[jav-sub 启动失败] 主程序异常退出（退出码 {rc}）。"
-                "请查看 logs\\ 目录日志，或双击 jav-sub-cli.cmd 进行环境自检。",
-                file=sys.stderr,
-                flush=True,
-            )
-            if not args.yes and (_ALLOCATED_CONSOLE or (sys.stdin and sys.stdin.isatty())):
+            if not args.no_window:
+                _ensure_interactive_console()
+            try:
+                print(
+                    f"\n[jav-sub 启动失败] 主程序异常退出（退出码 {rc}）。"
+                    "请查看 logs\\ 目录日志，或双击 jav-sub-cli.cmd 进行环境自检。",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            except OSError:
+                pass
+            if (
+                not args.no_window
+                and not args.yes
+                and (_ALLOCATED_CONSOLE or (sys.stdin and sys.stdin.isatty()))
+            ):
                 print("按回车键关闭窗口...", end="", flush=True)
                 sys.stdin.readline()
         return rc
     except Exception as exc:
-        _ensure_interactive_console()
-        print(f"\n[jav-sub 启动错误] {exc}", file=sys.stderr, flush=True)
-        if FROZEN and not args.yes and (_ALLOCATED_CONSOLE or (sys.stdin and sys.stdin.isatty())):
+        if not args.no_window:
+            _ensure_interactive_console()
+        try:
+            print(f"\n[jav-sub 启动错误] {exc}", file=sys.stderr, flush=True)
+        except OSError:
+            pass
+        if (
+            FROZEN
+            and not args.no_window
+            and not args.yes
+            and (_ALLOCATED_CONSOLE or (sys.stdin and sys.stdin.isatty()))
+        ):
             print("按回车键关闭窗口...", end="", flush=True)
             sys.stdin.readline()
         return 1

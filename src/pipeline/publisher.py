@@ -32,6 +32,10 @@ class PublishedOutput:
     export_error: str = ""
 
 
+def _is_safe_archive_member_name(name: str) -> bool:
+    return bool(name) and name not in (".", "..") and "/" not in name and "\\" not in name and Path(name).name == name
+
+
 def verify_generation_dir(gen_dir: Path) -> dict[str, Any] | None:
     manifest_path = Path(gen_dir) / "manifest.json"
     if not manifest_path.is_file():
@@ -46,6 +50,10 @@ def verify_generation_dir(gen_dir: Path) -> dict[str, Any] | None:
     if not isinstance(files, dict) or not files:
         return None
     for rel_name, expected_sha in files.items():
+        if not isinstance(rel_name, str) or not _is_safe_archive_member_name(rel_name):
+            return None
+        if not isinstance(expected_sha, str) or not expected_sha:
+            return None
         fpath = Path(gen_dir) / rel_name
         if not fpath.is_file() or _sha256_file(fpath) != expected_sha:
             return None
@@ -88,9 +96,14 @@ def load_verified_bilingual_archive(gen_dir: Path) -> tuple[dict[str, Any], dict
             "该任务内部归档已被清理或校验失败，无法重新导出或重新翻译。",
         )
     bilingual_name = str(manifest.get("bilingual_filename") or "")
+    files = manifest.get("files") if isinstance(manifest.get("files"), dict) else {}
     bilingual_path = Path(gen_dir) / bilingual_name
-    if not bilingual_name or not bilingual_path.is_file():
-        raise AppError("CORRUPT_GENERATION", "正式产物目录中缺少双语归档文件。")
+    if (
+        not _is_safe_archive_member_name(bilingual_name)
+        or bilingual_name not in files
+        or not bilingual_path.is_file()
+    ):
+        raise AppError("CORRUPT_GENERATION", "正式产物目录中缺少双语归档文件或校验清单不完整。")
     try:
         archive = json.loads(bilingual_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
@@ -323,9 +336,10 @@ def export_verified_generation(
     if manifest is None:
         raise AppError("CORRUPT_GENERATION", "已保存的正式产物校验失败或已被删除，无法直接重导出。")
     srt_name = str(manifest.get("srt_filename") or "")
+    files = manifest.get("files") if isinstance(manifest.get("files"), dict) else {}
     staged_srt = Path(gen_dir) / srt_name
-    if not srt_name or not staged_srt.is_file():
-        raise AppError("CORRUPT_GENERATION", "正式产物目录中缺少字幕文件。")
+    if not _is_safe_archive_member_name(srt_name) or srt_name not in files or not staged_srt.is_file():
+        raise AppError("CORRUPT_GENERATION", "正式产物目录中缺少字幕文件或校验清单不完整。")
     try:
         actual_dest = write_srt_with_policy(
             staged_srt.read_bytes(),
@@ -366,6 +380,14 @@ def publish_job_outputs(
         target_lang=target_lang,
     )
     exported_cues = sum(1 for r in records if r.get("exported"))
+    degraded_meta = (metadata or {}).get("asr_degraded_ranges")
+    if exported_cues == 0 and isinstance(degraded_meta, list) and any(
+        isinstance(r, dict) and bool(r.get("empty")) for r in degraded_meta
+    ):
+        raise AppError(
+            "ASR_CHUNK_FAILED",
+            "语音识别存在未恢复区间，且最终没有可导出的有效字幕，已中止导出以避免覆盖原有字幕。",
+        )
 
     job_out_root = paths.outputs_dir / job_id
     generations_root = job_out_root / "generations"

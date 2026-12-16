@@ -278,6 +278,165 @@ def test_worker_bisects_looping_chunk_and_blocks_structural_raw_fallback() -> No
     assert seg["text"] == "ここは秘密の場所だよ。"
     assert 63.0 <= seg["start"] <= 67.0
     assert 66.0 <= seg["end"] <= 71.0
+    assert res["degraded_ranges"] == []
+    assert res["used_enhanced_retry"] is False
+
+
+def test_bisect_leaf_enhanced_retry_degraded_ranges_and_guardrails() -> None:
+    from types import SimpleNamespace
+
+    sr = 16000
+
+    # 1. 44s audio bisects down to <=20s leaves (depth 2); empty looping leaf retries with enhanced penalty and recovers.
+    audio_44 = np.full(sr * 44, 0.1, dtype=np.float32)
+    seen_penalties: list[tuple[float, float, float]] = []
+
+    class _RecoverOnEnhancedEngine:
+        def transcribe(
+            self,
+            arr: np.ndarray,
+            prompt: str,
+            *,
+            repetition_penalty: float = 1.10,
+            recent_repeat_penalty: float = 0.60,
+            **_kw: object,
+        ) -> SimpleNamespace:
+            dur = len(arr) / float(sr)
+            seen_penalties.append((round(dur, 1), round(repetition_penalty, 2), round(recent_repeat_penalty, 2)))
+            if repetition_penalty >= 1.25 and recent_repeat_penalty >= 1.0:
+                return SimpleNamespace(
+                    text="[1.00][S01]復調した台詞。[3.00]",
+                    truncated_at_cap=False,
+                    loop_detected=False,
+                    generated_tokens=20,
+                )
+            loop_txt = "".join(f"[{i * 0.5:.2f}][音楽][{i * 0.5 + 0.4:.2f}]" for i in range(8))
+            return SimpleNamespace(
+                text=loop_txt,
+                truncated_at_cap=False,
+                loop_detected=True,
+                generated_tokens=80,
+            )
+
+    res_rec = transcribe_audio_with_bisect(
+        _RecoverOnEnhancedEngine(),
+        audio_44,
+        duration_s=44.0,
+        prompt="test",
+        max_new_tokens=968,
+    )
+    assert res_rec["bisected"] is True
+    assert res_rec["used_enhanced_retry"] is True
+    assert res_rec["degraded_ranges"] == []
+    assert res_rec["loop_detected"] is False
+    assert len(res_rec["segments"]) >= 2
+    assert any(rep >= 1.25 and rec >= 1.0 for _dur, rep, rec in seen_penalties)
+
+    # 2. Non-empty looping leaf keeps existing segments without running enhanced retry.
+    audio_15 = np.full(sr * 15, 0.1, dtype=np.float32)
+    non_empty_calls = 0
+
+    class _NonEmptyLoopEngine:
+        def transcribe(self, arr: np.ndarray, prompt: str, **_kw: object) -> SimpleNamespace:
+            nonlocal non_empty_calls
+            non_empty_calls += 1
+            return SimpleNamespace(
+                text="[1.00][S01]残すべき台詞。[3.00]" + "".join(f"[{4 + i * 0.2:.2f}][音楽]" for i in range(8)),
+                truncated_at_cap=False,
+                loop_detected=True,
+                generated_tokens=90,
+            )
+
+    res_keep = transcribe_audio_with_bisect(
+        _NonEmptyLoopEngine(),
+        audio_15,
+        duration_s=15.0,
+        prompt="test",
+        max_new_tokens=330,
+    )
+    assert non_empty_calls == 1
+    assert len(res_keep["segments"]) == 1 and res_keep["segments"][0]["text"] == "残すべき台詞。"
+    assert res_keep["used_enhanced_retry"] is False
+    assert res_keep["degraded_ranges"] == [
+        {"start": 0.0, "end": 15.0, "reason": "loop_detected", "empty": False}
+    ]
+
+    # 3. User-configured penalties >= enhanced values skip redundant leaf retry; pure truncated_at_cap skips too.
+    high_pen_calls = 0
+
+    class _AlwaysLoopEmptyEngine:
+        def transcribe(self, arr: np.ndarray, prompt: str, **_kw: object) -> SimpleNamespace:
+            nonlocal high_pen_calls
+            high_pen_calls += 1
+            return SimpleNamespace(text="", truncated_at_cap=False, loop_detected=True, generated_tokens=50)
+
+    res_high = transcribe_audio_with_bisect(
+        _AlwaysLoopEmptyEngine(),
+        audio_15,
+        duration_s=15.0,
+        prompt="test",
+        max_new_tokens=330,
+        repetition_penalty=1.30,
+        recent_repeat_penalty=1.10,
+    )
+    assert high_pen_calls == 1
+    assert res_high["used_enhanced_retry"] is False
+    assert res_high["degraded_ranges"] == [
+        {"start": 0.0, "end": 15.0, "reason": "loop_detected", "empty": True}
+    ]
+
+    trunc_calls = 0
+
+    class _PureTruncEngine:
+        def transcribe(self, arr: np.ndarray, prompt: str, **_kw: object) -> SimpleNamespace:
+            nonlocal trunc_calls
+            trunc_calls += 1
+            return SimpleNamespace(text="", truncated_at_cap=True, loop_detected=False, generated_tokens=330)
+
+    res_trunc = transcribe_audio_with_bisect(
+        _PureTruncEngine(),
+        audio_15,
+        duration_s=15.0,
+        prompt="test",
+        max_new_tokens=330,
+    )
+    assert trunc_calls == 1
+    assert res_trunc["used_enhanced_retry"] is False
+    assert res_trunc["degraded_ranges"] == [
+        {"start": 0.0, "end": 15.0, "reason": "truncated_at_cap", "empty": True}
+    ]
+
+    # 4. Multi-level bisection (180s -> 90 -> 45 -> ~22.5s): rightmost leaf degrades -> accurate global timestamps.
+    audio_180 = np.full(sr * 180, 0.1, dtype=np.float32)
+    # Mark rightmost ~15s with high amplitude so fake engine identifies only the rightmost branch.
+    audio_180[sr * 165 :] = 0.9
+
+    class _RightmostLeafBadEngine:
+        def transcribe(self, arr: np.ndarray, prompt: str, **_kw: object) -> SimpleNamespace:
+            has_bad = bool(np.max(arr) > 0.5)
+            if has_bad:
+                return SimpleNamespace(text="", truncated_at_cap=False, loop_detected=True, generated_tokens=60)
+            return SimpleNamespace(
+                text="[1.00][S01]正常区間。[2.50]",
+                truncated_at_cap=False,
+                loop_detected=False,
+                generated_tokens=15,
+            )
+
+    res_180 = transcribe_audio_with_bisect(
+        _RightmostLeafBadEngine(),
+        audio_180,
+        duration_s=180.0,
+        prompt="test",
+        max_new_tokens=3960,
+    )
+    assert res_180["bisected"] is True
+    assert len(res_180["segments"]) >= 3
+    assert len(res_180["degraded_ranges"]) == 1
+    deg = res_180["degraded_ranges"][0]
+    assert deg["empty"] is True and deg["reason"] == "loop_detected"
+    assert 150.0 <= deg["start"] <= 170.0
+    assert abs(deg["end"] - 180.0) <= 0.1
 
 
 def test_planner_handles_unmatched_brackets_stray_markers_and_extreme_runs() -> None:

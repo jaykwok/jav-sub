@@ -800,3 +800,325 @@ def test_web_api_preflight_conflict_strategies_reexport_retranslate_and_srt_impo
         asyncio.run(_scenario())
     finally:
         rt.shutdown()
+
+
+@pytest.mark.e2e
+def test_web_api_job_subtitles_and_generation_id_contract(tmp_path: Path) -> None:
+    import shutil
+
+    from pipeline.publisher import publish_job_outputs
+
+    ws = WorkspacePaths(tmp_path / "subtitles_api_ws")
+    ws.ensure_runtime_dirs()
+    app = create_app(paths=ws, start_background_probes=False)
+    rt = app.state.runtime
+    with rt._queue_cv:
+        rt._closed = True
+        rt._queue_cv.notify_all()
+    rt._worker_thread.join(timeout=2.0)
+
+    v1 = tmp_path / "sample-a.mp4"
+    v2 = tmp_path / "sample-b.mp4"
+    v1.write_bytes(b"v1")
+    v2.write_bytes(b"v2")
+
+    async def _scenario() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:2233") as client:
+            # 1. Unknown job returns 404.
+            r_404 = await client.get("/api/jobs/nonexistent_sub_job/subtitles")
+            assert r_404.status_code == 404
+
+            # 2. Queued job has empty generation_id and returns 409 JOB_NOT_DONE.
+            r_sub = await client.post("/api/jobs", json={"video_paths": [str(v1)], "mode": "zh", "output_dir": ""})
+            assert r_sub.status_code == 200
+            jid = r_sub.json()["ids"][0]
+            j_queued = (await client.get(f"/api/jobs/{jid}")).json()
+            assert j_queued["generation_id"] == ""
+            r_not_done = await client.get(f"/api/jobs/{jid}/subtitles")
+            assert r_not_done.status_code == 409
+            assert r_not_done.json()["code"] == "JOB_NOT_DONE"
+
+            # 3. Completed job with mixed exported/unexported cues returns schema_version=1 payload.
+            claimed = rt.store.start_run(jid)
+            assert claimed is not None
+            orig_run_id = str(claimed["run_id"])
+            pub = publish_job_outputs(
+                ws,
+                job_id=jid,
+                run_id=orig_run_id,
+                video_path=v1,
+                target_srt_path=tmp_path / "sample-a.srt",
+                mode="zh",
+                target_lang="简体中文",
+                cues=[
+                    {"start": 1.25, "end": 3.68, "speaker": "S01", "text": "傘を持っていってください。"},
+                    {"start": 4.0, "end": 5.5, "speaker": "", "text": "んっ"},
+                ],
+                translations=["请带上雨伞。", ""],
+                run_log_path=None,
+            )
+            orig_gen_id = pub.generation_dir.name
+            rt.store.finish_run(
+                jid,
+                orig_run_id,
+                status="export_failed",
+                subtitle_cue_count=1,
+                generation_dir=str(pub.generation_dir),
+                error_code="EXPORT_FAILED",
+                error_message="disk full",
+            )
+
+            # While export_failed, generation_id is already visible on job, but /subtitles still blocks (409).
+            j_exp_fail = (await client.get(f"/api/jobs/{jid}")).json()
+            assert j_exp_fail["generation_id"] == orig_gen_id
+            assert j_exp_fail["archive_available"] is False
+            r_exp_fail = await client.get(f"/api/jobs/{jid}/subtitles")
+            assert r_exp_fail.status_code == 409
+            assert r_exp_fail.json()["code"] == "JOB_NOT_DONE"
+
+            # Simulate export retry: new run_id reuses the exact same generation_dir -> generation_id stays identical.
+            retried = rt.store.prepare_retry(jid, backend="llamacpp", target_lang="简体中文", max_workers=4)
+            assert retried is not None
+            started_retry = rt.store.start_run(jid)
+            assert started_retry is not None
+            new_run_id = str(started_retry["run_id"])
+            assert new_run_id != orig_run_id
+            rt.store.finish_run(
+                jid,
+                new_run_id,
+                status="done",
+                subtitle_cue_count=1,
+                generation_dir=str(pub.generation_dir),
+            )
+
+            j_done = (await client.get(f"/api/jobs/{jid}")).json()
+            assert j_done["run_id"] == new_run_id
+            assert j_done["generation_id"] == orig_gen_id
+            assert j_done["archive_available"] is True
+
+            list_jobs = (await client.get("/api/jobs")).json()["jobs"]
+            assert any(item["job_id"] == jid and item["generation_id"] == orig_gen_id for item in list_jobs)
+
+            r_ok = await client.get(f"/api/jobs/{jid}/subtitles")
+            assert r_ok.status_code == 200
+            assert "X-Jobs-Epoch" in r_ok.headers
+            assert "X-Jobs-Revision" in r_ok.headers
+            assert r_ok.headers.get("cache-control") == "no-store"
+            body = r_ok.json()
+            assert body["schema_version"] == 1
+            assert body["job_id"] == jid
+            assert body["run_id"] == new_run_id
+            assert body["generation_id"] == orig_gen_id
+            assert body["job_kind"] == "video"
+            assert body["video_path"] == str(v1.resolve())
+            assert body["output_path"] == str((tmp_path / "sample-a.srt").resolve())
+            assert body["mode"] == "zh"
+            assert body["target_lang"] == "简体中文"
+            assert body["has_translation"] is True
+            assert body["asr_degraded"] is False
+            assert body["asr_degraded_ranges"] == []
+            assert body["cue_count"] == 2
+            assert body["exported_cue_count"] == 1
+            assert body["cues"] == [
+                {
+                    "id": 0,
+                    "start": 1.25,
+                    "end": 3.68,
+                    "speaker": "S01",
+                    "ja": "傘を持っていってください。",
+                    "translation": "请带上雨伞。",
+                    "exported": True,
+                },
+                {
+                    "id": 1,
+                    "start": 4.0,
+                    "end": 5.5,
+                    "speaker": "",
+                    "ja": "んっ",
+                    "translation": "",
+                    "exported": False,
+                },
+            ]
+
+            # 4. SSE init snapshot exposes generation_id for reconciliation/dedup.
+            init_chunks: list[bytes] = []
+            got_init = asyncio.Event()
+
+            async def _sse_receive() -> dict[str, Any]:
+                await got_init.wait()
+                return {"type": "http.disconnect"}
+
+            async def _sse_send(message: dict[str, Any]) -> None:
+                if message.get("type") == "http.response.body":
+                    chunk = bytes(message.get("body") or b"")
+                    if chunk:
+                        init_chunks.append(chunk)
+                        got_init.set()
+
+            await app(
+                {
+                    "type": "http",
+                    "asgi": {"version": "3.0"},
+                    "http_version": "1.1",
+                    "method": "GET",
+                    "scheme": "http",
+                    "path": "/api/events",
+                    "raw_path": b"/api/events",
+                    "query_string": b"",
+                    "headers": [(b"host", b"127.0.0.1:2233")],
+                    "client": ("127.0.0.1", 50000),
+                    "server": ("127.0.0.1", 2233),
+                },
+                _sse_receive,
+                _sse_send,
+            )
+            init_line = next(
+                ln for ln in b"".join(init_chunks).decode("utf-8").splitlines() if ln.startswith("data:")
+            )
+            init_event = json.loads(init_line[5:].strip())
+            assert init_event["kind"] == "init"
+            assert any(item["job_id"] == jid and item["generation_id"] == orig_gen_id for item in init_event["jobs"])
+
+            # 5. Storage cleanup mutual exclusion works in both directions.
+            with rt._queue_cv:
+                rt._storage_cleaning = True
+            try:
+                r_clean_busy = await client.get(f"/api/jobs/{jid}/subtitles")
+                assert r_clean_busy.status_code == 409
+                assert r_clean_busy.json()["code"] == "STORAGE_CLEANUP_IN_PROGRESS"
+            finally:
+                with rt._queue_cv:
+                    rt._storage_cleaning = False
+                    rt._queue_cv.notify_all()
+
+            with rt._queue_cv:
+                rt._archive_reads_inflight = 1
+            try:
+                can_clean, reason = rt._can_start_storage_cleanup_locked()
+                assert can_clean is False and "归档" in reason
+            finally:
+                with rt._queue_cv:
+                    rt._archive_reads_inflight = 0
+
+            # 6. Integrity & structural checks on tampered/malformed archives all return 409 CORRUPT_GENERATION.
+            from core.paths import sha256_file as _sha256_file
+
+            manifest_path = pub.generation_dir / "manifest.json"
+            bi_file = next(pub.generation_dir.glob("*.bilingual.json"))
+            orig_manifest_bytes = manifest_path.read_bytes()
+            orig_bi_bytes = bi_file.read_bytes()
+
+            def _rewrite_verified_bilingual(payload_obj: dict[str, Any]) -> None:
+                bi_file.write_text(json.dumps(payload_obj, ensure_ascii=False), encoding="utf-8")
+                man_obj = json.loads(orig_manifest_bytes.decode("utf-8"))
+                man_obj["files"][bi_file.name] = _sha256_file(bi_file)
+                manifest_path.write_text(json.dumps(man_obj, ensure_ascii=False), encoding="utf-8")
+
+            # 6a. Manifest missing bilingual_filename hash entry -> 409 CORRUPT_GENERATION.
+            man_no_bi = json.loads(orig_manifest_bytes.decode("utf-8"))
+            man_no_bi["files"].pop(bi_file.name, None)
+            manifest_path.write_text(json.dumps(man_no_bi, ensure_ascii=False), encoding="utf-8")
+            r_no_bi_hash = await client.get(f"/api/jobs/{jid}/subtitles")
+            assert r_no_bi_hash.status_code == 409 and r_no_bi_hash.json()["code"] == "CORRUPT_GENERATION"
+
+            # 6b. Valid hash but cue has null timestamp -> 409 CORRUPT_GENERATION (never 500).
+            _rewrite_verified_bilingual(
+                {"schema": "bilingual_subtitles_v2", "metadata": {}, "cues": [{"id": 0, "start": None, "end": 1.0, "ja": "あ"}]}
+            )
+            r_null_ts = await client.get(f"/api/jobs/{jid}/subtitles")
+            assert r_null_ts.status_code == 409 and r_null_ts.json()["code"] == "CORRUPT_GENERATION"
+
+            # 6c. Valid hash but cues list contains null record, float id, or huge int -> 409 CORRUPT_GENERATION.
+            _rewrite_verified_bilingual({"schema": "bilingual_subtitles_v2", "metadata": {}, "cues": [None]})
+            r_null_rec = await client.get(f"/api/jobs/{jid}/subtitles")
+            assert r_null_rec.status_code == 409 and r_null_rec.json()["code"] == "CORRUPT_GENERATION"
+
+            _rewrite_verified_bilingual(
+                {"schema": "bilingual_subtitles_v2", "metadata": {}, "cues": [{"id": 0.8, "start": 0.0, "end": 1.0, "ja": "あ"}]}
+            )
+            r_float_id = await client.get(f"/api/jobs/{jid}/subtitles")
+            assert r_float_id.status_code == 409 and r_float_id.json()["code"] == "CORRUPT_GENERATION"
+
+            _rewrite_verified_bilingual(
+                {"schema": "bilingual_subtitles_v2", "metadata": {}, "cues": [{"id": 0, "start": 10**400, "end": 1.0, "ja": "あ"}]}
+            )
+            r_overflow_ts = await client.get(f"/api/jobs/{jid}/subtitles")
+            assert r_overflow_ts.status_code == 409 and r_overflow_ts.json()["code"] == "CORRUPT_GENERATION"
+
+            # Malformed asr_degraded_ranges metadata (string empty, inverted timestamps, unknown reason) -> 409.
+            for bad_deg in (
+                [{"start": 0.0, "end": 4.0, "reason": "loop_detected", "empty": "false"}],
+                [{"start": 5.0, "end": 1.0, "reason": "loop_detected", "empty": True}],
+                [{"start": 0.0, "end": 4.0, "reason": "other", "empty": True}],
+            ):
+                _rewrite_verified_bilingual(
+                    {"schema": "bilingual_subtitles_v2", "metadata": {"asr_degraded_ranges": bad_deg}, "cues": []}
+                )
+                r_bad_deg = await client.get(f"/api/jobs/{jid}/subtitles")
+                assert r_bad_deg.status_code == 409 and r_bad_deg.json()["code"] == "CORRUPT_GENERATION"
+
+            # 6d. Content mismatch against manifest SHA-256 -> 409 CORRUPT_GENERATION.
+            manifest_path.write_bytes(orig_manifest_bytes)
+            bi_file.write_text('{"schema":"bilingual_subtitles_v2","cues":[]}', encoding="utf-8")
+            r_tampered = await client.get(f"/api/jobs/{jid}/subtitles")
+            assert r_tampered.status_code == 409
+            assert r_tampered.json()["code"] == "CORRUPT_GENERATION"
+            bi_file.write_bytes(orig_bi_bytes)
+
+            # 7. ja_only job returns empty translations and has_translation=False, then deleting job returns 410.
+            r_ja_sub = await client.post("/api/jobs", json={"video_paths": [str(v2)], "mode": "ja_only", "output_dir": ""})
+            ja_jid = r_ja_sub.json()["ids"][0]
+            ja_claimed = rt.store.start_run(ja_jid)
+            assert ja_claimed is not None
+            ja_pub = publish_job_outputs(
+                ws,
+                job_id=ja_jid,
+                run_id=str(ja_claimed["run_id"]),
+                video_path=v2,
+                target_srt_path=tmp_path / "sample-b.ja.srt",
+                mode="ja_only",
+                target_lang="简体中文",
+                cues=[{"start": 0.5, "end": 2.0, "speaker": "", "text": "おはよう。"}],
+                translations=None,
+                run_log_path=None,
+                metadata={
+                    "asr_degraded_ranges": [
+                        {"start": 0.0, "end": 44.0, "reason": "loop_detected", "empty": True}
+                    ]
+                },
+            )
+            rt.store.finish_run(
+                ja_jid,
+                str(ja_claimed["run_id"]),
+                status="done",
+                subtitle_cue_count=1,
+                generation_dir=str(ja_pub.generation_dir),
+            )
+            r_ja_ok = await client.get(f"/api/jobs/{ja_jid}/subtitles")
+            assert r_ja_ok.status_code == 200
+            ja_body = r_ja_ok.json()
+            assert ja_body["has_translation"] is False
+            assert ja_body["asr_degraded"] is True
+            assert ja_body["asr_degraded_ranges"] == [
+                {"start": 0.0, "end": 44.0, "reason": "loop_detected", "empty": True}
+            ]
+            assert ja_body["cues"][0]["translation"] == ""
+            assert ja_body["cues"][0]["exported"] is True
+
+            # Deleting job card returns 410 even while outputs/<ja_jid> remains on disk.
+            assert (await client.delete(f"/api/jobs/{ja_jid}")).status_code == 200
+            assert ja_pub.generation_dir.is_dir()
+            r_gone = await client.get(f"/api/jobs/{ja_jid}/subtitles")
+            assert r_gone.status_code == 410
+
+            # Removed archive on surviving done job returns 409 CORRUPT_GENERATION.
+            shutil.rmtree(pub.generation_dir)
+            r_missing_arch = await client.get(f"/api/jobs/{jid}/subtitles")
+            assert r_missing_arch.status_code == 409
+            assert r_missing_arch.json()["code"] == "CORRUPT_GENERATION"
+
+    try:
+        asyncio.run(_scenario())
+    finally:
+        rt.shutdown()

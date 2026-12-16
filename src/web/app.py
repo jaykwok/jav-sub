@@ -471,6 +471,17 @@ def create_app(
             raise HTTPException(status_code=410, detail="该任务已被删除")
         raise HTTPException(status_code=404, detail="找不到该任务")
 
+    @app.get("/api/jobs/{job_id}/subtitles")
+    async def get_job_subtitles(job_id: str, response: Response) -> dict[str, Any]:
+        payload, is_tomb, epoch, rev = await asyncio.to_thread(rt().get_job_subtitles, job_id)
+        for k, v in _state_headers(epoch, rev).items():
+            response.headers[k] = v
+        if payload is not None:
+            return payload
+        if is_tomb:
+            raise HTTPException(status_code=410, detail="该任务已被删除")
+        raise HTTPException(status_code=404, detail="找不到该任务")
+
     @app.delete("/api/jobs/{job_id}")
     async def remove_or_cancel_job(job_id: str, response: Response) -> dict[str, Any]:
         try:

@@ -166,5 +166,5 @@ flowchart TD
 
 使用 Windows 发布包时无需配置开发环境；开发者从源码运行（Git + `uv` + FFmpeg）见 [从源码运行](docs/ADVANCED.md#从源码运行)。
 
-- [进阶设置与排错](docs/ADVANCED.md) · [配置说明](docs/ADVANCED.md#配置校验) · [反馈问题](docs/ADVANCED.md#反馈问题)
+- [进阶设置与排错](docs/ADVANCED.md) · [本地自动化与 API 对接](docs/API.md) · [配置说明](docs/ADVANCED.md#配置校验) · [反馈问题](docs/ADVANCED.md#反馈问题)
 - [模型目录说明](models/README.md) · [打包与发布说明](packaging/README.md)

@@ -209,8 +209,7 @@ def run_cli(argv: list[str], *, paths: WorkspacePaths | None = None) -> int:
     bus = EventBus()
     if args.json_output:
         bus.subscribe_sync(
-            lambda ev: sys.stdout.write(json.dumps(ev.to_dict(), ensure_ascii=False) + "\n")
-            or sys.stdout.flush()
+            lambda ev: print(json.dumps(ev.to_dict(), ensure_ascii=False), flush=True)
         )
     else:
         bus.subscribe_sync(
