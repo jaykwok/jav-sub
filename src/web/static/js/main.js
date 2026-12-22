@@ -1,4 +1,4 @@
-// Application entrypoint: file queue, job submission, SSE sync, and online updater modal.
+// Application entrypoint: file queue, job submission, SSE sync, and update/storage/re-export modals.
 
 import { appendLogLine, byId, initInputPasteContextMenu, initLogControls, initThemeToggle, showToast } from './dom.js';
 import { connectEventStream, requestJson } from './api.js';

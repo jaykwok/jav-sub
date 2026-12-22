@@ -78,13 +78,7 @@ def peek_generation_archive(gen_dir_str: str) -> tuple[bool, bool]:
     bilingual_name = str(manifest.get("bilingual_filename") or "")
     if not bilingual_name or not (gen_dir / bilingual_name).is_file():
         return (False, False)
-    if "has_translation" in manifest:
-        return (True, bool(manifest.get("has_translation")))
-    # Backward compatibility for v1.1.6 manifests without explicit `has_translation`.
-    if "mode" in manifest:
-        return (True, str(manifest.get("mode")) != "ja_only")
-    srt_name = str(manifest.get("srt_filename") or "").lower()
-    return (True, not srt_name.endswith(".ja.srt"))
+    return (True, bool(manifest.get("has_translation")))
 
 
 def load_verified_bilingual_archive(gen_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -447,7 +441,7 @@ def publish_job_outputs(
         final_gen_dir = generations_root / f"gen-{run_id}"
         if final_gen_dir.exists():
             shutil.rmtree(final_gen_dir, ignore_errors=True)
-        os.replace(stage_dir, final_gen_dir)
+        replace_atomically(stage_dir, final_gen_dir)
         write_json_atomic(
             job_out_root / "latest.json",
             {"generation": final_gen_dir.name, "manifest": manifest},

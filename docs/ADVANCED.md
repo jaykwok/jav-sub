@@ -58,16 +58,17 @@
 
 ## API 翻译
 
-API 翻译使用 Responses 协议，所选接口必须支持 `/responses`；仅支持 Chat Completions 的端点不可用。
+API 翻译使用标准 OpenAI 兼容 Chat Completions 协议（`/chat/completions`），不发送思考/推理参数；字幕翻译场景推荐使用速度快、成本低的非思考模型。
 
 ### 常见服务配置
 
 | 服务 | Base URL 示例 | 模型名示例 |
 | --- | --- | --- |
-| OpenRouter（默认） | `https://openrouter.ai/api/v1` | `deepseek/deepseek-v4-flash` |
-| DeepSeek 官方 | `https://api.deepseek.com` | `deepseek-v4-flash` |
+| OpenRouter（默认） | `https://openrouter.ai/api/v1` | `deepseek/deepseek-v4.1-flash-1214` |
+| DeepSeek 官方 | `https://api.deepseek.com` | `deepseek-flash` |
+| OpenAI 官方 | `https://api.openai.com/v1` | `gpt-6-luna` |
 
-切换服务商时，先填写 API Key 与 Base URL，再点击模型旁的 **获取** 重新选择模型并保存。
+切换服务商时，先填写 API Key 与 Base URL，再点击模型旁的 **获取** 重新选择模型并保存。Base URL 包含路径段（如 `/v1`、`/api/v3`、`/api/paas/v4`、`/v1beta/openai`）时直接追加 `/chat/completions`，仅填写域名时自动补全 `/v1/chat/completions`。
 
 ### 结构化输出兼容
 
@@ -81,21 +82,21 @@ API 翻译使用 Responses 协议，所选接口必须支持 `/responses`；仅�
 
 ### 翻译分批与复译
 
-API 翻译与本地翻译均按批处理，遇到空译文、原文回显、假名残留或术语漏用时会自动触发局部复译。API 默认每批 200 条（6000 字上限），本地翻译默认每批 32 条（2400 字上限）并携带上下文邻句。
+API 翻译与本地翻译均按批处理，遇到空译文、原文回显、假名残留或术语漏用时会自动触发局部复译。API 默认每批 200 条（6000 字上限，结构化 JSON 输出）；本地翻译采用 Hy-MT3 官方分隔符小批协议（默认每批 12 条 / 1200 字上限，遇到超过 15 秒的静默场景切换自动断批），遇到分隔符数量不匹配或局部复译时自动退回官方原生单句上下文模板。
 
 ## 本地翻译
 
 默认使用本地翻译后端（`TRANSLATION_BACKEND=llamacpp`，搭配 `Hy-MT3-7B Q4`）：
 
 - **共享 CUDA 运行库**：MOSS 语音识别与本地翻译共用 `./models/runtime/llama-cpp/` 下的官方 Windows x64 CUDA 13.5 运行库（`b12977` 及配套 `cudart` DLL，约 630 MB），缺失时自动下载。
-- **自适应显存**：首次本地翻译自动下载 `Hy-MT3-7B-Q4_K_M.gguf`（约 4.8 GB）。`LLAMACPP_CTX_SIZE` 与 `LLAMACPP_PARALLEL` 默认为 `auto`，启动时根据空闲显存自动选档（8 GB 显卡常用 `4096 × 2 槽`，10–16+ GB 显卡自动扩展至 `6144/8192 × 3–4 槽`），也可在 `config/config.json` 填写整数覆盖。
+- **自适应显存**：首次本地翻译自动下载 `Hy-MT3-7B-Q4_K_M.gguf`（约 4.8 GB）。`LLAMACPP_CTX_SIZE` 与 `LLAMACPP_PARALLEL` 默认为 `auto`，启动时按模型 GGUF 几何参数与空闲显存自动推算并发槽数（每槽默认 `2048` 上下文、单句模式为 `1024`，8 GB 显卡常用 `4–5` 槽，12 GB+ 自动扩展至上限 `8` 槽），也可在 `config/config.json` 填写整数覆盖。
 - **离线覆盖**：如需手动提供运行库或权重，可将官方 Windows x64 CUDA 运行库解压到 `./models/runtime/llama-cpp/`（或在 `config/config.json` 设置 `LLAMACPP_SERVER_PATH`），并通过 `LLAMACPP_GGUF_PATH`（或 `LLAMACPP_MODEL_REPO` / `LLAMACPP_MODEL_FILE`）指定本地 GGUF 翻译模型。
 
 ## 翻译风格与词表
 
 以下设置对 **本地翻译** 与 **API 翻译** 均生效。在控制台 **翻译设置** 中可直接切换 `默认（忠实口语）` / `色气` / `自定义` 风格，点击 **微调** 可调整对应项（持久化到 `config/config.json`）：
 
-- `TRANSLATION_STYLE`：自定义翻译风格提示词（最多 400 字，留空走默认忠实口语）；仅用于设定语气与口吻，勿填写删句或修改 JSON 格式的指令。
+- `TRANSLATION_STYLE`：自定义翻译风格提示词（最多 400 字，留空走默认忠实口语）；仅用于设定语气与口吻，勿写删句、合并或改格式要求。
 - `TRANSLATION_TERM_MALE` / `TRANSLATION_TERM_FEMALE`：中文目标语言下的默认部位译词（默认 `肉棒` / `小穴`，最多 16 字）；自动覆盖常见平/片假名变体，留空则由模型按原文自译。
 - `TRANSLATION_CUSTOM_GLOSSARY`：自定义术语表，每行 `日文-译文`（也支持 `词1/词2-译文` 同义词合并写法），优先级高于默认部位译词。
 

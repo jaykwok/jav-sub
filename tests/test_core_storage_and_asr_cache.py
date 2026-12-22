@@ -88,58 +88,23 @@ def _create_hf_hub_revision(
     return (repo_dir, created_files)
 
 
-def test_sqlite_asr_cache_pragmas_migration_vacuum_validation_and_corruption(tmp_path: Path) -> None:
+def test_sqlite_asr_cache_pragmas_vacuum_validation_and_corruption(tmp_path: Path) -> None:
     ws = WorkspacePaths(tmp_path / "asr_cache_ws")
     ws.ensure_runtime_dirs()
     snap = SettingsManager(ws).current()
     sig = compute_asr_signature(snap)
     assert len(sig) == 24
 
-    # Seed valid legacy v1.1.x v3 JSON, valid silence v3 JSON, invalid [null] JSON, and obsolete v2 JSON.
     sha_v3 = "a" * 64
-    v3_path = ws.asr_cache_dir / sig / sha_v3[:2] / f"{sha_v3}.json"
-    v3_path.parent.mkdir(parents=True, exist_ok=True)
-    v3_path.write_text(
-        json.dumps(
-            {
-                "schema": ASR_CACHE_SCHEMA,
-                "segments": [{"start": 0.0, "end": 1.5, "speaker": "S01", "text": "おはよう"}],
-            },
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
-
     sha_silent = "e" * 64
-    silent_path = ws.asr_cache_dir / sig / sha_silent[:2] / f"{sha_silent}.json"
-    silent_path.parent.mkdir(parents=True, exist_ok=True)
-    silent_path.write_text(json.dumps({"schema": ASR_CACHE_SCHEMA, "segments": []}), encoding="utf-8")
-
-    sha_null = "f" * 64
-    null_path = ws.asr_cache_dir / sig / sha_null[:2] / f"{sha_null}.json"
-    null_path.parent.mkdir(parents=True, exist_ok=True)
-    null_path.write_text(json.dumps({"schema": ASR_CACHE_SCHEMA, "segments": [None]}), encoding="utf-8")
-
-    sha_v2 = "b" * 64
-    v2_path = ws.asr_cache_dir / sig / sha_v2[:2] / f"{sha_v2}.json"
-    v2_path.parent.mkdir(parents=True, exist_ok=True)
-    v2_path.write_text(
-        json.dumps({"schema": "moss_asr_chunk_v2", "segments": [{"start": 0.0, "end": 1.0, "text": "old"}]}),
-        encoding="utf-8",
-    )
-
-    with AsrChunkCache(ws.asr_cache_dir, workspace_root=ws.root) as cache:
+    with AsrChunkCache(ws.asr_cache_dir) as cache:
+        assert cache.put(sig, sha_v3, [{"start": 0.0, "end": 1.5, "speaker": "S01", "text": "おはよう"}])
         assert cache.get(sig, sha_v3) == [{"start": 0.0, "end": 1.5, "speaker": "S01", "text": "おはよう"}]
-        assert not v3_path.exists()
         # Real silence `[]` is preserved as a valid cache hit.
+        assert cache.put(sig, sha_silent, [])
         assert cache.get(sig, sha_silent) == []
-        assert not silent_path.exists()
         # `[null]` is rejected as malformed (NOT coerced into silence `[]`).
-        assert cache.get(sig, sha_null) is None
-        assert null_path.exists()
-        # Obsolete v2 JSON is never accepted.
-        assert cache.get(sig, sha_v2) is None
-        assert v2_path.exists()
+        assert cache.put(sig, "f" * 64, [None]) is False  # type: ignore[list-item]
 
     # Verify auto_vacuum=INCREMENTAL (2) and strict validation of malformed rows injected into SQLite.
     db_path = ws.asr_cache_dir / ASR_CACHE_DB_NAME
@@ -166,7 +131,7 @@ def test_sqlite_asr_cache_pragmas_migration_vacuum_validation_and_corruption(tmp
     finally:
         conn.close()
 
-    with AsrChunkCache(ws.asr_cache_dir, workspace_root=ws.root) as cache:
+    with AsrChunkCache(ws.asr_cache_dir) as cache:
         for key in ("bad_null", "bad_str_ts", "bad_nan", "bad_inf", "bad_order", "bad_bool", "bad_overflow"):
             assert cache.get(sig, key) is None
         # Real silence stored in SQLite still returns `[]`.
@@ -202,22 +167,29 @@ def test_sqlite_asr_cache_pragmas_migration_vacuum_validation_and_corruption(tmp
         conn.close()
     assert vac_db.stat().st_size < size_before
 
-    # Corrupt DB degrades gracefully without crashing ASR and preserves legacy JSON if migration fails.
-    sha_fallback = "c" * 64
-    fb_path = ws.asr_cache_dir / sig / sha_fallback[:2] / f"{sha_fallback}.json"
-    fb_path.parent.mkdir(parents=True, exist_ok=True)
-    fb_path.write_text(
-        json.dumps({"schema": ASR_CACHE_SCHEMA, "segments": [{"start": 0.0, "end": 0.8, "speaker": "S01", "text": "ok"}]}),
-        encoding="utf-8",
-    )
+    # Corrupt DB degrades gracefully without crashing ASR and releases file handle so Windows can unlink it.
     db_path.write_bytes(b"not-a-valid-sqlite-database-header!!!")
-    with AsrChunkCache(ws.asr_cache_dir, workspace_root=ws.root) as cache:
-        assert cache.get(sig, sha_fallback) == [{"start": 0.0, "end": 0.8, "speaker": "S01", "text": "ok"}]
-        assert fb_path.exists()
+    with AsrChunkCache(ws.asr_cache_dir) as cache:
+        assert cache.get(sig, sha_v3) is None
         assert cache.put(sig, "d" * 64, [{"start": 0.0, "end": 0.5, "speaker": "S01", "text": "x"}]) is False
+        db_path.unlink()
+    assert not db_path.exists()
+
+    # Storage cleanup covers retired LLM ceiling files (legacy_asr_cache) and active max_tokens.json (llm_cache).
+    legacy_ceil = ws.llm_cache_dir / "max_output_tokens.json"
+    active_ceil = ws.llm_cache_dir / "max_tokens.json"
+    legacy_ceil.write_text(json.dumps({"k1": 4096}), encoding="utf-8")
+    active_ceil.write_text(json.dumps({"k2": 8192}), encoding="utf-8")
+    prot = build_storage_protection(ws, snap)
+    scan_ceil = {c["id"]: c for c in scan_storage(ws, snap, prot)["categories"]}
+    assert scan_ceil["legacy_asr_cache"]["files"] >= 1
+    assert scan_ceil["llm_cache"]["files"] >= 1
+    clean_storage(ws, snap, prot, categories=["legacy_asr_cache", "llm_cache"])
+    assert not legacy_ceil.exists()
+    assert not active_ceil.exists()
 
 
-def test_ancestor_junction_blocks_storage_cleanup_and_asr_lazy_delete(tmp_path: Path) -> None:
+def test_ancestor_junction_blocks_storage_cleanup(tmp_path: Path) -> None:
     # 1. Ancestor Junction inside workspace: `cache/` -> `models/`
     ws = WorkspacePaths(tmp_path / "anc_junc_ws")
     ws.root.mkdir(parents=True)
@@ -253,11 +225,6 @@ def test_ancestor_junction_blocks_storage_cleanup_and_asr_lazy_delete(tmp_path: 
 
     clean_storage(ws, snap, prot, categories=["llm_cache", "asr_cache", "temp_and_uv"])
     assert precious_gguf.is_file()
-    assert model_asr_json.is_file()
-
-    # SQLite lazy migration can read relocated cache but MUST NOT delete legacy JSON across ancestor Junction.
-    with AsrChunkCache(ws.asr_cache_dir, workspace_root=ws.root) as cache:
-        assert cache.get(sig, sha) == [{"start": 0.0, "end": 1.0, "speaker": "", "text": "ok"}]
     assert model_asr_json.is_file()
 
     # 2. Ancestor Junction pointing outside workspace (`logs/` -> external folder)
@@ -345,6 +312,7 @@ def test_storage_unknown_user_files_and_manifest_ownership_protection(tmp_path: 
     ext_dir.mkdir()
     victim = ext_dir / "important.txt"
     victim.write_text("precious", encoding="utf-8")
+    ws.chunks_tmp_dir.mkdir(parents=True, exist_ok=True)
     _make_junction(ws.chunks_tmp_dir / "escape", ext_dir)
     (ws.chunks_tmp_dir / "chunk_0001.wav").write_bytes(b"1" * 1024)
     ws.updates_tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -648,7 +616,6 @@ def test_workspace_exclusive_maintenance_blocks_peer_and_bootstrap_no_cache(
     seen_cmds: list[list[str]] = []
     monkeypatch.setattr(bootstrap, "find_or_bootstrap_uv", lambda *_a, **_kw: Path("uv.exe"))
     monkeypatch.setattr(bootstrap, "verify_venv_imports", lambda *_a, **_kw: (True, ""))
-    monkeypatch.setattr(bootstrap, "prune_retired_v1_artifacts_once", lambda *_a, **_kw: None)
 
     class _Ok:
         returncode = 0

@@ -91,7 +91,7 @@ STORAGE_CATEGORIES: tuple[StorageCategorySpec, ...] = (
         id="legacy_asr_cache",
         group="recommended",
         label="旧版废弃缓存",
-        description="v1.0.x 与早期旧格式识别缓存，当前版本不再读取，可安全清理。",
+        description="v1.0.x 与早期旧格式识别/翻译缓存，当前版本不再读取，可安全清理。",
         default_checked=True,
     ),
     StorageCategorySpec(
@@ -833,7 +833,22 @@ def _scan_obsolete_models(
 class _ScopedRule:
     path: Path
     allowed_root: Path
-    mode: str  # "all_keep_root" | "all_rm_root" | "legacy12_asr" | "bucket_asr" | "llm_cache" | "old_logs" | "uv_cache"
+    mode: str  # "all_keep_root" | "all_rm_root" | "legacy12_asr" | "bucket_asr" | "llm_cache" | "output_archive" | "old_logs" | "uv_cache"
+
+
+def _is_ceiling_json_file(path: Path) -> bool:
+    if not path.is_file() or is_reparse_point(path):
+        return False
+    try:
+        if path.stat().st_size > 256 * 1024:
+            return False
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return isinstance(data, dict) and all(
+            isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool)
+            for k, v in data.items()
+        )
+    except (OSError, ValueError):
+        return False
 
 
 @dataclass(frozen=True)
@@ -1158,8 +1173,17 @@ def _build_category_plans(
         workspace_root=paths.root,
     )
 
-    # 1. legacy_asr_cache
+    # 1. legacy_asr_cache (retired v1.0.x/early v1.1.x ASR JSON + retired LLM ceiling files)
     legacy_rules = tuple(_ScopedRule(d, paths.asr_cache_dir, mode) for d, mode in legacy_asr_dirs)
+    legacy_extra_files: list[tuple[Path, Path]] = []
+    llm_safe = paths.llm_cache_dir.is_dir() and not has_reparse_point_between(
+        paths.llm_cache_dir, workspace_root=paths.root
+    )
+    if llm_safe:
+        for legacy_name in ("max_output_tokens.json", "translation_max_tokens.json"):
+            cand = paths.llm_cache_dir / legacy_name
+            if _is_ceiling_json_file(cand):
+                legacy_extra_files.append((cand, paths.llm_cache_dir))
 
     # 2. temp_and_uv
     temp_rules: list[_ScopedRule] = []
@@ -1201,8 +1225,12 @@ def _build_category_plans(
 
     # 5. llm_cache
     llm_rules: list[_ScopedRule] = []
-    if paths.llm_cache_dir.is_dir() and not has_reparse_point_between(paths.llm_cache_dir, workspace_root=paths.root):
+    llm_extra_files: list[tuple[Path, Path]] = []
+    if llm_safe:
         llm_rules.append(_ScopedRule(paths.llm_cache_dir, paths.llm_cache_dir, "llm_cache"))
+        ceiling_file = paths.llm_cache_dir / "max_tokens.json"
+        if _is_ceiling_json_file(ceiling_file):
+            llm_extra_files.append((ceiling_file, paths.llm_cache_dir))
 
     # 6. failed_and_leftovers
     failed_rules: list[_ScopedRule] = []
@@ -1232,11 +1260,11 @@ def _build_category_plans(
             pass
 
     return {
-        "legacy_asr_cache": _CategoryPlan(rules=legacy_rules),
+        "legacy_asr_cache": _CategoryPlan(rules=legacy_rules, extra_files=tuple(legacy_extra_files)),
         "temp_and_uv": _CategoryPlan(rules=tuple(temp_rules)),
         "old_logs": _CategoryPlan(rules=tuple(log_rules)),
         "asr_cache": _CategoryPlan(rules=asr_rules, extra_files=tuple(asr_db_files)),
-        "llm_cache": _CategoryPlan(rules=tuple(llm_rules)),
+        "llm_cache": _CategoryPlan(rules=tuple(llm_rules), extra_files=tuple(llm_extra_files)),
         "failed_and_leftovers": _CategoryPlan(rules=tuple(failed_rules)),
         "outputs": _CategoryPlan(rules=tuple(output_rules)),
     }

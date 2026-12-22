@@ -39,24 +39,10 @@ def is_chinese_target(target_lang: str) -> bool:
 def convert_chinese_variant(text: str, target_lang: str) -> str:
     if not text or not is_chinese_target(target_lang):
         return text
-    norm = (target_lang or "").strip()
-    if any(tok in norm for tok in ("繁體", "繁体", "Traditional", "zh-TW", "zh-HK")):
+    norm = (target_lang or "").strip().lower()
+    if any(tok in norm for tok in ("繁體", "繁体", "traditional", "zh-tw", "zh-hk", "zh-hant")):
         return _opencc_converter("s2twp").convert(text)
     return _opencc_converter("t2s").convert(text)
-
-
-def zh_display_units(text: str, *, ascii_alnum_weight: float = ASCII_ALNUM_WEIGHT) -> float:
-    units = 0.0
-    for ch in str(text or ""):
-        if ch == "\n":
-            continue
-        if ch.isascii() and ch.isalnum():
-            units += ascii_alnum_weight
-        elif ch.isascii():
-            units += ASCII_OTHER_WEIGHT
-        else:
-            units += 1.0
-    return units
 
 
 def _normalize_zh_line(line: str) -> str:

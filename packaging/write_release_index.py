@@ -1,9 +1,8 @@
 """Write the staged release's file index (release-files.json) into the payload.
 
 The launcher reads it on every start to move files an older release left behind
-out of src/ and bin/, which is what lets a user upgrade by extracting a new
-archive over the old folder. The schema lives in bootstrap.py, next to its only
-reader.
+out of src/, which lets a user upgrade by extracting a new archive over the old
+folder; `src/core/updater.py` also verifies it during online updates.
 
     uv run python packaging/write_release_index.py --payload dist/setup-payload/jav-sub
 """

@@ -17,11 +17,18 @@ from core.store import JobStore, NewJobRequest
 from llm import translator as translator_mod
 from llm.cache import build_film_cache_key
 from llm.prompt import (
+    LOCAL_BATCH_DELIMITER,
+    NO_KANA_PLAIN_GBNF,
     SourceContext,
     build_batch_messages,
     build_bounded_schema,
+    build_local_delimiter_messages,
+    build_local_single_messages,
     check_cue_issues,
+    map_hymt_target_lang,
     parse_glossary,
+    parse_local_delimiter_reply,
+    parse_local_single_reply,
     parse_translation_json,
     resolve_glossary_entries,
 )
@@ -37,15 +44,17 @@ def test_prompt_v41_focus_schema_and_response_parser() -> None:
         {"id": 2, "text": "ちんぽが気持ちいい。", "continues_from_previous": False, "continues_into_next": False},
     ]
     ctx = SourceContext(cues)
-    msgs = build_batch_messages(ctx, [1], target_lang="简体中文", glossary="ちんぽ-肉棒", compact=True)
+    msgs = build_batch_messages(ctx, [1], target_lang="简体中文", glossary="ちんぽ-肉棒")
     assert len(msgs) == 2
     assert "semantic_units" in msgs[1]["content"]
     assert '"role":"context_only"' in msgs[1]["content"]
 
-    schema = build_bounded_schema(cues, [1, 2], forbid_kana=True)
+    schema = build_bounded_schema([1, 2])
     items_schema = schema["properties"]["translations"]
-    assert items_schema["minItems"] == 2 and items_schema["maxItems"] == 2
-    assert "pattern" in items_schema["items"]["properties"]["text"]
+    assert items_schema["items"]["properties"]["id"]["enum"] == [1, 2]
+    assert "minItems" not in items_schema and "maxItems" not in items_schema
+    assert "maxLength" not in items_schema["items"]["properties"]["text"]
+    assert "pattern" not in items_schema["items"]["properties"]["text"]
 
     parsed = parse_translation_json(
         '<think>reasoning...</think>{"translations":[{"id":1,"text":"“男：今天放晴真好呢”"},{"id":2,"text":"肉棒好舒服"}]}',
@@ -97,10 +106,10 @@ def test_prompt_style_dynamic_terms_slash_glossary_and_cache_key() -> None:
 
     # Empty body terms omit the hardcoded Chinese wording note entirely.
     msgs_bare = build_batch_messages(
-        ctx, [0], target_lang="简体中文", term_male="", term_female="", compact=True
+        ctx, [0], target_lang="简体中文", term_male="", term_female=""
     )
     assert "性器官" not in msgs_bare[0]["content"]
-    assert "不加戏" in msgs_bare[0]["content"]
+    assert "如实表达" in msgs_bare[0]["content"]
 
     # Non-empty style relaxes tone lock in system prompt and appends gentle user instruction.
     msgs_styled = build_batch_messages(
@@ -110,15 +119,14 @@ def test_prompt_style_dynamic_terms_slash_glossary_and_cache_key() -> None:
         style="亲密对白直白撩人",
         term_male="肉棒",
         term_female="",
-        compact=True,
     )
-    assert "不加戏" not in msgs_styled[0]["content"]
+    assert "如实表达" not in msgs_styled[0]["content"]
     assert "中文默认用词为「肉棒」" in msgs_styled[0]["content"]
     assert "小穴" not in msgs_styled[0]["content"]
     assert "注意翻译的风格符合【亲密对白直白撩人】，日常普通对白保持自然通顺。" in msgs_styled[1]["content"]
 
     # Cache keys isolate style & Chinese body terms, while ignoring hidden Chinese terms for English.
-    base_kw = dict(backend="llamacpp", model_id="m", glossary="", reasoning_effort="none")
+    base_kw = dict(backend="llamacpp", model_id="m", glossary="")
     k_zh_a = build_film_cache_key(cues, target_lang="简体中文", style="", term_male="肉棒", term_female="小穴", **base_kw)
     k_zh_b = build_film_cache_key(cues, target_lang="简体中文", style="色气", term_male="肉棒", term_female="小穴", **base_kw)
     k_zh_c = build_film_cache_key(cues, target_lang="简体中文", style="", term_male="", term_female="小穴", **base_kw)
@@ -144,28 +152,169 @@ def test_translator_narrows_truncated_batches_and_repairs_kana(
     )
 
     cues = [{"id": i, "text": f"台詞テスト{i}です。"} for i in range(4)]
-    calls: list[tuple[list[int], bool]] = []
+    calls: list[list[int]] = []
 
     def _fake_openai(messages: list[dict[str, str]], *, schema: dict[str, Any], **_kw: Any) -> str:
         ids = schema["properties"]["translations"]["items"]["properties"]["id"]["enum"]
-        forbid = "pattern" in schema["properties"]["translations"]["items"]["properties"]["text"]
-        calls.append((list(ids), forbid))
+        calls.append(list(ids))
         if len(ids) > 2:
             raise translator_mod.ResponseTruncatedError("truncated")
         items = []
         for idx in ids:
             # Inject residual kana on cue 1 during first pass; fix it on repair pass.
-            if idx == 1 and len([c for c in calls if 1 in c[0]]) == 1:
+            if idx == 1 and len([c for c in calls if 1 in c]) == 1:
                 items.append({"id": idx, "text": "これは残留かな"})
             else:
                 items.append({"id": idx, "text": f"测试台词 {idx}"})
         return json.dumps({"translations": items}, ensure_ascii=False)
 
-    monkeypatch.setattr(translator_mod, "call_openai_responses", _fake_openai)
+    monkeypatch.setattr(translator_mod, "call_openai_chat", _fake_openai)
     translator = SubtitleTranslator(ws, gpu=translator_mod.GpuCoordinator())
     out = translator.translate_cues(cues, snap)
     assert out == ["测试台词 0", "测试台词 1", "测试台词 2", "测试台词 3"]
-    assert calls[0][0] == [0, 1, 2, 3]
+    assert calls[0] == [0, 1, 2, 3]
+
+    # HTTPStatusError (e.g., 401 auth failure) must propagate immediately without bisecting into TRANSLATION_FAILED.
+    import httpx
+    from core.errors import classify_job_error
+
+    auth_calls = 0
+
+    def _fail_401(*_a: Any, **_kw: Any) -> str:
+        nonlocal auth_calls
+        auth_calls += 1
+        req = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+        resp = httpx.Response(401, request=req, text="invalid key")
+        raise httpx.HTTPStatusError("401", request=req, response=resp)
+
+    monkeypatch.setattr(translator_mod, "call_openai_chat", _fail_401)
+    fresh_cues = [{"id": i, "text": f"新しい台詞{i}"} for i in range(4)]
+    with pytest.raises(httpx.HTTPStatusError) as exc_401:
+        translator.translate_cues(fresh_cues, snap)
+    assert auth_calls == 1
+    assert classify_job_error(exc_401.value)[0] == "API_AUTH_ERROR"
+
+    # Stage 1 repair TRANSLATION_FAILED on 1 suspect cue must soft-skip to Stage 2 instead of aborting.
+    def _stage1_fails_stage2_recovers(messages: list[dict[str, str]], *, schema: dict[str, Any], **_kw: Any) -> str:
+        ids = schema["properties"]["translations"]["items"]["properties"]["id"]["enum"]
+        user_msg = messages[1]["content"]
+        if "严禁输出任何日文" in user_msg:
+            return json.dumps({"translations": [{"id": i, "text": "修复成功"} for i in ids]}, ensure_ascii=False)
+        if "复译要求" in user_msg:
+            return '{"translations":[]}'
+        return json.dumps(
+            {"translations": [{"id": i, "text": "これは残留かな" if i == 0 else "正常译文"} for i in ids]},
+            ensure_ascii=False,
+        )
+
+    monkeypatch.setattr(translator_mod, "call_openai_chat", _stage1_fails_stage2_recovers)
+    repair_cues = [{"id": 0, "text": "修復テスト0"}, {"id": 1, "text": "修復テスト1"}]
+    repaired_out = translator.translate_cues(repair_cues, snap)
+    assert repaired_out == ["修复成功", "正常译文"]
+
+
+def test_openai_chat_transport_endpoints_payload_and_errors(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import httpx
+    from core.errors import AppError
+    import llm.transport as transport_mod
+
+    assert (
+        transport_mod._resolve_openai_endpoint("https://openrouter.ai/api/v1", "chat/completions")
+        == "https://openrouter.ai/api/v1/chat/completions"
+    )
+    assert (
+        transport_mod._resolve_openai_endpoint("https://api.deepseek.com", "chat/completions")
+        == "https://api.deepseek.com/v1/chat/completions"
+    )
+    assert (
+        transport_mod._resolve_openai_endpoint("https://ark.cn-beijing.volces.com/api/v3", "chat/completions")
+        == "https://ark.cn-beijing.volces.com/api/v3/chat/completions"
+    )
+    assert (
+        transport_mod._resolve_openai_endpoint("https://open.bigmodel.cn/api/paas/v4", "models")
+        == "https://open.bigmodel.cn/api/paas/v4/models"
+    )
+    assert (
+        transport_mod._resolve_openai_endpoint("https://proxy.example/v1/chat/completions", "chat/completions")
+        == "https://proxy.example/v1/chat/completions"
+    )
+
+    with pytest.raises(transport_mod.ResponseTruncatedError):
+        transport_mod._extract_chat_completion_text(
+            {"choices": [{"finish_reason": "length", "message": {"content": "{}"}}]}
+        )
+    with pytest.raises(AppError) as refusal_exc:
+        transport_mod._extract_chat_completion_text(
+            {"choices": [{"finish_reason": "stop", "message": {"refusal": "policy blocked"}}]}
+        )
+    assert refusal_exc.value.code == "CONTENT_POLICY_BLOCKED"
+    with pytest.raises(AppError) as filter_exc:
+        transport_mod._extract_chat_completion_text(
+            {"choices": [{"finish_reason": "content_filter", "message": {"content": ""}}]}
+        )
+    assert filter_exc.value.code == "CONTENT_POLICY_BLOCKED"
+    with pytest.raises(httpx.RemoteProtocolError):
+        transport_mod._extract_chat_completion_text({"error": {"code": 502, "message": "upstream bad gateway"}})
+    with pytest.raises(AppError) as embedded_policy_exc:
+        transport_mod._extract_chat_completion_text({"error": {"code": 400, "message": "blocked by content_policy"}})
+    assert embedded_policy_exc.value.code == "CONTENT_POLICY_BLOCKED"
+    m_ds = transport_mod._MAX_TOKENS_REJECT_RE.search("valid range of max_tokens is [1, 8192]")
+    assert m_ds is not None and m_ds.group(1) == "8192"
+
+    ws = WorkspacePaths(tmp_path / "chat_transport_ws")
+    ws.ensure_runtime_dirs()
+    snap = SettingsManager(ws).save(
+        {
+            "TRANSLATION_BACKEND": "openai",
+            "API_KEY": "sk-test-key",
+            "OPENAI_COMPATIBILITY_BASE_URL": "https://openrouter.ai/api/v1",
+            "LLM_MODEL_NAME": "gpt-4.1-mini",
+        }
+    )
+    store = transport_mod.MaxTokensCeilingStore(ws.llm_cache_dir / "max_tokens.json")
+    seen_reqs: list[tuple[str, dict[str, Any]]] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        seen_reqs.append((str(req.url), body))
+        if body["max_tokens"] > 4096:
+            return httpx.Response(400, text="max_tokens must be at most 4096")
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": '{"translations":[{"id":0,"text":"你好"}]}'},
+                    }
+                ]
+            },
+        )
+
+    monkeypatch.setattr(
+        transport_mod,
+        "build_async_http_client",
+        lambda *_a, **_kw: httpx.AsyncClient(transport=httpx.MockTransport(_handler)),
+    )
+    out = transport_mod.call_openai_chat(
+        [{"role": "system", "content": "sys"}, {"role": "user", "content": "usr"}],
+        schema={"type": "object", "properties": {}},
+        token_budget=8192,
+        snapshot=snap,
+        ceiling_store=store,
+    )
+    assert out == '{"translations":[{"id":0,"text":"你好"}]}'
+    assert len(seen_reqs) == 2
+    url, first_body = seen_reqs[0]
+    assert url == "https://openrouter.ai/api/v1/chat/completions"
+    assert first_body["response_format"]["type"] == "json_schema"
+    assert first_body["max_tokens"] == 8192
+    assert seen_reqs[1][1]["max_tokens"] == 4096
+    for forbidden_key in ("reasoning", "reasoning_effort", "thinking", "max_output_tokens"):
+        assert forbidden_key not in first_body
+    assert store.clamp("https://openrouter.ai/api/v1", "gpt-4.1-mini", 8192) == 4096
 
 
 def test_vram_planner_adapts_slots_to_8gb_and_16gb_cards(
@@ -175,9 +324,10 @@ def test_vram_planner_adapts_slots_to_8gb_and_16gb_cards(
     import llm.vram as vram_mod
 
     ws = WorkspacePaths(tmp_path / "vram_ws")
-    snap = SettingsManager(ws).current()
-    est_2_slot = estimate_vram_mib(DEFAULT_HYMT3_GEOMETRY, 2, 4096)
-    assert 5400 < est_2_slot < 6000
+    mgr = SettingsManager(ws)
+    snap = mgr.current()
+    est_4_slot = estimate_vram_mib(DEFAULT_HYMT3_GEOMETRY, 4, 2048)
+    assert 5600 < est_4_slot < 6000
 
     monkeypatch.setattr(
         vram_mod,
@@ -185,7 +335,21 @@ def test_vram_planner_adapts_slots_to_8gb_and_16gb_cards(
         lambda: [GpuDeviceInfo(index=0, name="RTX 4060 Ti", total_mb=8188, free_mb=7600, used_mb=588)],
     )
     plan_8g = plan_llama_vram(tmp_path / "missing.gguf", snap)
-    assert plan_8g.parallel == 2 and plan_8g.ctx_per_slot == 4096
+    assert plan_8g.ctx_per_slot == 2048 and 4 <= plan_8g.parallel <= 6
+
+    # Pure single-cue mode (batch_size=1) uses 1024 ctx/slot and fits up to 8 slots on 8 GB.
+    snap_single = snap.with_overrides(LLAMACPP_TRANSLATION_BATCH_SIZE=1)
+    plan_8g_single = plan_llama_vram(tmp_path / "missing.gguf", snap_single)
+    assert plan_8g_single.ctx_per_slot == 1024 and plan_8g_single.parallel == 8
+
+    # Tight free VRAM smoothly scales down to fewer slots without OOM.
+    monkeypatch.setattr(
+        vram_mod,
+        "probe_nvidia_gpus",
+        lambda: [GpuDeviceInfo(index=0, name="RTX 4060 Ti", total_mb=8188, free_mb=6200, used_mb=1988)],
+    )
+    plan_8g_tight = plan_llama_vram(tmp_path / "missing.gguf", snap)
+    assert plan_8g_tight.ctx_per_slot == 2048 and 1 <= plan_8g_tight.parallel < plan_8g.parallel
 
     monkeypatch.setattr(
         vram_mod,
@@ -193,7 +357,7 @@ def test_vram_planner_adapts_slots_to_8gb_and_16gb_cards(
         lambda: [GpuDeviceInfo(index=0, name="RTX 4080", total_mb=16376, free_mb=15200, used_mb=1176)],
     )
     plan_16g = plan_llama_vram(tmp_path / "missing.gguf", snap)
-    assert plan_16g.parallel == 4 and plan_16g.ctx_per_slot == 8192
+    assert plan_16g.parallel == 8 and plan_16g.ctx_per_slot == 2048
 
 
 def test_pipeline_runner_end_to_end_and_failed_audio_retention(
@@ -219,7 +383,9 @@ def test_pipeline_runner_end_to_end_and_failed_audio_retention(
 
     import pipeline.runner as runner_mod
 
-    monkeypatch.setattr(runner_mod, "probe_media_duration", lambda *_a, **_kw: 3.0)
+    from core.media import MediaProbeInfo
+
+    monkeypatch.setattr(runner_mod, "probe_media_info", lambda *_a, **_kw: MediaProbeInfo(duration_s=3.0))
     monkeypatch.setattr(runner_mod, "extract_audio_16k_wav", _fake_extract)
 
     # 1. Simulate ASR failure: extracted WAV must remain in tmp/jobs/<id>/audio/
@@ -331,30 +497,30 @@ def test_local_translator_adapts_sampling_and_budget_on_single_cue_truncation(
         _base_url: str,
         messages: list[dict[str, str]],
         *,
-        schema: dict[str, Any],
+        grammar: str = "",
         max_tokens: int,
         temperature: float = 0.7,
         repeat_penalty: float = 1.05,
         **_kw: Any,
     ) -> str:
+        assert len(messages) == 1 and messages[0]["role"] == "user"
         seen_calls.append(
             {
                 "max_tokens": max_tokens,
                 "temperature": temperature,
                 "repeat_penalty": repeat_penalty,
-                "user_len": len(messages[1]["content"]),
+                "grammar": grammar,
+                "user_len": len(messages[0]["content"]),
             }
         )
         if len(seen_calls) == 1:
             raise translator_mod.ResponseTruncatedError("本地 llama-server 输出达到长度上限被截断")
-        return json.dumps({"translations": [{"id": 0, "text": "这是一句很长的测试台词。"}]}, ensure_ascii=False)
+        return "这是一句很长的测试台词。"
 
     fake_plan = LlamaVramPlan(
-        ctx_per_slot=4096,
+        ctx_per_slot=2048,
         parallel=1,
-        total_ctx=4096,
-        focus_radius=4,
-        focus_context_chars=2400,
+        total_ctx=2048,
         estimated_vram_mib=5500.0,
     )
     fake_ep = LocalServerEndpoint(
@@ -378,7 +544,101 @@ def test_local_translator_adapts_sampling_and_budget_on_single_cue_truncation(
     assert seen_calls[1]["temperature"] < seen_calls[0]["temperature"]
     assert seen_calls[1]["repeat_penalty"] > seen_calls[0]["repeat_penalty"]
     assert seen_calls[1]["max_tokens"] > seen_calls[0]["max_tokens"]
-    assert seen_calls[1]["max_tokens"] <= 4096 - 256
+    assert seen_calls[1]["max_tokens"] <= 2048 - 256
+
+
+def test_local_native_delimiters_fallback_and_stage2_plain_gbnf(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from llm.local_server import LocalServerEndpoint
+    from llm.vram import LlamaVramPlan
+
+    assert map_hymt_target_lang("简体中文") == ("中文", True)
+    assert map_hymt_target_lang("繁體中文") == ("繁体中文", True)
+    assert map_hymt_target_lang("English") == ("English", False)
+
+    cues = [
+        {"id": 0, "start": 0.0, "end": 2.0, "text": "先輩、おはようございます。"},
+        {"id": 1, "start": 2.1, "end": 4.0, "text": "こんにちは。"},
+        {"id": 2, "start": 4.2, "end": 6.0, "text": "— 行こう！\n— 待って！"},
+    ]
+    gloss = resolve_glossary_entries("先輩-学长\n部長-部长", target_lang="简体中文")
+    delim_msgs = build_local_delimiter_messages(
+        cues, [0, 1, 2], target_lang="简体中文", glossary_entries=gloss, style="轻松自然"
+    )
+    assert len(delim_msgs) == 1 and delim_msgs[0]["role"] == "user"
+    assert "先輩 翻译成 学长" in delim_msgs[0]["content"]
+    assert "部長 翻译成 部长" not in delim_msgs[0]["content"]  # Per-batch filtered
+    assert "严格符合【轻松自然】" in delim_msgs[0]["content"]
+    assert "两行 `— `" in delim_msgs[0]["content"]
+    assert parse_local_delimiter_reply(
+        f"学长，早上好。\n{LOCAL_BATCH_DELIMITER}\n你好。\n{LOCAL_BATCH_DELIMITER}\n— 走吧！\n— 等等！",
+        [0, 1, 2],
+    ) == {0: "学长，早上好。", 1: "你好。", 2: "— 走吧！\n— 等等！"}
+
+    single_msgs = build_local_single_messages(cues, 1, target_lang="简体中文", glossary_entries=gloss)
+    assert len(single_msgs) == 1 and "【上下文对白】" in single_msgs[0]["content"]
+    assert parse_local_single_reply("<think>x</think>【待翻译台词】\n你好。") == "你好。"
+
+    # End-to-end local native flow: delimiter count mismatch falls back to single-cue,
+    # and residual kana triggers Stage 1 -> Stage 2 plain-text no-kana GBNF.
+    ws = WorkspacePaths(tmp_path / "local_delim_ws")
+    ws.ensure_runtime_dirs()
+    snap = SettingsManager(ws).save({"TRANSLATION_BACKEND": "llamacpp", "TRANSLATION_CUSTOM_GLOSSARY": "先輩-学长"})
+
+    fake_ep = LocalServerEndpoint(
+        base_url="http://127.0.0.1:19997",
+        model_path=tmp_path / "fake.gguf",
+        plan=LlamaVramPlan(2048, 2, 4096, 5600.0),
+    )
+    seen_grammars: list[str] = []
+
+    def _fake_llama(
+        _base_url: str,
+        messages: list[dict[str, str]],
+        *,
+        grammar: str = "",
+        **_kw: Any,
+    ) -> str:
+        seen_grammars.append(grammar)
+        content = messages[0]["content"]
+        # First call is Delimiters batch: simulate a 2-segment mismatch instead of 3.
+        if LOCAL_BATCH_DELIMITER in content:
+            return f"学长，早上好。\n{LOCAL_BATCH_DELIMITER}\n你好。"
+        if "【待翻译台词】\n先輩、おはようございます。" in content:
+            return "学长，早上好。"
+        if "【待翻译台词】\nこんにちは。" in content:
+            # Stage 2 GBNF fixes the stubborn kana echo.
+            return "你好。" if grammar == NO_KANA_PLAIN_GBNF else "こんにちは。"
+        return "— 走吧！\n— 等等！"
+
+    translator = SubtitleTranslator(ws, gpu=translator_mod.GpuCoordinator())
+    monkeypatch.setattr(translator_mod, "call_llamacpp_chat", _fake_llama)
+    monkeypatch.setattr(translator.local_server, "ensure_running", lambda *_a, **_kw: fake_ep)
+    monkeypatch.setattr(translator.local_server, "shutdown", lambda: True)
+
+    out = translator.translate_cues(cues, snap)
+    assert out == ["学长，早上好。", "你好。", "— 走吧！\n— 等等！"]
+    assert NO_KANA_PLAIN_GBNF in seen_grammars
+
+    # Local and OpenAI cache keys stay isolated by their respective prompt versions.
+    k_local = build_film_cache_key(cues, backend="llamacpp", model_id="m", target_lang="简体中文", glossary="")
+    k_api = build_film_cache_key(cues, backend="openai", model_id="m", target_lang="简体中文", glossary="")
+    assert k_local != k_api
+
+    # Scene-gap batching splits across long pauses (e.g. >15s) while keeping API batches unsplit.
+    gap_cues = [
+        {"id": 0, "start": 0.0, "end": 2.0, "text": "scene1-a"},
+        {"id": 1, "start": 3.0, "end": 5.0, "text": "scene1-b"},
+        {"id": 2, "start": 65.0, "end": 67.0, "text": "scene2-a"},
+        {"id": 3, "start": 68.0, "end": 70.0, "text": "scene2-b"},
+    ]
+    assert translator_mod.plan_translation_batches(
+        gap_cues, [0, 1, 2, 3], max_items=12, max_source_chars=1200, max_gap_s=15.0
+    ) == [[0, 1], [2, 3]]
+    assert translator_mod.plan_translation_batches(
+        gap_cues, [0, 1, 2, 3], max_items=12, max_source_chars=1200
+    ) == [[0, 1, 2, 3]]
 
 
 def test_local_translator_unloads_llama_server_even_on_error(
@@ -395,7 +655,7 @@ def test_local_translator_unloads_llama_server_even_on_error(
     fake_ep = LocalServerEndpoint(
         base_url="http://127.0.0.1:19998",
         model_path=tmp_path / "fake.gguf",
-        plan=LlamaVramPlan(4096, 1, 4096, 4, 2400, 5500.0),
+        plan=LlamaVramPlan(4096, 1, 4096, 5500.0),
     )
     translator = SubtitleTranslator(ws, gpu=translator_mod.GpuCoordinator())
     shutdown_calls: list[bool] = []
@@ -435,7 +695,7 @@ def test_empty_translation_reply_terminates_without_unbounded_recursion(
         assert call_count <= 20, "unbounded empty translation retry loop"
         return '{"translations":[]}'
 
-    monkeypatch.setattr(translator_mod, "call_openai_responses", _always_empty)
+    monkeypatch.setattr(translator_mod, "call_openai_chat", _always_empty)
     translator = SubtitleTranslator(ws, gpu=translator_mod.GpuCoordinator())
     with pytest.raises(AppError) as exc_info:
         translator.translate_cues(cues, snap)
@@ -443,10 +703,9 @@ def test_empty_translation_reply_terminates_without_unbounded_recursion(
     assert call_count <= 10
 
 
-def test_cache_model_identity_continuation_digest_and_prune_preserves_user_dirs(
+def test_cache_model_identity_and_continuation_digest(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    import bootstrap
     from core.hub import repo_dir_slug
 
     ws = WorkspacePaths(tmp_path / "id_ws")
@@ -503,24 +762,10 @@ def test_cache_model_identity_continuation_digest_and_prune_preserves_user_dirs(
     assert id_api1 != id_api2
     assert "secret" not in id_api1 and "xyz" not in id_api1
 
-    base_kw = dict(backend="llamacpp", model_id="m", target_lang="简体中文", glossary="", reasoning_effort="none")
+    base_kw = dict(backend="llamacpp", model_id="m", target_lang="简体中文", glossary="")
     k1 = build_film_cache_key([{"text": "今日は"}], **base_kw)
     k2 = build_film_cache_key([{"text": "今日は", "continues_into_next": True}], **base_kw)
     assert k1 != k2
-
-    # Retired artifact pruning only removes `.venv` packages, never `models/` or `cache/torch`.
-    user_model = tmp_path / "models" / "my-qwen3-asr.gguf"
-    torch_cache = tmp_path / "cache" / "torch" / "keep.bin"
-    old_pkg = tmp_path / ".venv" / "Lib" / "site-packages" / "torch"
-    user_model.parent.mkdir(parents=True)
-    torch_cache.parent.mkdir(parents=True)
-    old_pkg.mkdir(parents=True)
-    user_model.write_bytes(b"keep")
-    torch_cache.write_bytes(b"keep")
-    bootstrap.prune_retired_v1_artifacts_once(tmp_path)
-    assert user_model.is_file()
-    assert torch_cache.is_file()
-    assert not old_pkg.exists()
 
 
 def test_runner_marks_job_failed_when_log_init_raises(
@@ -950,7 +1195,9 @@ def test_asr_worker_bounded_degradation_limits_cuda_fatal_seam_and_retranslate_i
             wf.writeframes(np.zeros(16000 * 3, dtype=np.int16).tobytes())
         return out_wav
 
-    monkeypatch.setattr(runner_mod, "probe_media_duration", lambda *_a, **_kw: 3.0)
+    from core.media import MediaProbeInfo
+
+    monkeypatch.setattr(runner_mod, "probe_media_info", lambda *_a, **_kw: MediaProbeInfo(duration_s=3.0))
     monkeypatch.setattr(runner_mod, "extract_audio_16k_wav", _fake_extract)
 
     def _fake_transcribe_with_deg(

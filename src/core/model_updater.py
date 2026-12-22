@@ -141,10 +141,6 @@ class AsrModelPairInfo:
     superseded_bundled_pair: tuple[str, str] | None = None
     is_custom: bool = False
 
-    @property
-    def pair_key(self) -> str:
-        return make_pair_key(self.model_sha256, self.mmproj_sha256)
-
 
 def make_pair_key(model_sha256: str, mmproj_sha256: str) -> str:
     return f"{str(model_sha256 or '').strip().lower()}:{str(mmproj_sha256 or '').strip().lower()}"
@@ -226,7 +222,6 @@ def get_cached_file_sha256(
     *,
     allow_compute: bool = True,
     max_sync_bytes: int | None = None,
-    force_verify: bool = False,
     cancel_event: threading.Event | None = None,
 ) -> str:
     """Resolve a local GGUF file's SHA-256 via Hub blob name or `(size, mtime_ns)` cache."""
@@ -238,26 +233,44 @@ def get_cached_file_sha256(
     except OSError:
         return ""
 
-    if not force_verify and resolved.parent.name.lower() == "blobs" and _HEX64_RE.fullmatch(resolved.name):
+    if resolved.parent.name.lower() == "blobs" and _HEX64_RE.fullmatch(resolved.name):
         return resolved.name.lower()
 
     size, mtime_ns = int(st.st_size), int(st.st_mtime_ns)
-    if not force_verify:
-        with _HASH_CACHE_LOCK:
-            hit = _read_sha256_cache(paths.models_dir / GGUF_SHA256_CACHE_FILENAME).get(str(resolved).lower())
-        if (
-            hit
-            and int(hit.get("size", -1)) == size
-            and int(hit.get("mtime_ns", -1)) == mtime_ns
-            and _HEX64_RE.fullmatch(str(hit.get("sha256") or ""))
-        ):
-            return str(hit["sha256"]).lower()
+    with _HASH_CACHE_LOCK:
+        hit = _read_sha256_cache(paths.models_dir / GGUF_SHA256_CACHE_FILENAME).get(str(resolved).lower())
+    if (
+        hit
+        and int(hit.get("size", -1)) == size
+        and int(hit.get("mtime_ns", -1)) == mtime_ns
+        and _HEX64_RE.fullmatch(str(hit.get("sha256") or ""))
+    ):
+        return str(hit["sha256"]).lower()
 
     if not allow_compute or (max_sync_bytes is not None and size > max_sync_bytes):
         return ""
     sha = compute_file_sha256(resolved, cancel_event=cancel_event)
     _store_sha256_entry(paths, resolved, size, mtime_ns, sha)
     return sha
+
+
+def _serialize_manifest_path(paths: WorkspacePaths, target: Path) -> str:
+    models_root = paths.models_dir.resolve()
+    resolved = target.resolve()
+    try:
+        return resolved.relative_to(models_root).as_posix()
+    except ValueError:
+        return str(resolved)
+
+
+def _resolve_manifest_path(paths: WorkspacePaths, raw: str) -> Path:
+    text = str(raw or "").strip()
+    if not text:
+        return Path("")
+    p = Path(text)
+    if p.is_absolute():
+        return p
+    return (paths.models_dir / p).resolve()
 
 
 def read_active_asr_manifest(paths: WorkspacePaths) -> dict[str, Any] | None:
@@ -285,8 +298,8 @@ def write_active_asr_manifest(
         "revision": revision,
         "model_file": model_file,
         "mmproj_file": mmproj_file,
-        "model_path": str(m_res),
-        "mmproj_path": str(p_res),
+        "model_path": _serialize_manifest_path(paths, m_res),
+        "mmproj_path": _serialize_manifest_path(paths, p_res),
         "model_sha256": model_sha256.lower(),
         "mmproj_sha256": mmproj_sha256.lower(),
         "model_bytes": int(m_res.stat().st_size) if m_res.is_file() else 0,
@@ -383,7 +396,8 @@ def inspect_local_asr_pair(
         model_file,
         mmproj_file,
     ):
-        m_path, p_path = Path(str(manifest.get("model_path") or "")), Path(str(manifest.get("mmproj_path") or ""))
+        m_path = _resolve_manifest_path(paths, str(manifest.get("model_path") or ""))
+        p_path = _resolve_manifest_path(paths, str(manifest.get("mmproj_path") or ""))
         if _is_nonempty_file(m_path) and _is_nonempty_file(p_path):
             m_sha, p_sha = _pair_shas(m_path, p_path)
             if not m_sha and _HEX64_RE.fullmatch(str(manifest.get("model_sha256") or "")):

@@ -10,6 +10,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from core.errors import OutputConflictError
 from core.events import EventBus
 from core.gpu import probe_nvidia_gpus
 from core.hub import check_gguf_ready, check_llama_runtime_ready
@@ -198,6 +199,8 @@ def run_cli(argv: list[str], *, paths: WorkspacePaths | None = None) -> int:
             else:
                 for k, v in view.items():
                     print(f"{k}={v}")
+        if args.action == "validate":
+            return 0 if payload["ok"] else 2
         return 0 if not settings.file_error else 2
 
     # subcommand == "run"
@@ -254,9 +257,14 @@ def run_cli(argv: list[str], *, paths: WorkspacePaths | None = None) -> int:
         )
         reqs: list[NewJobRequest] = []
         for item in planned:
-            if item.conflict_reason == "batch" and not item.skipped and args.on_exists == "overwrite":
+            if item.conflict_reason in ("batch", "active") and not item.skipped and args.on_exists == "overwrite":
+                reason_desc = (
+                    "与本批次其他任务输出路径冲突"
+                    if item.conflict_reason == "batch"
+                    else "与队列中未结束任务的输出路径冲突"
+                )
                 msg = (
-                    f"[{item.input_path.name}] 与本批次其他任务输出路径冲突：{item.base_srt}。"
+                    f"[{item.input_path.name}] {reason_desc}：{item.base_srt}。"
                     "请使用 --on-exists rename（自动编号另存）或 --on-exists skip。"
                 )
                 if args.json_output:
@@ -303,7 +311,19 @@ def run_cli(argv: list[str], *, paths: WorkspacePaths | None = None) -> int:
             if cancel_ev.is_set():
                 exit_code = 130
                 break
-            claimed = store.submit_and_start(req)
+            try:
+                claimed = store.submit_and_start(req)
+            except OutputConflictError as exc:
+                msg = (
+                    f"[{req.video_path.name}] 与队列中未结束任务输出路径冲突：{exc.output_srt_path}。"
+                    "请先等待/取消对应任务，或改用 --on-exists rename / skip。"
+                )
+                if args.json_output:
+                    sys.stdout.write(json.dumps({"kind": "error", "message": msg}, ensure_ascii=False) + "\n")
+                    sys.stdout.flush()
+                else:
+                    print(msg, file=sys.stderr)
+                return 2
             res = runner.execute_job(str(claimed["job_id"]), cancel_event=cancel_ev, claimed_job=claimed)
             if res is not None:
                 results.append(res.__dict__)

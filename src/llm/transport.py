@@ -1,4 +1,4 @@
-"""Cancellable HTTP transports for `/responses` cloud APIs and local `llama-server`."""
+"""Cancellable HTTP transports for OpenAI-compatible `/chat/completions` APIs and local `llama-server`."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ _POLICY_REFUSAL_TOKENS = (
     "safety_system",
     "violates our usage",
 )
-_MAX_TOKENS_REJECT_RE = re.compile(r"(?:at most|maximum[^\d]{0,24}|<=\s*)(\d{3,7})", re.I)
+_MAX_TOKENS_REJECT_RE = re.compile(r"(?:at most\s+|maximum[^\d]{0,24}|<=\s*|\[\s*\d+\s*,\s*)(\d{3,7})", re.I)
 
 
 class ResponseTruncatedError(RuntimeError):
@@ -68,7 +68,7 @@ def run_async_cancellable(
 
 
 class MaxTokensCeilingStore:
-    """Persists learned provider `max_output_tokens` ceilings per `(base_url, model)`."""
+    """Persists learned provider `max_tokens` ceilings per `(base_url, model)`."""
 
     def __init__(self, path: Path) -> None:
         self.path = Path(path).resolve()
@@ -107,6 +107,10 @@ class MaxTokensCeilingStore:
             self._ceilings[key] = ceiling
             write_json_atomic(self.path, self._ceilings)
 
+    def clear(self) -> None:
+        with self._lock:
+            self._ceilings.clear()
+
 
 def _uses_json_object_mode(base_url: str, snapshot: ConfigSnapshot) -> bool:
     mode = str(snapshot.get("LLM_STRUCTURED_OUTPUT", "auto")).lower()
@@ -118,43 +122,85 @@ def _uses_json_object_mode(base_url: str, snapshot: ConfigSnapshot) -> bool:
     return host.endswith("deepseek.com")
 
 
-def _extract_responses_output_text(data: dict[str, Any]) -> str:
-    if data.get("status") == "incomplete":
-        reason = (data.get("incomplete_details") or {}).get("reason")
-        if reason in ("max_output_tokens", "length"):
-            raise ResponseTruncatedError("API 输出达到 max_output_tokens 上限被截断")
-
-    direct = data.get("output_text")
-    if isinstance(direct, str) and direct.strip():
-        return direct
-
-    parts: list[str] = []
-    for item in data.get("output") or []:
-        if not isinstance(item, dict):
-            continue
-        if item.get("type") == "message":
-            for block in item.get("content") or []:
-                if not isinstance(block, dict):
-                    continue
-                if block.get("type") == "refusal":
-                    raise AppError(
-                        "CONTENT_POLICY_BLOCKED",
-                        f"API 服务商内容审查拒绝了本次翻译请求：{str(block.get('refusal') or '')[:160]}",
-                    )
-                txt = block.get("text")
-                if isinstance(txt, str) and txt:
-                    parts.append(txt)
-    return "".join(parts)
+def _resolve_openai_endpoint(base_url: str, suffix: str) -> str:
+    clean_suffix = suffix.lstrip("/")
+    if base_url.endswith(f"/{clean_suffix}"):
+        return base_url
+    path = (urlsplit(base_url).path or "").strip("/")
+    if path:
+        return f"{base_url}/{clean_suffix}"
+    return f"{base_url}/v1/{clean_suffix}"
 
 
-def call_openai_responses(
+def _raise_embedded_api_error(api_err: dict[str, Any]) -> None:
+    err_msg = str(api_err.get("message") or api_err)[:240]
+    lower_err = err_msg.lower()
+    if any(tok in lower_err for tok in _POLICY_REFUSAL_TOKENS):
+        raise AppError(
+            "CONTENT_POLICY_BLOCKED",
+            f"API 服务商内容策略拦截了请求：{err_msg[:160]}",
+        )
+    code = api_err.get("code")
+    if isinstance(code, int) and code in (408, 429, 500, 502, 503, 504):
+        raise httpx.RemoteProtocolError(f"API 上游临时错误 ({code}): {err_msg}")
+    raise AppError("API_HTTP_ERROR", f"API 返回错误：{err_msg}")
+
+
+def _extract_chat_completion_text(data: dict[str, Any]) -> str:
+    top_err = data.get("error")
+    if isinstance(top_err, dict):
+        _raise_embedded_api_error(top_err)
+    choices = data.get("choices") or []
+    if not choices or not isinstance(choices[0], dict):
+        raise ResponseTruncatedError("API 返回了空 choices")
+    first = choices[0]
+    choice_err = first.get("error")
+    if isinstance(choice_err, dict):
+        _raise_embedded_api_error(choice_err)
+    finish_reason = str(first.get("finish_reason") or "").lower()
+    if finish_reason == "length":
+        raise ResponseTruncatedError("API 输出达到 max_tokens 上限被截断")
+    if finish_reason == "content_filter":
+        raise AppError(
+            "CONTENT_POLICY_BLOCKED",
+            "API 服务商内容审查拒绝了本次翻译请求，建议更换无审查模型或使用本地翻译。",
+        )
+
+    msg = first.get("message") if isinstance(first.get("message"), dict) else {}
+    refusal = msg.get("refusal")
+    if isinstance(refusal, str) and refusal.strip():
+        raise AppError(
+            "CONTENT_POLICY_BLOCKED",
+            f"API 服务商内容审查拒绝了本次翻译请求：{refusal.strip()[:160]}",
+        )
+
+    content = msg.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "refusal":
+                raise AppError(
+                    "CONTENT_POLICY_BLOCKED",
+                    f"API 服务商内容审查拒绝了本次翻译请求：{str(block.get('refusal') or '')[:160]}",
+                )
+            txt = block.get("text")
+            if isinstance(txt, str) and txt:
+                parts.append(txt)
+        return "".join(parts)
+    return ""
+
+
+def call_openai_chat(
     messages: list[dict[str, str]],
     *,
     schema: dict[str, Any],
     token_budget: int,
     snapshot: ConfigSnapshot,
     ceiling_store: MaxTokensCeilingStore,
-    reasoning_effort: str | None = None,
     cancel_event: threading.Event | None = None,
 ) -> str:
     api_key = snapshot.raw("API_KEY").strip() or os.getenv("OPENAI_API_KEY", "").strip()
@@ -162,44 +208,37 @@ def call_openai_responses(
         raise AppError("API_KEY_MISSING", "尚未填写 API Key，请在「翻译设置」中保存有效的 API Key。")
 
     base_url = normalize_base_url(snapshot.raw("OPENAI_COMPATIBILITY_BASE_URL"))
-    endpoint = base_url if base_url.endswith("/responses") else (
-        f"{base_url}/responses" if base_url.endswith("/v1") else f"{base_url}/v1/responses"
-    )
+    endpoint = _resolve_openai_endpoint(base_url, "chat/completions")
     model = snapshot.raw("LLM_MODEL_NAME").strip()
     if not model:
         raise AppError("MODEL_NAME_MISSING", "尚未选择 API 翻译模型，请在「翻译设置」中获取并保存模型。")
 
-    effort = reasoning_effort or str(snapshot.get("LLM_REASONING_EFFORT", "low"))
     max_cfg_cap = int(snapshot.get("TRANSLATION_MAX_TOKENS", 65536))
     eff_budget = ceiling_store.clamp(base_url, model, min(max_cfg_cap, int(token_budget)))
 
-    text_format: dict[str, Any] = (
+    response_format: dict[str, Any] = (
         {"type": "json_object"}
         if _uses_json_object_mode(base_url, snapshot)
         else {
             "type": "json_schema",
-            "name": "subtitle_translations",
-            "strict": True,
-            "schema": schema,
+            "json_schema": {
+                "name": "subtitle_translations",
+                "strict": True,
+                "schema": schema,
+            },
         }
     )
 
     body: dict[str, Any] = {
         "model": model,
-        "input": [
+        "messages": [
             {"role": m["role"], "content": m["content"]}
             for m in messages
         ],
-        "text": {"format": text_format},
-        "max_output_tokens": eff_budget,
+        "response_format": response_format,
+        "temperature": float(snapshot.get("LLM_TEMPERATURE", 0.6)),
+        "max_tokens": eff_budget,
     }
-    if effort in ("low", "high"):
-        body["reasoning"] = {"effort": effort}
-    elif effort == "none":
-        host = (urlsplit(base_url).hostname or "").lower()
-        if not host.endswith("deepseek.com"):
-            body["reasoning"] = {"effort": "none"}
-        body["temperature"] = float(snapshot.get("LLM_TEMPERATURE", 0.6))
 
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -207,7 +246,7 @@ def call_openai_responses(
     }
 
     async def _send_once(current_budget: int) -> str:
-        req_body = dict(body, max_output_tokens=current_budget)
+        req_body = dict(body, max_tokens=current_budget)
         async with build_async_http_client(
             snapshot,
             timeout_s=240.0,
@@ -223,20 +262,20 @@ def call_openai_responses(
                         "CONTENT_POLICY_BLOCKED",
                         f"API 服务商内容策略拦截了请求（HTTP {resp.status_code}），建议更换无审查模型或使用本地翻译。",
                     )
-                if resp.status_code == 400 and "max_output_tokens" in lower_err:
+                if resp.status_code == 400 and "max_tokens" in lower_err:
                     m = _MAX_TOKENS_REJECT_RE.search(err_text)
                     if m:
                         reported_cap = int(m.group(1))
                         if 256 <= reported_cap < current_budget:
                             resp2 = await client.post(
                                 endpoint,
-                                json=dict(body, max_output_tokens=reported_cap),
+                                json=dict(body, max_tokens=reported_cap),
                             )
                             resp2.raise_for_status()
                             ceiling_store.record_ceiling(base_url, model, reported_cap)
-                            return _extract_responses_output_text(resp2.json())
+                            return _extract_chat_completion_text(resp2.json())
                 resp.raise_for_status()
-            return _extract_responses_output_text(resp.json())
+            return _extract_chat_completion_text(resp.json())
 
     last_exc: Exception | None = None
     for attempt in range(3):
@@ -262,7 +301,7 @@ def call_llamacpp_chat(
     base_url: str,
     messages: list[dict[str, str]],
     *,
-    schema: dict[str, Any],
+    grammar: str = "",
     max_tokens: int,
     temperature: float = 0.7,
     repeat_penalty: float = 1.05,
@@ -276,16 +315,10 @@ def call_llamacpp_chat(
         "top_p": 0.6,
         "top_k": 20,
         "repeat_penalty": float(repeat_penalty),
-        "max_tokens": max(128, int(max_tokens)),
-        "response_format": {
-            "type": "json_schema",
-            "json_schema": {
-                "name": "subtitle_translations",
-                "strict": True,
-                "schema": schema,
-            },
-        },
+        "max_tokens": max(64, int(max_tokens)),
     }
+    if grammar:
+        payload["grammar"] = grammar
 
     async def _post() -> str:
         async with httpx.AsyncClient(
@@ -325,11 +358,12 @@ def fetch_available_models(
         raise AppError("API_KEY_MISSING", "请先填写 API Key")
     raw_base = base_url_override.strip() or snapshot.raw("OPENAI_COMPATIBILITY_BASE_URL")
     base_url = normalize_base_url(raw_base)
-    models_url = (
-        f"{base_url}/models"
-        if base_url.endswith("/v1")
-        else f"{base_url}/v1/models"
+    models_base = (
+        base_url[: -len("/chat/completions")]
+        if base_url.endswith("/chat/completions")
+        else base_url
     )
+    models_url = _resolve_openai_endpoint(models_base, "models")
 
     try:
         with build_sync_http_client(snapshot, timeout_s=20.0) as client:

@@ -17,7 +17,6 @@ DEFAULT_ASR_MODEL_SHA256 = "541d07fd47a3cbeab4ffd6c031d6ac0b09bff8031bd868983b7f
 DEFAULT_ASR_MODEL_BYTES = 1_198_182_720
 DEFAULT_ASR_MMPROJ_SHA256 = "671e91c24e2504016d5261661aa05aab90d2645682e78e3756af134c5affbdfc"
 DEFAULT_ASR_MMPROJ_BYTES = 628_667_392
-DEFAULT_ASR_MIN_PHYSICAL_VRAM_MB = 4096
 
 DEFAULT_MOSS_PROMPT = (
     "请将音频转写为文本，每一段需以起始时间戳和说话人编号"
@@ -25,18 +24,9 @@ DEFAULT_MOSS_PROMPT = (
     "并在段末标注结束时间戳，以清晰标明该段语音范围。"
 )
 
-DEFAULT_MOSS_CHUNK_MAX_S = 180.0
-DEFAULT_MOSS_CHUNK_MIN_S = 30.0
 DEFAULT_MOSS_DECODE_TOKENS_PER_SECOND = 22.0
 DEFAULT_MOSS_MIN_TOKENS = 256
 DEFAULT_MOSS_MAX_TOKENS_CAP = 16384
-DEFAULT_MOSS_TRANSCRIPTION_TIMEOUT_S = 600.0
-DEFAULT_MOSS_REPETITION_PENALTY = 1.10
-DEFAULT_MOSS_RECENT_REPEAT_WINDOW = 160
-DEFAULT_MOSS_RECENT_REPEAT_MIN_COUNT = 5
-DEFAULT_MOSS_RECENT_REPEAT_PENALTY = 0.60
-
-MOSS_TIMING_SOURCE = "moss_transcribe_diarize_ggml_v1"
 
 _TIMESTAMP_PATTERN = r"\d+(?::\d{1,2}){0,2}(?:\.\d+)?"
 _TIMESTAMP_FULL_RE = re.compile(rf"^{_TIMESTAMP_PATTERN}s?$", re.IGNORECASE)
@@ -193,11 +183,6 @@ def _collect_structural_headers(
                 continue
         i += 1
     return headers
-
-
-def has_moss_segment_headers(raw_text: str) -> bool:
-    tokens = _scan_moss_tokens(raw_text)
-    return any(kind == "speaker" for _ts, kind, _label in _collect_structural_headers(tokens))
 
 
 def has_moss_structural_markers(raw_text: str) -> bool:

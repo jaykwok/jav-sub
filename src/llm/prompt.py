@@ -1,4 +1,4 @@
-"""Unified JSON batch prompt contract (v4.1), glossary rules, and output checks."""
+"""Subtitle translation prompt contracts (API JSON v4.1 & local Hy-MT3 native v1), glossary rules, and output checks."""
 
 from __future__ import annotations
 
@@ -10,6 +10,9 @@ from typing import Any
 from subtitles.zh_style import is_chinese_target
 
 PROMPT_VERSION = "v4.1"
+LOCAL_PROMPT_VERSION = "hymt3-native-v1"
+LOCAL_BATCH_DELIMITER = "###"
+LOCAL_SCENE_GAP_S = 15.0
 
 AUTO_MALE_TERM_ROOTS: tuple[str, ...] = ("ちんぽ", "チンポ", "ちんちん", "チンチン")
 AUTO_FEMALE_TERM_ROOTS: tuple[str, ...] = ("まんこ", "マンコ")
@@ -17,7 +20,11 @@ AUTO_FEMALE_TERM_ROOTS: tuple[str, ...] = ("まんこ", "マンコ")
 # Fullwidth Hiragana (excluding ・ U+30FB and ー U+30FC), Fullwidth Katakana, Halfwidth Katakana.
 _KANA_CLASS = r"\u3041-\u3096\u309D-\u309F\u30A1-\u30FA\u30FD-\u30FF\uFF66-\uFF9F"
 _KANA_RE = re.compile(f"[{_KANA_CLASS}]")
-_NO_KANA_JSON_STRING_PATTERN = f'^[^{_KANA_CLASS}"\\\\\\u0000-\\u001F]+$'
+NO_KANA_PLAIN_GBNF = f"root ::= [^{_KANA_CLASS}]+"
+_LOCAL_HEADER_PREFIX_RE = re.compile(
+    r"^\s*(?:【(?:待翻译台词|待翻译文本|翻译结果|译文)】|翻译结果\s*[：:]|译文\s*[：:])\s*\n?",
+    re.I,
+)
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.S | re.I)
 _LEADING_ROLE_LABEL_RE = re.compile(
@@ -67,23 +74,6 @@ _SYSTEM_PROMPT_FULL = (
     "8. 若某条以 `— ` 包含两行同时说话的对白，译文同样保留两行 `— ` 对白结构。\n"
     "9. 只输出合法 JSON，不要 Markdown、不要解释、不要额外字段；思考过程不要写进最终 content。"
     '最终 content 必须是完整 JSON 对象，形如 {{"translations":[{{"id":0,"text":"..."}}]}}，条数严格匹配本次任务，且不能为空。'
-)
-
-_COMPACT_TONE_DEFAULT = "保留否定、条件、施受关系和原句语气，不加戏，不猜改原文，不一律折叠真实重复。"
-_COMPACT_TONE_STYLED = (
-    "保留否定、条件、施受关系，不猜改原文，不一律折叠真实重复。"
-    "在不改变原意的前提下，语气与口吻遵循本次任务中的风格要求，日常普通对白保持自然通顺。"
-)
-
-_SYSTEM_PROMPT_COMPACT = (
-    "你是日语字幕译者，目标语言是{target_lang}。含义完整准确优先于压缩和排版；"
-    "{tone_rule}"
-    "有读音依据的人名按日语读音罗马音化，缺少依据保留原名。"
-    "词汇表必须遵守；同一短句允许随语境变化。"
-    "字幕已按日语原文断句，按 requested_ids 逐条翻译，不重分、不漏译、不重复、不改时间轴。"
-    "semantic_units 仅帮助理解相邻分句，不要各自补成完整句。"
-    "cont_prev/cont_next 表示已确认的续句；双行 `— ` 对白保持双行。"
-    '只输出合法 JSON：{{"translations":[{{"id":0,"text":"..."}}]}}。'
 )
 
 
@@ -281,17 +271,11 @@ def build_system_prompt(
     style: str = "",
     term_male: str = "",
     term_female: str = "",
-    compact: bool = False,
 ) -> str:
     eff_lang = (target_lang or "简体中文").strip() or "简体中文"
     has_style = bool(normalize_style_text(style))
-    if compact:
-        template = _SYSTEM_PROMPT_COMPACT
-        tone_rule = _COMPACT_TONE_STYLED if has_style else _COMPACT_TONE_DEFAULT
-    else:
-        template = _SYSTEM_PROMPT_FULL
-        tone_rule = _FULL_TONE_STYLED if has_style else _FULL_TONE_DEFAULT
-    prompt = template.format(target_lang=eff_lang, tone_rule=tone_rule)
+    tone_rule = _FULL_TONE_STYLED if has_style else _FULL_TONE_DEFAULT
+    prompt = _SYSTEM_PROMPT_FULL.format(target_lang=eff_lang, tone_rule=tone_rule)
     if is_chinese_target(eff_lang):
         prompt += _build_default_terms_note(term_male, term_female)
     resolved = resolve_glossary_entries(
@@ -315,7 +299,6 @@ def build_batch_messages(
     style: str = "",
     term_male: str = "",
     term_female: str = "",
-    compact: bool = False,
     full_prefix_json: str | None = None,
     focus_radius: int = 4,
     focus_context_chars: int = 2400,
@@ -329,7 +312,6 @@ def build_batch_messages(
         style=norm_style,
         term_male=term_male,
         term_female=term_female,
-        compact=compact,
     )
     ids_json = json.dumps([int(i) for i in requested_ids], ensure_ascii=False)
     focus_data = source_context.focus(
@@ -382,41 +364,24 @@ def build_batch_messages(
 
 
 def build_bounded_schema(
-    cues: list[dict[str, Any]],
     requested_ids: list[int],
-    *,
-    forbid_kana: bool = False,
 ) -> dict[str, Any]:
-    longest = max(
-        (len(str(cues[i].get("text", ""))) for i in requested_ids if 0 <= i < len(cues)),
-        default=24,
-    )
-    max_len = max(48, int(longest * 2.2))
-    id_prop: dict[str, Any] = {
-        "type": "integer",
-        "enum": [int(i) for i in requested_ids],
-    }
-    text_prop: dict[str, Any] = {
-        "type": "string",
-        "maxLength": max_len,
-    }
-    if forbid_kana:
-        text_prop["pattern"] = _NO_KANA_JSON_STRING_PATTERN
-
+    """Build an OpenAI Structured Outputs (`strict: true`) compatible translation schema."""
     return {
         "type": "object",
         "additionalProperties": False,
         "properties": {
             "translations": {
                 "type": "array",
-                "minItems": len(requested_ids),
-                "maxItems": len(requested_ids),
                 "items": {
                     "type": "object",
                     "additionalProperties": False,
                     "properties": {
-                        "id": id_prop,
-                        "text": text_prop,
+                        "id": {
+                            "type": "integer",
+                            "enum": [int(i) for i in requested_ids],
+                        },
+                        "text": {"type": "string"},
                     },
                     "required": ["id", "text"],
                 },
@@ -429,16 +394,282 @@ def build_bounded_schema(
 def estimate_response_token_budget(
     cues: list[dict[str, Any]],
     requested_ids: list[int],
-    *,
-    reasoning_effort: str = "none",
-    is_local: bool = False,
 ) -> int:
     src_chars = sum(
         len(str(cues[i].get("text", ""))) for i in requested_ids if 0 <= i < len(cues)
     )
     body_tokens = int(src_chars * 1.8) + 32 * len(requested_ids) + 64
-    thinking_allowance = 0 if (is_local or reasoning_effort == "none") else 12288
-    return max(256, body_tokens + thinking_allowance)
+    return max(256, body_tokens)
+
+
+def map_hymt_target_lang(target_lang: str) -> tuple[str, bool]:
+    """Map UI target language label to Hy-MT3 model-card name and template language flag."""
+    raw = (target_lang or "").strip() or "简体中文"
+    low = raw.lower()
+    if any(t in raw for t in ("繁體", "繁体")) or any(
+        t in low for t in ("traditional", "zh-tw", "zh-hk", "zh-tr")
+    ):
+        return ("繁体中文", True)
+    if any(t in raw for t in ("中文", "简体")) or low in ("zh", "zh-cn", "zh-hans", "chinese"):
+        return ("中文", True)
+    if low in ("english", "en", "en-us", "en-gb") or raw == "英语":
+        return ("English", False)
+    return (raw, False)
+
+
+def _filter_glossary_for_text(
+    text: str,
+    glossary_entries: list[GlossaryEntry],
+) -> list[GlossaryEntry]:
+    if not text or not glossary_entries:
+        return []
+    custom = [e for e in glossary_entries if not e.is_auto]
+    auto = [e for e in glossary_entries if e.is_auto]
+    matched: list[GlossaryEntry] = []
+    masked = text
+    for entry in sorted(custom, key=lambda e: len(e.source), reverse=True):
+        if entry.source in masked:
+            matched.append(entry)
+            masked = masked.replace(entry.source, " ")
+    for entry in auto:
+        if entry.source in masked:
+            matched.append(entry)
+    return matched
+
+
+def build_local_delimiter_messages(
+    cues: list[dict[str, Any]],
+    requested_ids: list[int],
+    *,
+    target_lang: str = "简体中文",
+    glossary_entries: list[GlossaryEntry] = (),
+    style: str = "",
+    delimiter: str = LOCAL_BATCH_DELIMITER,
+) -> list[dict[str, str]]:
+    """Build single-user-turn Hy-MT3 official Delimiters prompt (no system role)."""
+    official_lang, use_zh = map_hymt_target_lang(target_lang)
+    norm_style = normalize_style_text(style)
+    lines = [str(cues[i].get("text", "")).strip() for i in requested_ids]
+    joined = f"\n{delimiter}\n".join(lines)
+    matched = _filter_glossary_for_text("\n".join(lines), list(glossary_entries))
+    has_dual = any("\n" in ln and ln.startswith(("—", "―", "-")) for ln in lines)
+
+    parts: list[str] = []
+    if use_zh:
+        if matched:
+            parts.append(
+                "参考下面的翻译：\n"
+                + "\n".join(f"{e.source} 翻译成 {e.target}" for e in matched)
+            )
+        instr_lines = [
+            f"请将以下连续影视对白字幕准确翻译为自然{official_lang}口语。",
+            f"你必须在译文中保留等量的分隔符 `{delimiter}`，绝对不可遗漏、合并或改变该符号，并注意分隔符的位置，只输出翻译结果，不要额外解释。",
+        ]
+        if norm_style:
+            instr_lines.append(f"注意翻译的风格要严格符合【{norm_style}】。")
+        if has_dual:
+            instr_lines.append("含两行 `— ` 的双人同时对白请保持两行 `— ` 格式。")
+        parts.append("\n".join(instr_lines) + "\n\n" + joined)
+    else:
+        if matched:
+            parts.append(
+                "Reference the following translations:\n"
+                + "\n".join(f"{e.source} translates to {e.target}" for e in matched)
+            )
+        instr_lines = [
+            f"Please accurately translate the following consecutive dialogue subtitles into natural {official_lang}.",
+            f"You must retain the exact same number of delimiters `{delimiter}` in the translation. "
+            "Strictly do not omit, merge, escape, or alter this symbol, and pay close attention to its placement. "
+            "Only output the translated result without any additional explanation.",
+        ]
+        if norm_style:
+            instr_lines.append(f"Note that the translation style must strictly conform to [{norm_style}].")
+        if has_dual:
+            instr_lines.append("Keep two-line `— ` simultaneous dialogue lines as two `— ` lines.")
+        parts.append("\n".join(instr_lines) + "\n\n" + joined)
+
+    return [{"role": "user", "content": "\n\n".join(parts)}]
+
+
+def parse_local_delimiter_reply(
+    raw_output: str,
+    requested_ids: list[int],
+    *,
+    delimiter: str = LOCAL_BATCH_DELIMITER,
+) -> dict[int, str]:
+    cleaned = _THINK_BLOCK_RE.sub("", raw_output or "")
+    close_idx = cleaned.lower().rfind("</think>")
+    if close_idx != -1:
+        cleaned = cleaned[close_idx + len("</think>") :]
+    cleaned = cleaned.strip()
+    if not cleaned:
+        raise FormatRetryError("本地翻译返回了空内容")
+    raw_parts = cleaned.split(delimiter)
+    if len(raw_parts) != len(requested_ids):
+        raise FormatRetryError(
+            f"本地分隔符条数不匹配（期望 {len(requested_ids)}，实际 {len(raw_parts)}）"
+        )
+    out: dict[int, str] = {}
+    for idx, part in zip(requested_ids, raw_parts):
+        norm = normalize_translated_line(part)
+        if norm is None:
+            raise FormatRetryError(f"本地分隔符译文第 {idx} 条为空")
+        out[int(idx)] = norm
+    return out
+
+
+def build_local_single_messages(
+    cues: list[dict[str, Any]],
+    cue_idx: int,
+    *,
+    target_lang: str = "简体中文",
+    glossary_entries: list[GlossaryEntry] = (),
+    style: str = "",
+    repair_hint: str = "",
+    include_context: bool = True,
+    radius: int = 3,
+    max_gap_s: float = LOCAL_SCENE_GAP_S,
+) -> list[dict[str, str]]:
+    """Build single-user-turn Hy-MT3 official Context + spoken-subtitle prompt for 1 cue."""
+    official_lang, use_zh = map_hymt_target_lang(target_lang)
+    norm_style = normalize_style_text(style)
+    cue = cues[cue_idx]
+    src = str(cue.get("text", "")).strip()
+
+    prev_lines: list[str] = []
+    next_lines: list[str] = []
+    if include_context and radius > 0:
+        has_times = "start" in cue and "end" in cue
+        cur_start = float(cue.get("start", 0.0))
+        prev_chars = 0
+        for k in range(cue_idx - 1, max(-1, cue_idx - radius - 1), -1):
+            other = cues[k]
+            if has_times and "end" in other and (cur_start - float(other.get("end", 0.0))) > max_gap_s:
+                break
+            txt = str(other.get("text", "")).strip()
+            if prev_chars + len(txt) > 240:
+                break
+            prev_lines.append(txt)
+            prev_chars += len(txt)
+            if has_times and "start" in other:
+                cur_start = float(other.get("start", 0.0))
+        prev_lines.reverse()
+
+        cur_end = float(cue.get("end", 0.0))
+        next_chars = 0
+        for k in range(cue_idx + 1, min(len(cues), cue_idx + radius + 1)):
+            other = cues[k]
+            if has_times and "start" in other and (float(other.get("start", 0.0)) - cur_end) > max_gap_s:
+                break
+            txt = str(other.get("text", "")).strip()
+            if next_chars + len(txt) > 240:
+                break
+            next_lines.append(txt)
+            next_chars += len(txt)
+            if has_times and "end" in other:
+                cur_end = float(other.get("end", 0.0))
+
+    matched = _filter_glossary_for_text(src, list(glossary_entries))
+    has_dual = "\n" in src and src.startswith(("—", "―", "-"))
+    is_cont = bool(cue.get("continues_from_previous") or cue.get("continues_into_next"))
+    has_bg = bool(prev_lines or next_lines)
+
+    parts: list[str] = []
+    if use_zh:
+        if has_bg:
+            bg = ["【上下文对白】"]
+            if prev_lines:
+                bg.append("前文：\n" + "\n".join(prev_lines))
+            if next_lines:
+                bg.append("后文：\n" + "\n".join(next_lines))
+            parts.append("\n".join(bg))
+        if matched:
+            parts.append(
+                "参考下面的翻译：\n"
+                + "\n".join(f"{e.source} 翻译成 {e.target}" for e in matched)
+            )
+        if has_bg:
+            instr_lines = [
+                f"请结合上下文对话场景，将下方【待翻译台词】翻译为自然的{official_lang}影视字幕口语。"
+                "注意按说话人的语气和真实含义意译（不要脱离语境按词典直译单个词），"
+                "只需要输出这一句的翻译结果，不要翻译上下文，不要额外解释。"
+            ]
+        else:
+            instr_lines = [
+                f"请将以下台词翻译为自然的{official_lang}影视字幕口语，只需要输出翻译后的结果，不要额外解释。"
+            ]
+        if norm_style:
+            instr_lines.append(f"注意翻译的风格要严格符合【{norm_style}】。")
+        if has_dual:
+            instr_lines.append("保留原有的两行 `— ` 双人对白格式。")
+        if is_cont:
+            instr_lines.append("本条是长句切分后的片段，请按上下文只译出本片段对应的半句，不要补入相邻片段的内容。")
+        if repair_hint:
+            instr_lines.append(repair_hint)
+        parts.append("\n".join(instr_lines))
+        parts.append(f"【待翻译台词】\n{src}" if has_bg else src)
+    else:
+        if has_bg:
+            bg = ["[Context Dialogue]"]
+            if prev_lines:
+                bg.append("Previous:\n" + "\n".join(prev_lines))
+            if next_lines:
+                bg.append("Next:\n" + "\n".join(next_lines))
+            parts.append("\n".join(bg))
+        if matched:
+            parts.append(
+                "Reference the following translations:\n"
+                + "\n".join(f"{e.source} translates to {e.target}" for e in matched)
+            )
+        if has_bg:
+            instr_lines = [
+                f"Taking the dialogue context into consideration, translate [Target Line] into natural spoken {official_lang} subtitles. "
+                "Translate idiomatically based on tone and intent rather than literally word-for-word. "
+                "Output ONLY the translation of [Target Line] without translating the context or adding explanation."
+            ]
+        else:
+            instr_lines = [
+                f"Translate the following dialogue line into natural spoken {official_lang} subtitles. "
+                "Output ONLY the translated result without any additional explanation."
+            ]
+        if norm_style:
+            instr_lines.append(f"Note that the translation style must strictly conform to [{norm_style}].")
+        if has_dual:
+            instr_lines.append("Keep the two-line `— ` simultaneous dialogue format.")
+        if is_cont:
+            instr_lines.append("This line is a split clause fragment; translate only this clause without pulling in adjacent lines.")
+        if repair_hint:
+            instr_lines.append(repair_hint)
+        parts.append("\n".join(instr_lines))
+        parts.append(f"[Target Line]\n{src}" if has_bg else src)
+
+    return [{"role": "user", "content": "\n\n".join(parts)}]
+
+
+def parse_local_single_reply(raw_output: str) -> str:
+    cleaned = _THINK_BLOCK_RE.sub("", raw_output or "")
+    close_idx = cleaned.lower().rfind("</think>")
+    if close_idx != -1:
+        cleaned = cleaned[close_idx + len("</think>") :]
+    cleaned = _LOCAL_HEADER_PREFIX_RE.sub("", cleaned.strip())
+    norm = normalize_translated_line(cleaned)
+    if norm is None:
+        raise FormatRetryError("本地单句翻译返回了空内容")
+    return norm
+
+
+def estimate_local_delimiter_budget(
+    cues: list[dict[str, Any]],
+    requested_ids: list[int],
+) -> int:
+    src_chars = sum(
+        len(str(cues[i].get("text", ""))) for i in requested_ids if 0 <= i < len(cues)
+    )
+    return max(256, int(src_chars * 2.4) + 16 * len(requested_ids) + 64)
+
+
+def estimate_local_single_budget(ja_text: str) -> int:
+    return max(64, int(len(str(ja_text or "")) * 3.0) + 48)
 
 
 def _strip_outer_quotes(text: str) -> str:

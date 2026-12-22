@@ -35,7 +35,7 @@ ROOT = (
     else Path(__file__).resolve().parent
 )
 
-USER_AGENT = "jav-sub/1.1.8"
+USER_AGENT = "jav-sub/1.1.9"
 GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/jaykwok/jav-sub/releases/latest"
 PYPI_UV_JSON_URL = "https://pypi.org/pypi/uv/json"
 PYPI_PROBE_HOST_URL = "https://pypi.org/simple/"
@@ -63,7 +63,6 @@ REQUIRED_IMPORTS = (
     "uvicorn",
     "webview",
 )
-RETIRED_SITE_PACKAGES = ("torch", "torchcodec", "transformers", "accelerate")
 FORBIDDEN_UPDATE_ROOTS = frozenset(
     {".venv", ".python", "models", "config", "outputs", "cache", "logs", "tmp", ".git"}
 )
@@ -288,7 +287,7 @@ def read_local_version(base: Path = ROOT) -> str:
             return m.group(1).strip()
     except OSError:
         pass
-    return "1.1.8"
+    return "1.1.9"
 
 
 def parse_semver(raw: str) -> tuple[int, int, int] | None:
@@ -422,9 +421,38 @@ class _Socks5HTTPConnection:
             raise
 
 
-def http_get_bytes(url: str, *, proxy_url: str = "", timeout: float = 30.0, max_bytes: int = 0) -> bytes:
+def is_allowed_release_url(url: str) -> bool:
+    parts = urlsplit((url or "").strip())
+    host = (parts.hostname or "").lower()
+    if parts.scheme == "http" and host in ("127.0.0.1", "localhost"):
+        return True
+    if parts.scheme != "https" or not host:
+        return False
+    return any(
+        host == suffix or host.endswith(f".{suffix}")
+        for suffix in ALLOWED_RELEASE_HOSTS
+    )
+
+
+class _StrictReleaseRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        if not is_allowed_release_url(newurl):
+            raise ValueError(f"拒绝重定向至非受信任更新地址：{newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def http_get_bytes(
+    url: str,
+    *,
+    proxy_url: str = "",
+    timeout: float = 30.0,
+    max_bytes: int = 0,
+    require_allowed_release_host: bool = False,
+) -> bytes:
     current_url = url
     for _redirect in range(6):
+        if require_allowed_release_host and not is_allowed_release_url(current_url):
+            raise ValueError(f"拒绝访问非受信任更新地址：{current_url}")
         parsed = urlsplit(current_url)
         if proxy_url and proxy_url.lower().startswith("socks5"):
             p = urlsplit(proxy_url)
@@ -495,6 +523,8 @@ def http_get_bytes(url: str, *, proxy_url: str = "", timeout: float = 30.0, max_
             return body[:max_bytes] if max_bytes > 0 else body
 
         handlers: list[Any] = []
+        if require_allowed_release_host:
+            handlers.append(_StrictReleaseRedirectHandler())
         if proxy_url:
             handlers.append(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
         else:
@@ -648,16 +678,6 @@ def maybe_prompt_first_run_proxy(base: Path, *, yes: bool) -> str:
     return entered
 
 
-def prune_retired_v1_artifacts_once(base: Path = ROOT) -> None:
-    """Clean retired v1.0.x PyTorch site-packages inside `.venv` without touching user `models/` or `cache/`."""
-    site_pkgs = base / ".venv" / "Lib" / "site-packages"
-    if site_pkgs.is_dir():
-        for pkg in RETIRED_SITE_PACKAGES:
-            shutil.rmtree(site_pkgs / pkg, ignore_errors=True)
-            for dist_info in site_pkgs.glob(f"{pkg}-*.dist-info"):
-                shutil.rmtree(dist_info, ignore_errors=True)
-
-
 def sync_environment(
     base: Path = ROOT,
     *,
@@ -697,7 +717,6 @@ def sync_environment(
     if not ok:
         raise RuntimeError(f"环境同步后依赖自检未通过：{problem}")
 
-    prune_retired_v1_artifacts_once(base)
     write_json_atomic(
         base / ".venv" / INSTALL_STAMP_FILE,
         {
@@ -1021,7 +1040,12 @@ def _resolve_asset_sha_cli(
     if sha_url:
         sha_txt: str | None = None
         try:
-            sha_txt = http_get_bytes(sha_url, proxy_url=proxy_url, timeout=20).decode("utf-8", errors="replace")
+            sha_txt = http_get_bytes(
+                sha_url,
+                proxy_url=proxy_url,
+                timeout=20,
+                require_allowed_release_host=True,
+            ).decode("utf-8", errors="replace")
         except urllib.error.HTTPError as exc:
             if not (ignore_404 and exc.code == 404):
                 raise
@@ -1061,7 +1085,13 @@ def _has_unfinished_jobs_in_db(base: Path) -> bool:
             conn.close()
 
 
-def run_cli_online_update(base: Path = ROOT, *, proxy_url: str = "", yes: bool = False) -> int:
+def run_cli_online_update(
+    base: Path = ROOT,
+    *,
+    proxy_url: str = "",
+    yes: bool = False,
+    out_applied: list[bool] | None = None,
+) -> int:
     if (base / ".git").exists():
         print("当前为 Git 源码目录，请使用 git pull 更新。")
         return 1
@@ -1076,7 +1106,12 @@ def run_cli_online_update(base: Path = ROOT, *, proxy_url: str = "", yes: bool =
     cur_sem = parse_semver(cur_ver) or (0, 0, 0)
     print(f"当前版本: v{cur_ver}，正在检查 GitHub 最新稳定版...", flush=True)
 
-    raw_rel = http_get_bytes(GITHUB_LATEST_RELEASE_URL, proxy_url=proxy_url, timeout=25)
+    raw_rel = http_get_bytes(
+        GITHUB_LATEST_RELEASE_URL,
+        proxy_url=proxy_url,
+        timeout=25,
+        require_allowed_release_host=True,
+    )
     rel = json.loads(raw_rel.decode("utf-8"))
     if rel.get("draft") or rel.get("prerelease"):
         print("当前已是最新稳定版。")
@@ -1112,7 +1147,12 @@ def run_cli_online_update(base: Path = ROOT, *, proxy_url: str = "", yes: bool =
     active_stage_dir: Path | None = None
 
     try:
-        man_bytes = http_get_bytes(man_url, proxy_url=proxy_url, timeout=30)
+        man_bytes = http_get_bytes(
+            man_url,
+            proxy_url=proxy_url,
+            timeout=30,
+            require_allowed_release_host=True,
+        )
         manifest = json.loads(man_bytes.decode("utf-8"))
         if not isinstance(manifest, dict) or manifest.get("schema") != RELEASE_MANIFEST_SCHEMA:
             raise RuntimeError("升级清单 schema 不匹配")
@@ -1144,7 +1184,12 @@ def run_cli_online_update(base: Path = ROOT, *, proxy_url: str = "", yes: bool =
                 print(f"正在下载 v{remote_ver} 轻量更新包...", flush=True)
                 light_bytes: bytes | None = None
                 try:
-                    light_bytes = http_get_bytes(light_url, proxy_url=proxy_url, timeout=180)
+                    light_bytes = http_get_bytes(
+                        light_url,
+                        proxy_url=proxy_url,
+                        timeout=180,
+                        require_allowed_release_host=True,
+                    )
                 except urllib.error.HTTPError as exc:
                     if exc.code != 404:
                         raise
@@ -1181,7 +1226,12 @@ def run_cli_online_update(base: Path = ROOT, *, proxy_url: str = "", yes: bool =
                 raise RuntimeError("无法获取升级包 SHA-256 摘要")
 
             print(f"正在下载 v{remote_ver} 完整更新包...", flush=True)
-            zip_bytes = http_get_bytes(zip_url, proxy_url=proxy_url, timeout=300)
+            zip_bytes = http_get_bytes(
+                zip_url,
+                proxy_url=proxy_url,
+                timeout=300,
+                require_allowed_release_host=True,
+            )
             if sha256_bytes(zip_bytes).lower() != expected_zip_sha:
                 raise RuntimeError("完整更新包 SHA-256 校验不匹配")
 
@@ -1216,6 +1266,8 @@ def run_cli_online_update(base: Path = ROOT, *, proxy_url: str = "", yes: bool =
     if outcome != "applied":
         raise RuntimeError(f"未能应用已暂存的更新 v{remote_ver}（状态: {outcome}）")
 
+    if out_applied is not None:
+        out_applied.append(True)
     print(f"已成功升级至 v{remote_ver}。", flush=True)
     return 0
 
@@ -1246,7 +1298,8 @@ def run_doctor(base: Path, *, proxy_url: str, yes: bool) -> int:
             cwd=str(base),
             **_child_console_kwargs(),
         )
-    return 0
+    print("[ERROR] 缺少 .venv/Scripts/python.exe，请先在项目根目录运行 uv sync 初始化环境。", file=sys.stderr)
+    return 1
 
 
 def _configure_utf8_stdio() -> None:
@@ -1315,8 +1368,9 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.update:
             _ensure_interactive_console()
-            rc = run_cli_online_update(ROOT, proxy_url=proxy, yes=args.yes)
-            if rc == 0 and not args.install_only and FROZEN:
+            applied: list[bool] = []
+            rc = run_cli_online_update(ROOT, proxy_url=proxy, yes=args.yes, out_applied=applied)
+            if rc == 0 and applied and not args.install_only and FROZEN:
                 _release_allocated_console()
                 return relaunch_clean_executable(ROOT, [a for a in raw_args if a != "--update"])
             return rc

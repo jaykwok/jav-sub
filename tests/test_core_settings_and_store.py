@@ -13,7 +13,6 @@ from core.settings import (
     SettingsManager,
     build_proxy_url,
     mask_secret,
-    parse_proxy_url,
     validate_proxy_host,
     validate_proxy_port,
 )
@@ -29,6 +28,7 @@ def test_settings_precedence_and_bounds_validation(monkeypatch: pytest.MonkeyPat
                 "TRANSLATION_BACKEND": "openai",
                 "SUBTITLE_LINGER_S": "-2.0",
                 "ASR_MOSS_DECODE_TOKENS_PER_SECOND": "-5.0",
+                "ASR_MAX_NEW_TOKENS": "auto",
                 "LLAMACPP_CTX_SIZE": "8192",
                 "API_KEY": "sk-1234567890abcdef",
             }
@@ -41,12 +41,14 @@ def test_settings_precedence_and_bounds_validation(monkeypatch: pytest.MonkeyPat
     snap = mgr.current()
     assert snap.translation_backend == "openai"
     assert snap.target_lang == "English"
-    # Cap-like setting clamps to minimum 0.0; rate setting falls back to default 22.0.
+    # Cap-like setting clamps to minimum 0.0; rate setting falls back to default 22.0;
+    # invalid opt_int falls back to None instead of clamping to 64.
     assert snap.get("SUBTITLE_LINGER_S") == 0.0
     assert snap.get("ASR_MOSS_DECODE_TOKENS_PER_SECOND") == 22.0
+    assert snap.get("ASR_MAX_NEW_TOKENS") is None
     assert snap.get("LLAMACPP_CTX_SIZE") == 8192
     assert mask_secret(snap.raw("API_KEY")) == "sk-1...cdef"
-    assert len(snap.issues) == 2
+    assert len(snap.issues) == 3
 
 
 def test_corrupt_config_json_is_never_clobbered_on_save(tmp_path: Path) -> None:
@@ -69,6 +71,7 @@ def test_settings_save_prunes_obsolete_keys_and_validates_style_bounds(tmp_path:
             {
                 "TARGET_LANG": "简体中文",
                 "TRANSLATION_GLOSSARY": "ちんぽ-肉棒",
+                "LLM_REASONING_EFFORT": "low",
                 "LEGACY_UNUSED_KEY": "stale",
                 "TRANSLATION_STYLE": "风" * 450,
                 "TRANSLATION_TERM_MALE": "词" * 24,
@@ -85,17 +88,25 @@ def test_settings_save_prunes_obsolete_keys_and_validates_style_bounds(tmp_path:
     assert len(snap.term_male) == 16
     assert {i.key for i in snap.issues} == {"TRANSLATION_STYLE", "TRANSLATION_TERM_MALE"}
 
+    # Startup reload immediately prunes obsolete keys from config/config.json while keeping valid keys.
+    pruned_on_reload = json.loads(ws.config_file.read_text(encoding="utf-8"))
+    assert "TRANSLATION_GLOSSARY" not in pruned_on_reload
+    assert "LLM_REASONING_EFFORT" not in pruned_on_reload
+    assert "LEGACY_UNUSED_KEY" not in pruned_on_reload
+    assert pruned_on_reload["TARGET_LANG"] == "简体中文"
+
     with pytest.raises(ValueError, match="未知配置项"):
         mgr.save({"UNKNOWN_SETTING_KEY": "1"})
 
-    # Clearing a default body term persists as empty string and prunes obsolete keys.
+    # Clearing a default body term persists as empty string and prunes any newly injected obsolete keys.
+    pruned_on_reload["LEGACY_AFTER_RELOAD"] = "stale2"
+    ws.config_file.write_text(json.dumps(pruned_on_reload), encoding="utf-8")
     saved = mgr.save({"TRANSLATION_TERM_MALE": "", "TRANSLATION_STYLE": "自然口语"})
     assert saved.term_male == ""
     assert saved.term_female == "小穴"
     assert saved.translation_style == "自然口语"
     on_disk = json.loads(ws.config_file.read_text(encoding="utf-8"))
-    assert "TRANSLATION_GLOSSARY" not in on_disk
-    assert "LEGACY_UNUSED_KEY" not in on_disk
+    assert "LEGACY_AFTER_RELOAD" not in on_disk
     assert on_disk["TRANSLATION_TERM_MALE"] == ""
 
 
@@ -109,7 +120,6 @@ def test_proxy_validation_and_url_roundtrip() -> None:
 
     url = build_proxy_url("socks5", "127.0.0.1", "1080")
     assert url == "socks5://127.0.0.1:1080"
-    assert parse_proxy_url(url) == ("socks5", "127.0.0.1", "1080")
 
 
 def test_workspace_instance_lock_preserves_failed_job_audio(tmp_path: Path) -> None:
@@ -426,10 +436,10 @@ def test_store_pause_guards_conflict_update_audio_and_cancel_priority(tmp_path: 
 
         # Cancelling the remaining paused job clears paused mode for future submissions.
         store.pause_all()
-        assert store.is_queue_paused() is True
+        assert store._is_queue_paused_in_tx() is True
         action2, _ = store.request_cancel(j2)
         assert action2 == "cancelled"
-        assert store.is_queue_paused() is False
+        assert store._is_queue_paused_in_tx() is False
         assert store.has_active_jobs() is False
 
         # submit_and_start inserts atomically as running so Web's claim_next_queued_job cannot steal CLI jobs.

@@ -131,7 +131,7 @@ def read_app_version(root: Path | None = None) -> str:
             return match.group(1).strip()
     except OSError:
         pass
-    return "1.1.8"
+    return "1.1.9"
 
 
 @dataclass(frozen=True)
@@ -232,7 +232,6 @@ class WorkspacePaths:
             self.logs_dir,
             self.job_logs_dir,
             self.jobs_tmp_dir,
-            self.chunks_tmp_dir,
             self.launcher_tmp_dir,
         ):
             directory.mkdir(parents=True, exist_ok=True)
@@ -434,7 +433,6 @@ class WorkspaceInstanceLock:
     def _sweep_disposable_tmp(self, *, preserve_job_ids: set[str]) -> None:
         if self.paths.chunks_tmp_dir.is_dir():
             shutil.rmtree(self.paths.chunks_tmp_dir, ignore_errors=True)
-            self.paths.chunks_tmp_dir.mkdir(parents=True, exist_ok=True)
         if self.paths.jobs_tmp_dir.is_dir():
             for child in list(self.paths.jobs_tmp_dir.iterdir()):
                 if child.name in preserve_job_ids:

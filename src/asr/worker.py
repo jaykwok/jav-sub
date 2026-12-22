@@ -33,7 +33,7 @@ from core.errors import (
 from core.gpu import GpuCoordinator, require_cuda_gpu, terminate_process_tree
 from core.hub import ensure_llama_runtime
 from core.model_updater import ensure_asr_model_pair, inspect_local_asr_pair
-from core.paths import WorkspacePaths, is_frozen, no_window_kwargs as _no_window_kwargs
+from core.paths import WorkspacePaths, no_window_kwargs as _no_window_kwargs
 from core.settings import ConfigSnapshot
 
 logger = logging.getLogger(__name__)
@@ -92,8 +92,6 @@ class AsrWorkerManager:
             self._idle_timer = timer
 
     def _spawn_worker_command(self) -> list[str]:
-        if is_frozen():
-            return [sys.executable, "--asr-worker"]
         return [sys.executable, "-m", "asr.worker"]
 
     def _ensure_worker_loaded(
@@ -150,6 +148,10 @@ class AsrWorkerManager:
         finally:
             log_handle.close()
 
+        with self._lock:
+            self._proc = proc
+            self._loaded_key = None
+
         resp = self._send_command(
             proc,
             {
@@ -163,14 +165,13 @@ class AsrWorkerManager:
             cancel_event=cancel_event,
         )
         if not resp.get("ok"):
-            terminate_process_tree(proc, timeout_s=4.0)
+            self.shutdown()
             err = str(resp.get("error") or "ASR worker 模型加载失败")
             if resp.get("fatal_cuda") or is_fatal_cuda_error(RuntimeError(err)):
                 raise FatalCudaError(err)
             raise AppError("ASR_LOAD_FAILED", err)
 
         with self._lock:
-            self._proc = proc
             self._loaded_key = desired_key
         return proc
 
@@ -210,7 +211,8 @@ class AsrWorkerManager:
                 raise JobCancelledError("任务已取消")
             if time.monotonic() >= deadline:
                 self.shutdown()
-                return {"ok": False, "timeout": True, "error": f"单块转写超时 (>{timeout_s:.0f}s)"}
+                action_label = "模型加载超时" if payload.get("op") == "load" else "单块转写超时"
+                return {"ok": False, "timeout": True, "error": f"{action_label} (>{timeout_s:.0f}s)"}
             worker_thread.join(timeout=0.1)
 
         if err_box:
@@ -234,7 +236,6 @@ class AsrWorkerManager:
         with AsrChunkCache(
             self.paths.asr_cache_dir,
             enabled=bool(snapshot.get("ASR_RESULT_CACHE_ENABLED", True)),
-            workspace_root=self.paths.root,
         ) as cache:
             return self._transcribe_chunks_with_cache(
                 chunks,
@@ -507,6 +508,15 @@ class AsrWorkerManager:
                 for attempt in range(attempts):
                     if cancel_event is not None and cancel_event.is_set():
                         raise JobCancelledError("任务已取消")
+                    if proc is None or (hasattr(proc, "poll") and proc.poll() is not None):
+                        proc = self._ensure_worker_loaded(
+                            runtime_dir,
+                            model_path,
+                            mmproj_path,
+                            model_sha256=model_sha256,
+                            mmproj_sha256=mmproj_sha256,
+                            cancel_event=cancel_event,
+                        )
                     cmd_payload: dict[str, Any] = {
                         "op": "transcribe",
                         "wav_path": str(wav_path),
@@ -535,14 +545,7 @@ class AsrWorkerManager:
                     if resp.get("fatal_cuda") or is_fatal_cuda_error(RuntimeError(err_msg)):
                         raise FatalCudaError(err_msg)
                     if resp.get("timeout"):
-                        proc = self._ensure_worker_loaded(
-                            runtime_dir,
-                            model_path,
-                            mmproj_path,
-                            model_sha256=model_sha256,
-                            mmproj_sha256=mmproj_sha256,
-                            cancel_event=cancel_event,
-                        )
+                        proc = None
                     if attempt + 1 < attempts:
                         logger.warning("%s failed on attempt %d, retrying: %s", label, attempt + 1, err_msg)
                 return (None, err_msg)
@@ -585,7 +588,6 @@ class AsrWorkerManager:
                         )
 
                     segs = list(resp.get("segments") or [])
-                    raw_text = str(resp.get("raw_text") or "")
                     trunc_flag = bool(resp.get("truncated_at_cap"))
                     loop_flag = bool(resp.get("loop_detected"))
                     used_enhanced_retry = bool(resp.get("used_enhanced_retry", False))
@@ -681,13 +683,7 @@ class AsrWorkerManager:
                             len(segs),
                         )
                     else:
-                        cache.put(
-                            sig,
-                            ch.pcm_sha256,
-                            segs,
-                            raw_text=raw_text,
-                            duration_s=ch.duration_s,
-                        )
+                        cache.put(sig, ch.pcm_sha256, segs)
 
                     done_count += 1
                     if on_stage is not None:
@@ -744,13 +740,7 @@ class AsrWorkerManager:
                     seam_segs = list(resp.get("segments") or [])
                     item["cached_segs"] = seam_segs
                     if not resp.get("used_enhanced_retry"):
-                        cache.put(
-                            sig,
-                            str(item["pcm_sha256"]),
-                            seam_segs,
-                            raw_text=str(resp.get("raw_text") or ""),
-                            duration_s=seam_dur,
-                        )
+                        cache.put(sig, str(item["pcm_sha256"]), seam_segs)
             finally:
                 _cleanup_seam_wavs(seams)
                 max_idle = float(snapshot.get("ASR_STAGE_WORKER_MAX_IDLE_S", 300.0))

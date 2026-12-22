@@ -12,11 +12,10 @@ import pytest
 
 from asr.cache import AsrChunkCache, compute_asr_signature
 from asr.chunking import (
-    find_energy_pause_runs,
-    plan_chunk_cuts,
+    analyze_wav_energy,
     plan_chunk_cuts_detailed,
+    plan_wav_chunk_specs,
     slice_seam_window_wav,
-    slice_wav_chunks,
 )
 from asr.moss_ggml_engine import (
     GGML_TYPE_BF16,
@@ -100,16 +99,17 @@ def test_streaming_pause_finder_and_wav_chunk_slicing(tmp_path: Path) -> None:
         wf.setframerate(sr)
         wf.writeframes(pcm.tobytes())
 
-    pauses, dur = find_energy_pause_runs(wav_file, min_pause_s=0.6)
-    assert dur == pytest.approx(64.0, abs=0.1)
-    assert len(pauses) == 2
+    profile = analyze_wav_energy(wav_file, min_pause_s=0.6)
+    assert profile.duration_s == pytest.approx(64.0, abs=0.1)
+    assert len(profile.pause_runs) == 2
 
-    spans = plan_chunk_cuts(pauses, dur, max_s=30.0, min_s=10.0)
+    detailed = plan_chunk_cuts_detailed(profile.pause_runs, profile.duration_s, max_s=30.0, min_s=10.0)
+    spans = [(p.start_s, p.end_s) for p in detailed]
     assert len(spans) == 3
-    chunks = slice_wav_chunks(wav_file, spans, tmp_path / "chunks")
+    chunks = plan_wav_chunk_specs(wav_file, spans)
     assert len(chunks) == 3
 
-    exact_tone_chunks = slice_wav_chunks(wav_file, [(0.0, 20.0), (44.0, 64.0)], tmp_path / "exact_chunks")
+    exact_tone_chunks = plan_wav_chunk_specs(wav_file, [(0.0, 20.0), (44.0, 64.0)])
     assert exact_tone_chunks[0].pcm_sha256 == exact_tone_chunks[1].pcm_sha256
 
     ws = WorkspacePaths(tmp_path / "ws")
@@ -118,6 +118,24 @@ def test_streaming_pause_finder_and_wav_chunk_slicing(tmp_path: Path) -> None:
     cache = AsrChunkCache(ws.asr_cache_dir)
     cache.put(sig, chunks[0].pcm_sha256, [{"start": 0.0, "end": 1.2, "speaker": "S01", "text": "テスト"}])
     assert cache.get(sig, chunks[0].pcm_sha256) == [{"start": 0.0, "end": 1.2, "speaker": "S01", "text": "テスト"}]
+
+    # Overlapping split turns stay strictly chronological and break interrupted continuation links.
+    interleaved = plan_source_cues(
+        [
+            {"start": 10.0, "end": 20.0, "speaker": "S01", "text": "最初の長いセリフだよ。後半のセリフも続くよ。"},
+            {"start": 12.0, "end": 13.5, "speaker": "S02", "text": "うん、そうだね。"},
+        ]
+    )
+    assert [c["speaker"] for c in interleaved] == ["S01", "S02", "S01"]
+    assert all(interleaved[i]["end"] < interleaved[i + 1]["start"] for i in range(len(interleaved) - 1))
+    assert interleaved[1]["start"] == pytest.approx(12.0, abs=0.5)
+    assert interleaved[2]["end"] - interleaved[2]["start"] > 1.0
+
+    # Lowercase Traditional Chinese targets stay Traditional instead of falling back to Simplified.
+    from subtitles.zh_style import convert_chinese_variant
+
+    assert convert_chinese_variant("简体软件", "zh-tw") == "簡體軟體"
+    assert convert_chinese_variant("简体软件", "traditional chinese") == "簡體軟體"
 
 
 def test_moss_segment_sentence_and_clause_planner_splits_long_turns_and_dual_speakers() -> None:
@@ -829,7 +847,8 @@ def test_plan_source_cues_vocalisation_filter_default_off_and_runs_dense_rules()
 
 
 def test_frame_ranged_chunk_specs_match_sliced_hashes_and_skip_disk_writes(tmp_path: Path) -> None:
-    from asr.chunking import plan_seam_window_spec, plan_wav_chunk_specs
+    import hashlib
+    from asr.chunking import plan_seam_window_spec
     from core.media import load_wav_16k_float32
 
     wav_file = tmp_path / "full.wav"
@@ -843,26 +862,34 @@ def test_frame_ranged_chunk_specs_match_sliced_hashes_and_skip_disk_writes(tmp_p
         wf.writeframes(pcm.tobytes())
 
     spans = [(0.0, 12.0), (12.0, 24.0)]
-    sliced_dir = tmp_path / "sliced"
-    sliced = slice_wav_chunks(wav_file, spans, sliced_dir, cut_kinds=["valley", "end"])
     planned = plan_wav_chunk_specs(wav_file, spans, cut_kinds=["valley", "end"])
+    assert len(planned) == 2
 
-    assert len(planned) == len(sliced) == 2
-    for p_spec, s_spec in zip(planned, sliced):
-        assert p_spec.wav_path == wav_file
-        assert p_spec.pcm_sha256 == s_spec.pcm_sha256
-        assert p_spec.duration_s == pytest.approx(s_spec.duration_s)
+    # Write reference sliced WAVs inline to verify exact PCM hash & audio parity.
+    ref_wavs: list[Path] = []
+    for idx, (s, e) in enumerate(spans):
+        ref_pcm = pcm[int(s * sr) : int(e * sr)]
+        ref_p = tmp_path / f"ref_{idx}.wav"
+        with wave.open(str(ref_p), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(ref_pcm.tobytes())
+        ref_wavs.append(ref_p)
+        assert planned[idx].wav_path == wav_file
+        assert planned[idx].pcm_sha256 == hashlib.sha256(ref_pcm.tobytes()).hexdigest()
+        assert planned[idx].duration_s == pytest.approx(e - s)
         arr_from_range = load_wav_16k_float32(
-            p_spec.wav_path, start_frame=p_spec.start_frame, end_frame=p_spec.end_frame
+            planned[idx].wav_path, start_frame=planned[idx].start_frame, end_frame=planned[idx].end_frame
         )
-        arr_from_slice = load_wav_16k_float32(s_spec.wav_path)
+        arr_from_slice = load_wav_16k_float32(ref_p)
         np.testing.assert_allclose(arr_from_range, arr_from_slice, atol=1e-6)
 
     # Seam window on shared full WAV needs zero temporary disk WAV and matches sliced seam hash.
     seam_fallback = tmp_path / "never_written_seam.wav"
     seam_ref = tmp_path / "ref_seam.wav"
     seam_planned = plan_seam_window_spec(planned[0], planned[1], seam_fallback, left_tail_s=4.0, right_head_s=4.0)
-    seam_sliced = slice_seam_window_wav(sliced[0].wav_path, sliced[1].wav_path, seam_ref, left_tail_s=4.0, right_head_s=4.0)
+    seam_sliced = slice_seam_window_wav(ref_wavs[0], ref_wavs[1], seam_ref, left_tail_s=4.0, right_head_s=4.0)
     assert seam_planned is not None and seam_sliced is not None
     assert seam_planned["ephemeral_wav"] is False
     assert not seam_fallback.exists()
@@ -874,6 +901,16 @@ def test_frame_ranged_chunk_specs_match_sliced_hashes_and_skip_disk_writes(tmp_p
     )
     seam_arr_ref = load_wav_16k_float32(seam_ref)
     np.testing.assert_allclose(seam_arr_range, seam_arr_ref, atol=1e-6)
+
+    # BOM-less UTF-16 LE and BE SRT files decode cleanly without hitting UTF-8 NUL garbage.
+    from subtitles.srt import load_srt_file
+
+    srt_text = "1\n00:00:01,000 --> 00:00:02,500\nおはよう\n"
+    for enc in ("utf-16-le", "utf-16-be"):
+        p = tmp_path / f"nobom_{enc}.srt"
+        p.write_bytes(srt_text.encode(enc))
+        cues = load_srt_file(p)
+        assert len(cues) == 1 and cues[0]["text"] == "おはよう"
 
 
 def test_srt_parser_handles_bom_cp932_tags_and_rejects_empty(tmp_path: Path) -> None:

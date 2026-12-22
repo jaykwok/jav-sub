@@ -1,4 +1,4 @@
-"""SQLite-backed content-addressed ASR chunk cache with LRU eviction and legacy migration."""
+"""SQLite-backed content-addressed ASR chunk cache with LRU eviction."""
 
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-from core.paths import is_reparse_point, is_safe_workspace_path
 from core.settings import ConfigSnapshot
 
 logger = logging.getLogger(__name__)
@@ -118,16 +117,8 @@ class AsrChunkCache:
         enabled: bool = True,
         max_entries: int = DEFAULT_MAX_CACHE_ENTRIES,
         max_bytes: int = DEFAULT_MAX_CACHE_BYTES,
-        workspace_root: Path | None = None,
     ) -> None:
-        # Preserve original lexical path before resolve() so ancestor junction checks remain intact.
         self.cache_root = Path(os.path.normpath(os.path.abspath(str(cache_root))))
-        if workspace_root is not None:
-            self._workspace_root = Path(os.path.normpath(os.path.abspath(str(workspace_root))))
-        elif self.cache_root.name.lower() == "asr" and self.cache_root.parent.name.lower() == "cache":
-            self._workspace_root = self.cache_root.parent.parent
-        else:
-            self._workspace_root = self.cache_root.parent
         self.db_path = self.cache_root / ASR_CACHE_DB_NAME
         self.enabled = bool(enabled)
         self.max_entries = max(1, int(max_entries))
@@ -143,9 +134,6 @@ class AsrChunkCache:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
 
-    def _legacy_entry_path(self, signature: str, pcm_sha256: str) -> Path:
-        return self.cache_root / signature / pcm_sha256[:2] / f"{pcm_sha256}.json"
-
     def _ensure_conn(self, *, create: bool) -> sqlite3.Connection | None:
         if not self.enabled or self._disabled_due_to_error:
             return None
@@ -153,6 +141,7 @@ class AsrChunkCache:
             return self._conn
         if not create and not self.db_path.is_file():
             return None
+        conn: sqlite3.Connection | None = None
         try:
             self.cache_root.mkdir(parents=True, exist_ok=True)
             conn = sqlite3.connect(str(self.db_path), timeout=5.0)
@@ -183,6 +172,11 @@ class AsrChunkCache:
             self._conn = conn
             return conn
         except (sqlite3.Error, OSError) as exc:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
             self._handle_db_error("open/init", exc)
             return None
 
@@ -207,110 +201,43 @@ class AsrChunkCache:
             except sqlite3.Error:
                 pass
 
-    def _try_remove_legacy_json(self, path: Path) -> None:
-        # Refuse lazy-migration deletion across any symlink/junction ancestor (including relocated cache dirs).
-        if not is_safe_workspace_path(
-            path,
-            allowed_root=self.cache_root,
-            workspace_root=self._workspace_root,
-        ):
-            logger.debug("跳过跨重解析点路径的旧 ASR JSON 回收：%s", path)
-            return
-        try:
-            path.unlink(missing_ok=True)
-            bucket_dir = path.parent
-            sig_dir = bucket_dir.parent
-            if (
-                bucket_dir != self.cache_root
-                and is_safe_workspace_path(
-                    bucket_dir,
-                    allowed_root=self.cache_root,
-                    workspace_root=self._workspace_root,
-                )
-                and bucket_dir.is_dir()
-            ):
-                try:
-                    bucket_dir.rmdir()
-                except OSError:
-                    return
-            if (
-                sig_dir != self.cache_root
-                and is_safe_workspace_path(
-                    sig_dir,
-                    allowed_root=self.cache_root,
-                    workspace_root=self._workspace_root,
-                )
-                and sig_dir.is_dir()
-            ):
-                try:
-                    sig_dir.rmdir()
-                except OSError:
-                    return
-        except OSError:
-            pass
-
-    def _read_legacy_json(self, signature: str, pcm_sha256: str) -> list[dict[str, Any]] | None:
-        if len(signature) != 24 or len(pcm_sha256) < 2:
-            return None
-        path = self._legacy_entry_path(signature, pcm_sha256)
-        if not path.is_file() or is_reparse_point(path):
-            return None
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
-        if not isinstance(data, dict) or data.get("schema") != ASR_CACHE_SCHEMA:
-            return None
-        segments = _validate_segments(data.get("segments"))
-        if segments is None:
-            logger.warning("旧 ASR JSON 缓存内容损坏，按未命中处理：%s/%s", signature, pcm_sha256[:8])
-            return None
-        # Migrate lazily into SQLite; delete legacy JSON only after DB commit succeeds and path is safe.
-        if self.put(signature, pcm_sha256, segments):
-            self._try_remove_legacy_json(path)
-        return segments
-
     def get(self, signature: str, pcm_sha256: str) -> list[dict[str, Any]] | None:
         if not self.enabled or not signature or not pcm_sha256:
             return None
         conn = self._ensure_conn(create=False)
-        if conn is not None:
-            try:
-                row = conn.execute(
-                    "SELECT segments_json, last_accessed_at FROM asr_chunks "
-                    "WHERE signature = ? AND pcm_sha256 = ? AND schema_ver = ?",
-                    (signature, pcm_sha256, ASR_CACHE_SCHEMA_VER),
-                ).fetchone()
-                if row is not None:
-                    raw_blob, last_accessed = row[0], int(row[1] or 0)
-                    raw_text = raw_blob.decode("utf-8") if isinstance(raw_blob, (bytes, bytearray)) else str(raw_blob)
-                    parsed = json.loads(raw_text)
-                    segments = _validate_segments(parsed)
-                    if segments is not None:
-                        now = int(time.time())
-                        if now - last_accessed >= _TOUCH_UPDATE_THRESHOLD_S:
-                            self._pending_touches.add((signature, pcm_sha256))
-                        return segments
-                    logger.warning("ASR 缓存条目内容损坏，按未命中处理：%s/%s", signature, pcm_sha256[:8])
-                    return None
-            except (UnicodeDecodeError, ValueError):
-                logger.warning("ASR 缓存条目 JSON 损坏，按未命中处理：%s/%s", signature, pcm_sha256[:8])
+        if conn is None:
+            return None
+        try:
+            row = conn.execute(
+                "SELECT segments_json, last_accessed_at FROM asr_chunks "
+                "WHERE signature = ? AND pcm_sha256 = ? AND schema_ver = ?",
+                (signature, pcm_sha256, ASR_CACHE_SCHEMA_VER),
+            ).fetchone()
+            if row is not None:
+                raw_blob, last_accessed = row[0], int(row[1] or 0)
+                raw_text = raw_blob.decode("utf-8") if isinstance(raw_blob, (bytes, bytearray)) else str(raw_blob)
+                parsed = json.loads(raw_text)
+                segments = _validate_segments(parsed)
+                if segments is not None:
+                    now = int(time.time())
+                    if now - last_accessed >= _TOUCH_UPDATE_THRESHOLD_S:
+                        self._pending_touches.add((signature, pcm_sha256))
+                    return segments
+                logger.warning("ASR 缓存条目内容损坏，按未命中处理：%s/%s", signature, pcm_sha256[:8])
                 return None
-            except sqlite3.Error as exc:
-                self._handle_db_error("read", exc)
-
-        return self._read_legacy_json(signature, pcm_sha256)
+        except (UnicodeDecodeError, ValueError):
+            logger.warning("ASR 缓存条目 JSON 损坏，按未命中处理：%s/%s", signature, pcm_sha256[:8])
+            return None
+        except sqlite3.Error as exc:
+            self._handle_db_error("read", exc)
+        return None
 
     def put(
         self,
         signature: str,
         pcm_sha256: str,
         segments: list[dict[str, Any]],
-        *,
-        raw_text: str = "",
-        duration_s: float = 0.0,
     ) -> bool:
-        del raw_text, duration_s  # Kept for signature compatibility; unused by cache reads.
         if not self.enabled or not signature or not pcm_sha256:
             return False
         validated = _validate_segments(segments)

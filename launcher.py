@@ -18,8 +18,7 @@ SRC_DIR = ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from core.gpu import probe_nvidia_gpus  # noqa: E402
-from core.paths import WorkspaceInstanceLock, default_paths, write_json_atomic  # noqa: E402
+from core.paths import WorkspaceInstanceLock, default_paths  # noqa: E402
 from core.settings import SettingsManager  # noqa: E402
 
 RESTART_FOR_UPDATE_EXIT_CODE = 42
@@ -55,61 +54,6 @@ def _configure_process_logging(logs_dir: Path) -> None:
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         handlers=[logging.FileHandler(log_file, encoding="utf-8")],
     )
-
-
-def _run_smoke_imports() -> int:
-    out_env = os.getenv("JAV_SUB_SMOKE_OUTPUT", "").strip()
-    try:
-        import ctypes
-        from asr import moss_ggml_engine, moss_mel, moss_spec
-        from core.media import find_media_tool
-        from web.app import create_app
-
-        assert ctypes.sizeof(moss_ggml_engine.LlamaModelParams) == 80
-        assert ctypes.sizeof(moss_ggml_engine.LlamaContextParams) == 176
-        ffmpeg = str(find_media_tool("ffmpeg"))
-        payload = {
-            "ok": True,
-            "ffmpeg": ffmpeg,
-            "abi": moss_ggml_engine.PINNED_LLAMACPP_ABI_TAG,
-            "asr_repo": moss_spec.DEFAULT_ASR_MODEL_REPO,
-            "modules": {
-                "moss_mel": moss_mel.__name__,
-                "web_app": create_app.__module__,
-            },
-        }
-        code = 0
-    except Exception as exc:
-        payload = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-        code = 1
-
-    if out_env:
-        write_json_atomic(Path(out_env), payload)
-    else:
-        print(json.dumps(payload, ensure_ascii=False))
-    return code
-
-
-def _run_cuda_probe() -> int:
-    gpus = probe_nvidia_gpus()
-    if not gpus:
-        print(json.dumps({"ok": False, "status": "missing", "message": "未检测到 NVIDIA CUDA 显卡"}, ensure_ascii=False))
-        return 1
-    dev = gpus[0]
-    print(
-        json.dumps(
-            {
-                "ok": dev.total_mb >= 4096,
-                "status": "ok" if dev.total_mb >= 8000 else "low_vram",
-                "device_name": dev.name,
-                "total_vram_mb": dev.total_mb,
-                "free_vram_mb": dev.free_mb,
-                "driver_version": dev.driver_version,
-            },
-            ensure_ascii=False,
-        )
-    )
-    return 0
 
 
 def _hide_console_window_if_requested(keep_console: bool) -> None:
@@ -161,14 +105,6 @@ def main(argv: list[str] | None = None) -> int:
     _configure_utf8_stdio()
     args = list(sys.argv[1:] if argv is None else argv)
 
-    if "--asr-worker" in args:
-        from asr.worker import run_worker_stdio_loop
-
-        return run_worker_stdio_loop()
-    if "--smoke-imports" in args:
-        return _run_smoke_imports()
-    if "--cuda-probe" in args:
-        return _run_cuda_probe()
     if args and args[0] in CLI_SUBCOMMANDS:
         from cli import run_cli
 

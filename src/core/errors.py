@@ -128,7 +128,7 @@ def classify_job_error(exc: BaseException) -> tuple[str, str]:
         if status == 404:
             return (
                 "API_ENDPOINT_NOT_FOUND",
-                "API 返回 HTTP 404，请检查 Base URL、模型名称及该服务是否支持 /responses 接口。",
+                "API 返回 HTTP 404，请检查 Base URL、模型名称及该服务是否支持 /chat/completions 接口。",
             )
         if status == 429:
             return ("API_RATE_LIMITED", "API 触发限流（HTTP 429），请调低并发请求数或稍后重试。")

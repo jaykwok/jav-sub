@@ -10,6 +10,7 @@ from typing import Any
 
 from core.paths import write_json_atomic
 from llm.prompt import (
+    LOCAL_PROMPT_VERSION,
     PROMPT_VERSION,
     normalize_glossary_text,
     normalize_style_text,
@@ -27,7 +28,6 @@ def build_film_cache_key(
     model_id: str,
     target_lang: str,
     glossary: str,
-    reasoning_effort: str,
     style: str = "",
     term_male: str = "",
     term_female: str = "",
@@ -51,7 +51,7 @@ def build_film_cache_key(
     zh_target = is_chinese_target(eff_lang)
     meta = {
         "schema": LLM_CACHE_SCHEMA,
-        "prompt": PROMPT_VERSION,
+        "prompt": LOCAL_PROMPT_VERSION if backend == "llamacpp" else PROMPT_VERSION,
         "cue_digest": cue_digest.hexdigest(),
         "cue_count": len(cues),
         "backend": backend,
@@ -61,7 +61,6 @@ def build_film_cache_key(
         "term_male": normalize_term_text(term_male) if zh_target else "",
         "term_female": normalize_term_text(term_female) if zh_target else "",
         "glossary": normalize_glossary_text(glossary),
-        "effort": reasoning_effort if backend == "openai" else "local",
     }
     return hashlib.blake2b(
         json.dumps(meta, sort_keys=True, ensure_ascii=False).encode("utf-8"),

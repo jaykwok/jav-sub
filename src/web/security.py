@@ -24,7 +24,12 @@ def extract_hostname(raw_host_or_url: str, *, is_url: bool = False) -> str | Non
         return None
     if value.lower() == "null":
         return "null"
-    parsed = urlsplit(value if is_url else f"http://{value}")
+    if not is_url and any(ch in value for ch in ("@", "/", "?", "#", " ", "\t")):
+        return None
+    try:
+        parsed = urlsplit(value if is_url else f"http://{value}")
+    except ValueError:
+        return None
     host = (parsed.hostname or "").strip().lower()
     return host or None
 

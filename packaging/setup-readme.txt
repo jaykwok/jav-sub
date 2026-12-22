@@ -81,6 +81,7 @@ https://developer.microsoft.com/en-us/microsoft-edge/webview2/
   jav-sub-cli.cmd --update                    检查并在线覆盖升级到最新稳定版
   jav-sub-cli.cmd --doctor                    环境自检与依赖修复
   jav-sub-cli.cmd --keep-console              窗口打开后保留命令行窗口
+  jav-sub-cli.cmd --no-window                 启动常驻本地 HTTP + SSE 服务（不打开桌面窗口）
   jav-sub-cli.cmd --proxy http://127.0.0.1:7890  指定代理启动
   jav-sub-cli.cmd --yes                       自动确认交互提示
   jav-sub-cli.cmd --reinstall                 重新安装 .venv 运行环境

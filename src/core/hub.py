@@ -25,6 +25,7 @@ from core.paths import (
     has_reparse_point_between,
     is_reparse_point,
     no_window_kwargs as _no_window_kwargs,
+    read_app_version,
     replace_atomically,
     write_json_atomic,
 )
@@ -32,10 +33,11 @@ from core.settings import ConfigSnapshot
 
 logger = logging.getLogger(__name__)
 
-USER_AGENT = "jav-sub/1.1.6"
+USER_AGENT = f"jav-sub/{read_app_version()}"
 PINNED_LLAMACPP_VERSION = "v1.1.1"
 PINNED_LLAMACPP_ABI_TAG = "b12977"
 REQUIRED_GGML_DLLS = ("ggml.dll", "ggml-base.dll", "ggml-cuda.dll", "llama.dll")
+REQUIRED_CUDA_DLL = "cublas64_13.dll"
 
 
 @dataclass(frozen=True)
@@ -92,6 +94,13 @@ def is_rate_limit_response(resp: httpx.Response) -> bool:
 def format_network_error(exc: Exception, *, action: str) -> tuple[str, str]:
     """Map low-level httpx/update errors to `(friendly_message, raw_detail)`."""
     raw = f"{type(exc).__name__}: {exc}".strip()
+    if isinstance(exc, AppError):
+        cause = exc.__cause__
+        if isinstance(cause, httpx.HTTPError):
+            return format_network_error(cause, action=action)
+        return (f"{action}失败：{exc.user_message}", raw)
+    if isinstance(exc, FatalCudaError):
+        return (f"{action}失败：{exc}", raw)
     if isinstance(exc, httpx.HTTPStatusError):
         code = exc.response.status_code
         if is_rate_limit_response(exc.response):
@@ -604,19 +613,21 @@ def _runtime_missing_reason(runtime_dir: Path, *, require_ggml_dlls: bool = True
         return "missing_dir"
     if _server_exe_in_dir(runtime_dir) is None:
         return "missing_server"
-    if os.name == "nt":
-        if require_ggml_dlls and not all((runtime_dir / dll).is_file() for dll in REQUIRED_GGML_DLLS):
-            return "missing_ggml_dlls"
-        if not any(runtime_dir.glob("cublas64_*.dll")):
-            return "missing_cudart"
     meta_file = runtime_dir / "install-meta.json"
     if meta_file.is_file():
         try:
             meta = json.loads(meta_file.read_text(encoding="utf-8"))
-            if isinstance(meta, dict) and meta.get("tag") not in ("", PINNED_LLAMACPP_ABI_TAG):
+            if not isinstance(meta, dict):
+                return "corrupt_meta"
+            if meta.get("tag") not in ("", PINNED_LLAMACPP_ABI_TAG):
                 return "version_mismatch"
         except (OSError, ValueError):
             return "corrupt_meta"
+    if os.name == "nt":
+        if require_ggml_dlls and not all((runtime_dir / dll).is_file() for dll in REQUIRED_GGML_DLLS):
+            return "missing_ggml_dlls"
+        if not (runtime_dir / REQUIRED_CUDA_DLL).is_file():
+            return "missing_cudart"
     return None
 
 
@@ -751,7 +762,9 @@ def stream_download_verified(
             time.sleep(1.5 * (attempt + 1))
 
     assert last_err is not None
-    raise (on_failed(last_err) if on_failed is not None else last_err)
+    if on_failed is not None:
+        raise on_failed(last_err) from last_err
+    raise last_err
 
 
 def _download_verified_zip(
@@ -880,14 +893,14 @@ def ensure_llama_runtime(
                 _extract_zip_flat_or_safe(core_zip, stage_extract)
                 core_zip.unlink(missing_ok=True)
 
-                # Reuse existing cudart DLLs on version upgrades when available.
-                if runtime_dir.is_dir():
+                # Reuse existing CUDA 13 cudart DLLs on version upgrades when available.
+                if runtime_dir.is_dir() and (runtime_dir / REQUIRED_CUDA_DLL).is_file():
                     for dll in runtime_dir.glob("cu*.dll"):
                         target_dll = stage_extract / dll.name
                         if not target_dll.exists():
                             shutil.copy2(dll, target_dll)
 
-            if os.name == "nt" and not any(stage_extract.glob("cublas64_*.dll")):
+            if os.name == "nt" and not (stage_extract / REQUIRED_CUDA_DLL).is_file():
                 cudart_zip = stage_root / PINNED_CUDA13_RUNTIME.cudart_name
                 _download_verified_zip(
                     client,

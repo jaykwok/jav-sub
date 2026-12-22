@@ -14,13 +14,10 @@ def _icon_path() -> str | None:
 
 excludes = [
     "numpy",
-    "scipy",
-    "PIL",
     "fastapi",
     "uvicorn",
     "webview",
     "huggingface_hub",
-    "openai",
     "httpx",
     "tkinter",
     "unittest",

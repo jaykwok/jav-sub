@@ -128,17 +128,6 @@ def analyze_wav_energy(
     return WavEnergyProfile(pause_runs=runs, rms=rms, frame_s=frame_s, duration_s=duration_s)
 
 
-def find_energy_pause_runs(
-    wav_path: Path | str,
-    *,
-    min_pause_s: float = 0.6,
-    frame_ms: float = 20.0,
-) -> tuple[list[tuple[float, float]], float]:
-    """Stream 16-bit PCM in 60s blocks to find quiet spans without large RAM spikes."""
-    profile = analyze_wav_energy(wav_path, min_pause_s=min_pause_s, frame_ms=frame_ms)
-    return (profile.pause_runs, profile.duration_s)
-
-
 def _find_local_energy_valley(
     rms: np.ndarray,
     frame_s: float,
@@ -280,27 +269,6 @@ def plan_chunk_cuts_detailed(
     return planned
 
 
-def plan_chunk_cuts(
-    pause_runs: list[tuple[float, float]],
-    duration_s: float,
-    *,
-    max_s: float = 180.0,
-    min_s: float = 30.0,
-    rms: np.ndarray | None = None,
-    frame_s: float = 0.02,
-) -> list[tuple[float, float]]:
-    """Split `[0, duration_s]` targeting chunks `<= max_s` (tail may extend up to 15%), preferring pause midpoints."""
-    detailed = plan_chunk_cuts_detailed(
-        pause_runs,
-        duration_s,
-        max_s=max_s,
-        min_s=min_s,
-        rms=rms,
-        frame_s=frame_s,
-    )
-    return [(item.start_s, item.end_s) for item in detailed]
-
-
 def plan_wav_chunk_specs(
     wav_path: Path,
     spans: list[tuple[float, float]],
@@ -308,11 +276,7 @@ def plan_wav_chunk_specs(
     cut_kinds: list[str] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> list[AudioChunkSpec]:
-    """Build frame-ranged `AudioChunkSpec` entries directly on `wav_path` with zero chunk disk writes.
-
-    Computes the exact same `pcm_sha256` byte digest as `slice_wav_chunks` so existing
-    SQLite ASR caches remain 100% compatible.
-    """
+    """Build frame-ranged `AudioChunkSpec` entries directly on `wav_path` with zero chunk disk writes."""
     specs: list[AudioChunkSpec] = []
     source_path = Path(wav_path)
     with wave.open(str(source_path), "rb") as src:
@@ -446,60 +410,6 @@ def plan_seam_window_spec(
         "pcm_sha256": seam_sha,
         "ephemeral_wav": True,
     }
-
-
-def slice_wav_chunks(
-    wav_path: Path,
-    spans: list[tuple[float, float]],
-    out_dir: Path,
-    *,
-    cut_kinds: list[str] | None = None,
-    cancel_event: threading.Event | None = None,
-) -> list[AudioChunkSpec]:
-    """Slice a 16 kHz PCM16 WAV into chunk files while computing PCM SHA-256."""
-    out_dir.mkdir(parents=True, exist_ok=True)
-    specs: list[AudioChunkSpec] = []
-    with wave.open(str(wav_path), "rb") as src:
-        rate = src.getframerate()
-        channels = src.getnchannels()
-        sampwidth = src.getsampwidth()
-        total_frames = src.getnframes()
-
-        for idx, (start_s, end_s) in enumerate(spans):
-            if cancel_event is not None and cancel_event.is_set():
-                raise JobCancelledError("任务已取消")
-            start_frame = max(0, min(total_frames, int(round(start_s * rate))))
-            end_frame = max(start_frame, min(total_frames, int(round(end_s * rate))))
-            count = end_frame - start_frame
-            if count <= 0:
-                continue
-
-            src.setpos(start_frame)
-            pcm_bytes = src.readframes(count)
-            if not pcm_bytes:
-                continue
-            pcm_sha = hashlib.sha256(pcm_bytes).hexdigest()
-            chunk_file = out_dir / f"chunk_{idx:04d}.wav"
-            with wave.open(str(chunk_file), "wb") as dst:
-                dst.setnchannels(channels)
-                dst.setsampwidth(sampwidth)
-                dst.setframerate(rate)
-                dst.writeframes(pcm_bytes)
-
-            actual_frames = len(pcm_bytes) // max(1, channels * sampwidth)
-            ck = cut_kinds[idx] if (cut_kinds is not None and idx < len(cut_kinds)) else "pause"
-            specs.append(
-                AudioChunkSpec(
-                    index=idx,
-                    start_s=start_frame / float(rate),
-                    end_s=(start_frame + actual_frames) / float(rate),
-                    wav_path=chunk_file,
-                    pcm_sha256=pcm_sha,
-                    duration_s=actual_frames / float(rate),
-                    cut_kind=ck,
-                )
-            )
-    return specs
 
 
 def slice_seam_window_wav(

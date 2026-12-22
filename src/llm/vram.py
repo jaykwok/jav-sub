@@ -16,15 +16,9 @@ _BASE_OVERHEAD_MIB = 280.0
 _EXTRA_SLOT_OVERHEAD_MIB = 32.0
 _MIN_FREE_RESERVE_MIB = 512.0
 _MIN_TOTAL_RESERVE_MIB = 2176.0
-
-_ADAPTIVE_LADDER: tuple[tuple[int, int], ...] = (
-    (1, 4096),
-    (2, 4096),
-    (3, 4096),
-    (3, 6144),
-    (4, 6144),
-    (4, 8192),
-)
+_DEFAULT_LOCAL_CTX_BATCH = 2048
+_DEFAULT_LOCAL_CTX_SINGLE = 1024
+_MAX_AUTO_PARALLEL = 8
 
 
 @dataclass(frozen=True)
@@ -50,8 +44,6 @@ class LlamaVramPlan:
     ctx_per_slot: int
     parallel: int
     total_ctx: int
-    focus_radius: int
-    focus_context_chars: int
     estimated_vram_mib: float
 
 
@@ -129,11 +121,15 @@ def inspect_gguf_geometry(gguf_path: Path) -> GgufGeometry:
         return DEFAULT_HYMT3_GEOMETRY
 
 
+def estimate_slot_kv_mib(geom: GgufGeometry, ctx_per_slot: int) -> float:
+    kv_elems = geom.n_layer * geom.n_head_kv * (geom.head_dim_k + geom.head_dim_v) * max(512, ctx_per_slot)
+    return (kv_elems * _Q8_0_BYTES_PER_ELEM) / (1024.0 * 1024.0)
+
+
 def estimate_vram_mib(geom: GgufGeometry, parallel: int, ctx_per_slot: int) -> float:
-    total_tokens = max(1, parallel) * max(512, ctx_per_slot)
-    kv_elems = geom.n_layer * geom.n_head_kv * (geom.head_dim_k + geom.head_dim_v) * total_tokens
-    kv_mib = (kv_elems * _Q8_0_BYTES_PER_ELEM) / (1024.0 * 1024.0)
-    overhead = _BASE_OVERHEAD_MIB + max(0, parallel - 1) * _EXTRA_SLOT_OVERHEAD_MIB
+    par = max(1, parallel)
+    kv_mib = estimate_slot_kv_mib(geom, ctx_per_slot) * par
+    overhead = _BASE_OVERHEAD_MIB + max(0, par - 1) * _EXTRA_SLOT_OVERHEAD_MIB
     return round(geom.weights_mib + kv_mib + overhead, 1)
 
 
@@ -141,6 +137,7 @@ def plan_llama_vram(gguf_path: Path, snapshot: ConfigSnapshot) -> LlamaVramPlan:
     geom = inspect_gguf_geometry(gguf_path)
     cfg_ctx = snapshot.get("LLAMACPP_CTX_SIZE", "auto")
     cfg_par = snapshot.get("LLAMACPP_PARALLEL", "auto")
+    batch_size = int(snapshot.get("LLAMACPP_TRANSLATION_BATCH_SIZE", 12))
 
     gpus = probe_nvidia_gpus()
     if not gpus:
@@ -155,42 +152,38 @@ def plan_llama_vram(gguf_path: Path, snapshot: ConfigSnapshot) -> LlamaVramPlan:
             ctx_per_slot=cfg_ctx,
             parallel=cfg_par,
             total_ctx=cfg_ctx * cfg_par,
-            focus_radius=6 if cfg_ctx >= 6144 else 4,
-            focus_context_chars=3200 if cfg_ctx >= 6144 else 2400,
             estimated_vram_mib=est,
         )
 
+    ctx_s = (
+        cfg_ctx
+        if isinstance(cfg_ctx, int)
+        else (_DEFAULT_LOCAL_CTX_SINGLE if batch_size <= 1 else _DEFAULT_LOCAL_CTX_BATCH)
+    )
     free_budget = float(gpu.free_mb) - max(_MIN_FREE_RESERVE_MIB, gpu.total_mb * 0.06)
     total_budget = float(gpu.total_mb) - max(_MIN_TOTAL_RESERVE_MIB, gpu.total_mb * 0.12)
     effective_budget = min(free_budget, total_budget)
 
-    chosen: tuple[int, int] | None = None
-    for parallel, ctx_slot in _ADAPTIVE_LADDER:
-        if isinstance(cfg_par, int) and parallel != cfg_par:
-            continue
-        if isinstance(cfg_ctx, int) and ctx_slot != cfg_ctx:
-            continue
-        if estimate_vram_mib(geom, parallel, ctx_slot) <= effective_budget:
-            chosen = (parallel, ctx_slot)
+    if isinstance(cfg_par, int):
+        par = max(1, cfg_par)
+    else:
+        slot_cost = estimate_slot_kv_mib(geom, ctx_s) + _EXTRA_SLOT_OVERHEAD_MIB
+        avail_for_slots = effective_budget - (
+            geom.weights_mib + _BASE_OVERHEAD_MIB - _EXTRA_SLOT_OVERHEAD_MIB
+        )
+        raw_par = int(avail_for_slots // slot_cost) if slot_cost > 0 else 1
+        par = max(1, min(_MAX_AUTO_PARALLEL, raw_par))
 
-    if chosen is None:
-        min_par = cfg_par if isinstance(cfg_par, int) else 1
-        min_ctx = cfg_ctx if isinstance(cfg_ctx, int) else 4096
-        needed = estimate_vram_mib(geom, min_par, min_ctx)
-        if float(gpu.free_mb) < needed - 128.0:
-            raise FatalCudaError(
-                f"显卡当前可用显存不足以运行本地 Hy-MT3-7B 模型（可用 {gpu.free_mb} MiB，最低需约 {needed:.0f} MiB），"
-                "请关闭其他占用显存的程序，或改用 API 翻译 / 仅日文模式。"
-            )
-        chosen = (min_par, min_ctx)
+    needed = estimate_vram_mib(geom, par, ctx_s)
+    if float(gpu.free_mb) < needed - 128.0:
+        raise FatalCudaError(
+            f"显卡当前可用显存不足以运行本地 Hy-MT3-7B 模型（可用 {gpu.free_mb} MiB，最低需约 {needed:.0f} MiB），"
+            "请关闭其他占用显存的程序，或改用 API 翻译 / 仅日文模式。"
+        )
 
-    par, ctx_s = chosen
-    est = estimate_vram_mib(geom, par, ctx_s)
     return LlamaVramPlan(
         ctx_per_slot=ctx_s,
         parallel=par,
         total_ctx=par * ctx_s,
-        focus_radius=6 if ctx_s >= 6144 else 4,
-        focus_context_chars=3200 if ctx_s >= 6144 else 2400,
-        estimated_vram_mib=est,
+        estimated_vram_mib=needed,
     )

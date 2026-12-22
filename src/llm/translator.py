@@ -1,4 +1,4 @@
-"""Unified batched JSON subtitle translator with bounded localized repair."""
+"""Subtitle translator supporting local Hy-MT3 native protocol and OpenAI-compatible JSON batches."""
 
 from __future__ import annotations
 
@@ -10,8 +10,6 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
-import httpx
-
 from core.errors import AppError, JobCancelledError
 from core.gpu import GpuCoordinator
 from core.hub import check_gguf_ready
@@ -20,22 +18,33 @@ from core.settings import ConfigSnapshot
 from llm.cache import FilmTranslationCache, build_film_cache_key
 from llm.local_server import LlamaServerManager
 from llm.prompt import (
+    LOCAL_BATCH_DELIMITER,
+    LOCAL_SCENE_GAP_S,
+    NO_KANA_PLAIN_GBNF,
     FormatRetryError,
     GlossaryEntry,
     SourceContext,
     build_batch_messages,
     build_bounded_schema,
+    build_local_delimiter_messages,
+    build_local_single_messages,
     check_cue_issues,
+    estimate_local_delimiter_budget,
+    estimate_local_single_budget,
     estimate_response_token_budget,
     is_source_echo,
+    map_hymt_target_lang,
+    parse_local_delimiter_reply,
+    parse_local_single_reply,
     parse_translation_json,
     resolve_glossary_entries,
 )
+from subtitles.zh_style import is_chinese_target
 from llm.transport import (
     MaxTokensCeilingStore,
     ResponseTruncatedError,
     call_llamacpp_chat,
-    call_openai_responses,
+    call_openai_chat,
 )
 
 logger = logging.getLogger(__name__)
@@ -83,6 +92,7 @@ def plan_translation_batches(
     *,
     max_items: int,
     max_source_chars: int,
+    max_gap_s: float | None = None,
 ) -> list[list[int]]:
     if not pending_ids:
         return []
@@ -98,8 +108,19 @@ def plan_translation_batches(
             and bool(cues[idx].get("continues_from_previous"))
             and len(curr) < max_items + 4
         )
+        scene_break = False
+        if curr and not must_keep_connected and max_gap_s is not None and max_gap_s > 0:
+            prev_cue = cues[curr[-1]]
+            curr_cue = cues[idx]
+            if "end" in prev_cue and "start" in curr_cue:
+                try:
+                    gap = float(curr_cue["start"]) - float(prev_cue["end"])
+                    if gap > max_gap_s:
+                        scene_break = True
+                except (TypeError, ValueError):
+                    pass
         if curr and not must_keep_connected and (
-            len(curr) >= max_items or (curr_chars + ja_len > max_source_chars)
+            scene_break or len(curr) >= max_items or (curr_chars + ja_len > max_source_chars)
         ):
             batches.append(curr)
             curr = []
@@ -113,7 +134,7 @@ def plan_translation_batches(
 
 
 class SubtitleTranslator:
-    """Translates planned Japanese cues via local `llama-server` or OpenAI `/responses`."""
+    """Translates planned Japanese cues via local `llama-server` or OpenAI-compatible `/chat/completions`."""
 
     def __init__(
         self,
@@ -125,7 +146,7 @@ class SubtitleTranslator:
         self.gpu = gpu
         self.local_server = local_server or LlamaServerManager(paths, gpu)
         self.ceiling_store = MaxTokensCeilingStore(
-            paths.llm_cache_dir / "max_output_tokens.json"
+            paths.llm_cache_dir / "max_tokens.json"
         )
 
     def translate_cues(
@@ -153,7 +174,6 @@ class SubtitleTranslator:
             term_male=term_male_raw,
             term_female=term_female_raw,
         )
-        effort = str(snapshot.get("LLM_REASONING_EFFORT", "low"))
 
         def _open_cache(mid: str) -> tuple[FilmTranslationCache, dict[int, str], list[int]]:
             fkey = build_film_cache_key(
@@ -165,7 +185,6 @@ class SubtitleTranslator:
                 style=style_raw,
                 term_male=term_male_raw,
                 term_female=term_female_raw,
-                reasoning_effort=effort,
             )
             store = FilmTranslationCache(self.paths.llm_cache_dir, fkey)
             cached = store.get_all()
@@ -183,7 +202,6 @@ class SubtitleTranslator:
 
         model_id = _cache_model_identity(self.paths, backend, snapshot)
         cache, translations, pending_ids = _open_cache(model_id)
-        source_ctx = SourceContext(cues)
         if not pending_ids:
             if on_stage is not None:
                 on_stage("translating", total, total)
@@ -208,21 +226,17 @@ class SubtitleTranslator:
                         if on_stage is not None:
                             on_stage("translating", total, total)
                         return [translations.get(i, "") for i in range(total)]
-                    self._execute_translation_and_repair(
+                    self._execute_local_native_translation_and_repair(
                         cues=cues,
-                        source_ctx=source_ctx,
                         pending_ids=pending_ids,
                         translations=translations,
                         cache=cache,
                         snapshot=snapshot,
                         glossary_entries=glossary_entries,
-                        is_local=True,
                         local_base_url=endpoint.base_url,
                         workers=max(1, endpoint.plan.parallel),
-                        batch_size=int(snapshot.get("LLAMACPP_TRANSLATION_BATCH_SIZE", 32)),
-                        max_source_chars=int(snapshot.get("LLAMACPP_BATCH_MAX_SOURCE_CHARS", 2400)),
-                        focus_radius=endpoint.plan.focus_radius,
-                        focus_context_chars=endpoint.plan.focus_context_chars,
+                        batch_size=int(snapshot.get("LLAMACPP_TRANSLATION_BATCH_SIZE", 12)),
+                        max_source_chars=int(snapshot.get("LLAMACPP_BATCH_MAX_SOURCE_CHARS", 1200)),
                         ctx_per_slot=endpoint.plan.ctx_per_slot,
                         cancel_event=cancel_event,
                         on_stage=on_stage,
@@ -230,12 +244,13 @@ class SubtitleTranslator:
                 finally:
                     self.local_server.shutdown()
         else:
+            source_ctx = SourceContext(cues)
             cfg_workers = int(
                 max_workers_override
                 if max_workers_override is not None
                 else snapshot.get("TRANSLATION_MAX_WORKERS", 4)
             )
-            self._execute_translation_and_repair(
+            self._execute_api_translation_and_repair(
                 cues=cues,
                 source_ctx=source_ctx,
                 pending_ids=pending_ids,
@@ -243,8 +258,6 @@ class SubtitleTranslator:
                 cache=cache,
                 snapshot=snapshot,
                 glossary_entries=glossary_entries,
-                is_local=False,
-                local_base_url="",
                 workers=max(1, min(64, cfg_workers)),
                 batch_size=int(snapshot.get("TRANSLATION_BATCH_SIZE", 200)),
                 max_source_chars=int(snapshot.get("TRANSLATION_BATCH_MAX_SOURCE_CHARS", 6000)),
@@ -256,7 +269,7 @@ class SubtitleTranslator:
 
         return [translations.get(i, "") for i in range(total)]
 
-    def _execute_translation_and_repair(
+    def _execute_api_translation_and_repair(
         self,
         *,
         cues: list[dict[str, Any]],
@@ -266,14 +279,11 @@ class SubtitleTranslator:
         cache: FilmTranslationCache,
         snapshot: ConfigSnapshot,
         glossary_entries: list[GlossaryEntry],
-        is_local: bool,
-        local_base_url: str,
         workers: int,
         batch_size: int,
         max_source_chars: int,
         focus_radius: int,
         focus_context_chars: int,
-        ctx_per_slot: int = 0,
         cancel_event: threading.Event | None,
         on_stage: Callable[[str, int, int], None] | None,
     ) -> None:
@@ -283,7 +293,7 @@ class SubtitleTranslator:
         term_male_raw = snapshot.term_male
         term_female_raw = snapshot.term_female
         glossary_raw = snapshot.glossary
-        full_prefix = None if is_local or len(cues) > 1800 else source_ctx.serialize_all()
+        full_prefix = None if len(cues) > 1800 else source_ctx.serialize_all()
 
         batches = plan_translation_batches(
             cues,
@@ -299,12 +309,11 @@ class SubtitleTranslator:
         def _translate_span(
             ids: list[int],
             *,
-            forbid_kana: bool = False,
             repair_hint: str = "",
             radius: int = focus_radius,
             ctx_chars: int = focus_context_chars,
         ) -> dict[int, str]:
-            """Iteratively translate `ids`, bisecting failures and narrowing only on strict progress."""
+            """Iteratively translate `ids`, bisecting format/truncation failures on strict progress."""
             collected: dict[int, str] = {}
             stack: list[tuple[list[int], int, int]] = [(list(ids), radius, ctx_chars)]
             while stack:
@@ -338,47 +347,23 @@ class SubtitleTranslator:
                         style=style_raw,
                         term_male=term_male_raw,
                         term_female=term_female_raw,
-                        compact=is_local,
                         full_prefix_json=full_prefix if eff_radius > 0 else None,
                         focus_radius=eff_radius,
                         focus_context_chars=eff_ctx,
                         repair_hint=repair_hint,
                     )
-                    schema = build_bounded_schema(cues, span_ids, forbid_kana=forbid_kana)
-                    budget = estimate_response_token_budget(
-                        cues,
-                        span_ids,
-                        reasoning_effort=str(snapshot.get("LLM_REASONING_EFFORT", "low")),
-                        is_local=is_local,
-                    )
-                    local_temp, local_rep_pen = 0.7, 1.05
+                    schema = build_bounded_schema(span_ids)
+                    budget = estimate_response_token_budget(cues, span_ids)
                     if is_single and attempt >= 1 and prev_truncated:
                         budget = int(budget * (1.5 if attempt == 1 else 2.0))
-                        local_temp = 0.3 if attempt == 1 else 0.1
-                        local_rep_pen = 1.12 if attempt == 1 else 1.20
-                    if is_local and ctx_per_slot > 0:
-                        budget = min(budget, max(256, ctx_per_slot - 256))
                     try:
-                        raw = (
-                            call_llamacpp_chat(
-                                local_base_url,
-                                messages,
-                                schema=schema,
-                                max_tokens=budget,
-                                temperature=local_temp,
-                                repeat_penalty=local_rep_pen,
-                                cancel_event=cancel_event,
-                                on_cancelled=self.local_server.mark_retiring_after_cancel,
-                            )
-                            if is_local
-                            else call_openai_responses(
-                                messages,
-                                schema=schema,
-                                token_budget=budget,
-                                snapshot=snapshot,
-                                ceiling_store=self.ceiling_store,
-                                cancel_event=cancel_event,
-                            )
+                        raw = call_openai_chat(
+                            messages,
+                            schema=schema,
+                            token_budget=budget,
+                            snapshot=snapshot,
+                            ceiling_store=self.ceiling_store,
+                            cancel_event=cancel_event,
                         )
                         parsed = parse_translation_json(raw, span_ids)
                         missing = [i for i in span_ids if i not in parsed]
@@ -386,14 +371,12 @@ class SubtitleTranslator:
                             raise FormatRetryError("本批译文全部为空")
                         collected.update(parsed)
                         if missing:
-                            if is_single:
-                                raise FormatRetryError(f"字幕 ID {missing[0]} 返回为空")
                             stack.append((missing, cur_radius, cur_ctx))
                         resolved = True
                         break
                     except (JobCancelledError, AppError):
                         raise
-                    except (ResponseTruncatedError, FormatRetryError, httpx.HTTPError) as exc:
+                    except (ResponseTruncatedError, FormatRetryError) as exc:
                         last_err = exc
                         prev_truncated = isinstance(exc, ResponseTruncatedError)
                         if not is_single and (prev_truncated or attempt >= 1):
@@ -464,7 +447,7 @@ class SubtitleTranslator:
                 raise JobCancelledError("任务已取消")
             hint = "上一次译文存在假名残留、照抄日文原文或漏用术语表，请完整自然地译为目标语言。"
             try:
-                stage1 = _translate_span(r_batch, forbid_kana=False, repair_hint=hint)
+                stage1 = _translate_span(r_batch, repair_hint=hint)
                 accepted: dict[int, str] = {}
                 for idx, cand in stage1.items():
                     prev = translations.get(idx, "")
@@ -476,12 +459,16 @@ class SubtitleTranslator:
                 if accepted:
                     translations.update(accepted)
                     cache.update_many(accepted)
-            except (JobCancelledError, AppError):
+            except JobCancelledError:
                 raise
+            except AppError as exc:
+                if exc.code != "TRANSLATION_FAILED":
+                    raise
+                logger.warning("Repair stage 1 skipped batch %s: %s", r_batch[:3], exc)
             except Exception as exc:
                 logger.warning("Repair stage 1 skipped batch %s: %s", r_batch[:3], exc)
 
-            # Stage 2: forbid-kana schema retry only for cues still exhibiting kana/echo.
+            # Stage 2: strict no-kana prompt retry only for cues still exhibiting kana/echo.
             still_kana_or_echo = [
                 idx
                 for idx in r_batch
@@ -499,13 +486,16 @@ class SubtitleTranslator:
                 try:
                     stage2 = _translate_span(
                         still_kana_or_echo,
-                        forbid_kana=True,
                         repair_hint="严禁输出任何日文平假名或片假名，必须完全翻译为目标语言。",
                     )
                     translations.update(stage2)
                     cache.update_many(stage2)
                 except JobCancelledError:
                     raise
+                except AppError as exc:
+                    if exc.code != "TRANSLATION_FAILED":
+                        raise
+                    logger.warning("Repair stage 2 warning on %s: %s", still_kana_or_echo, exc)
                 except Exception as exc:
                     logger.warning("Repair stage 2 warning on %s: %s", still_kana_or_echo, exc)
 
@@ -515,6 +505,266 @@ class SubtitleTranslator:
 
         # Final verification: fail loudly only if any cue is still completely empty;
         # never blank out cues that still have best-effort text.
+        empty_remaining = [
+            i for i in range(total) if not str(translations.get(i) or "").strip()
+        ]
+        if empty_remaining:
+            raise AppError(
+                "EMPTY_TRANSLATIONS",
+                f"仍有 {len(empty_remaining)} 条字幕译文为空（首条 ID {empty_remaining[0]}），任务已失败退出。",
+            )
+
+    def _execute_local_native_translation_and_repair(
+        self,
+        *,
+        cues: list[dict[str, Any]],
+        pending_ids: list[int],
+        translations: dict[int, str],
+        cache: FilmTranslationCache,
+        snapshot: ConfigSnapshot,
+        glossary_entries: list[GlossaryEntry],
+        local_base_url: str,
+        workers: int,
+        batch_size: int,
+        max_source_chars: int,
+        ctx_per_slot: int,
+        cancel_event: threading.Event | None,
+        on_stage: Callable[[str, int, int], None] | None,
+    ) -> None:
+        total = len(cues)
+        target_lang = snapshot.target_lang
+        style_raw = snapshot.translation_style
+        _official_lang, use_zh = map_hymt_target_lang(target_lang)
+        allow_no_kana_grammar = is_chinese_target(target_lang) or target_lang.strip().lower() in (
+            "english",
+            "en",
+        )
+
+        batches = plan_translation_batches(
+            cues,
+            pending_ids,
+            max_items=max(1, batch_size),
+            max_source_chars=max(200, max_source_chars),
+            max_gap_s=LOCAL_SCENE_GAP_S,
+        )
+        state_lock = threading.Lock()
+        done_cues = total - len(pending_ids)
+        if on_stage is not None:
+            on_stage("translating", done_cues, total)
+
+        def _translate_single(
+            cue_idx: int,
+            *,
+            forbid_kana: bool = False,
+            repair_hint: str = "",
+        ) -> str:
+            ja = str(cues[cue_idx].get("text", "")).strip()
+            base_budget = estimate_local_single_budget(ja)
+            last_err: Exception | None = None
+            prev_truncated = False
+
+            for attempt in range(3):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise JobCancelledError("任务已取消")
+                include_ctx = attempt < 2
+                radius = 3 if attempt == 0 else (1 if prev_truncated else 2)
+                budget = base_budget
+                local_temp, local_rep_pen = 0.7, 1.05
+                if attempt >= 1:
+                    if prev_truncated:
+                        budget = int(base_budget * (1.5 if attempt == 1 else 2.0))
+                    local_temp = 0.3 if attempt == 1 else 0.1
+                    local_rep_pen = 1.12 if attempt == 1 else 1.20
+                if ctx_per_slot > 0:
+                    budget = min(budget, max(64, ctx_per_slot - 256))
+
+                messages = build_local_single_messages(
+                    cues,
+                    cue_idx,
+                    target_lang=target_lang,
+                    glossary_entries=glossary_entries,
+                    style=style_raw,
+                    repair_hint=repair_hint,
+                    include_context=include_ctx,
+                    radius=radius,
+                )
+                try:
+                    raw = call_llamacpp_chat(
+                        local_base_url,
+                        messages,
+                        grammar=NO_KANA_PLAIN_GBNF if forbid_kana else "",
+                        max_tokens=budget,
+                        temperature=local_temp,
+                        repeat_penalty=local_rep_pen,
+                        cancel_event=cancel_event,
+                        on_cancelled=self.local_server.mark_retiring_after_cancel,
+                    )
+                    return parse_local_single_reply(raw)
+                except (JobCancelledError, AppError):
+                    raise
+                except (ResponseTruncatedError, FormatRetryError) as exc:
+                    last_err = exc
+                    prev_truncated = isinstance(exc, ResponseTruncatedError)
+
+            raise AppError(
+                "TRANSLATION_FAILED",
+                f"第 {cue_idx + 1} 条字幕多次重试后仍无法得到合法译文：{last_err}",
+            )
+
+        def _translate_batch(batch_ids: list[int]) -> dict[int, str]:
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCancelledError("任务已取消")
+            can_use_delim = len(batch_ids) > 1 and not any(
+                LOCAL_BATCH_DELIMITER in str(cues[i].get("text", "")) for i in batch_ids
+            )
+            if can_use_delim:
+                messages = build_local_delimiter_messages(
+                    cues,
+                    batch_ids,
+                    target_lang=target_lang,
+                    glossary_entries=glossary_entries,
+                    style=style_raw,
+                )
+                budget = estimate_local_delimiter_budget(cues, batch_ids)
+                if ctx_per_slot > 0:
+                    budget = min(budget, max(256, ctx_per_slot - 256))
+                try:
+                    raw = call_llamacpp_chat(
+                        local_base_url,
+                        messages,
+                        max_tokens=budget,
+                        temperature=0.7,
+                        repeat_penalty=1.05,
+                        cancel_event=cancel_event,
+                        on_cancelled=self.local_server.mark_retiring_after_cancel,
+                    )
+                    return parse_local_delimiter_reply(raw, batch_ids)
+                except (JobCancelledError, AppError):
+                    raise
+                except (ResponseTruncatedError, FormatRetryError) as exc:
+                    logger.info(
+                        "Local delimiter batch (%d cues) falling back to single-cue: %s",
+                        len(batch_ids),
+                        exc,
+                    )
+
+            return {idx: _translate_single(idx) for idx in batch_ids}
+
+        def _run_batch(batch_ids: list[int]) -> None:
+            nonlocal done_cues
+            result = _translate_batch(batch_ids)
+            cache.update_many(result)
+            with state_lock:
+                translations.update(result)
+                done_cues += len(batch_ids)
+                current_done = done_cues
+            if on_stage is not None:
+                on_stage("translating", min(total, current_done), total)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(_run_batch, b) for b in batches]
+            for fut in concurrent.futures.as_completed(futures):
+                try:
+                    fut.result()
+                except BaseException:
+                    for other in futures:
+                        other.cancel()
+                    raise
+
+        # --- Localized Repair Pass (Stage 1: contextual 1-cue, Stage 2: no-kana plain GBNF) ---
+        suspect_ids = [
+            i
+            for i in range(total)
+            if check_cue_issues(
+                str(cues[i].get("text", "")),
+                translations.get(i),
+                target_lang=target_lang,
+                glossary_entries=glossary_entries,
+            )
+        ]
+        if not suspect_ids:
+            return
+
+        if on_stage is not None:
+            on_stage("repairing", 0, len(suspect_ids))
+
+        repaired_done = 0
+        stage1_hint = (
+            "上一次译文存在假名残留、照抄日文原文或漏用术语表，请完整自然地译为目标语言。"
+            if use_zh
+            else "The previous translation retained kana, echoed Japanese, or missed glossary terms; translate completely and naturally."
+        )
+        stage2_hint = (
+            "严禁输出任何日文平假名或片假名，必须完全翻译为目标语言。"
+            if use_zh
+            else "Never output any Japanese hiragana or katakana; translate completely into the target language."
+        )
+
+        def _repair_one(idx: int) -> None:
+            nonlocal repaired_done
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCancelledError("任务已取消")
+            ja_src = str(cues[idx].get("text", ""))
+            try:
+                cand = _translate_single(idx, forbid_kana=False, repair_hint=stage1_hint)
+                with state_lock:
+                    prev = translations.get(idx, "")
+                    keep = not (prev and not is_source_echo(ja_src, prev) and is_source_echo(ja_src, cand))
+                    if keep:
+                        translations[idx] = cand
+                if keep:
+                    cache.update_many({idx: cand})
+            except JobCancelledError:
+                raise
+            except AppError as exc:
+                if exc.code != "TRANSLATION_FAILED":
+                    raise
+                logger.warning("Local repair stage 1 skipped cue %d: %s", idx, exc)
+            except Exception as exc:
+                logger.warning("Local repair stage 1 skipped cue %d: %s", idx, exc)
+
+            with state_lock:
+                cur_tr = translations.get(idx)
+            still_bad = any(
+                k in ("kana", "echo", "empty")
+                for k in check_cue_issues(
+                    ja_src,
+                    cur_tr,
+                    target_lang=target_lang,
+                    glossary_entries=glossary_entries,
+                )
+            )
+            if still_bad and allow_no_kana_grammar:
+                try:
+                    cand2 = _translate_single(idx, forbid_kana=True, repair_hint=stage2_hint)
+                    with state_lock:
+                        translations[idx] = cand2
+                    cache.update_many({idx: cand2})
+                except JobCancelledError:
+                    raise
+                except AppError as exc:
+                    if exc.code != "TRANSLATION_FAILED":
+                        raise
+                    logger.warning("Local repair stage 2 warning on cue %d: %s", idx, exc)
+                except Exception as exc:
+                    logger.warning("Local repair stage 2 warning on cue %d: %s", idx, exc)
+
+            with state_lock:
+                repaired_done += 1
+                cur_done = repaired_done
+            if on_stage is not None:
+                on_stage("repairing", cur_done, len(suspect_ids))
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            rfuts = [pool.submit(_repair_one, idx) for idx in suspect_ids]
+            for fut in concurrent.futures.as_completed(rfuts):
+                try:
+                    fut.result()
+                except BaseException:
+                    for other in rfuts:
+                        other.cancel()
+                    raise
+
         empty_remaining = [
             i for i in range(total) if not str(translations.get(i) or "").strip()
         ]

@@ -199,7 +199,6 @@ export function initSettingsController() {
   const modelList = byId('api-model-list');
   const modelPreview = byId('api-model-preview');
   const btnFetchModels = byId('btn-fetch-models');
-  const effortSel = byId('api-reasoning-effort');
   const workersInput = byId('t-translation-max-workers');
   const targetLangSel = byId('api-target-lang');
   const stylePresetSel = byId('api-style-preset');
@@ -303,7 +302,6 @@ export function initSettingsController() {
     { el: backendSel, key: 'TRANSLATION_BACKEND', load: (d) => d.translation_backend || 'llamacpp', read: (el) => el.value, afterLoad: syncBackendVisibility },
     { el: baseUrlInput, key: 'OPENAI_COMPATIBILITY_BASE_URL', load: (d) => d.base_url || 'https://openrouter.ai/api/v1' },
     { el: modelInput, key: 'LLM_MODEL_NAME', load: (d) => d.model || '', afterLoad: (d) => { modelInput.disabled = !d.has_api_key && !d.model; } },
-    { el: effortSel, key: 'LLM_REASONING_EFFORT', load: (d) => d.reasoning_effort || 'low', read: (el) => el.value },
     { el: workersInput, key: 'TRANSLATION_MAX_WORKERS', load: (d) => String(d.max_workers || 4), read: (el) => Math.max(1, Math.min(64, Number(el.value || 4))) },
     { el: targetLangSel, key: 'TARGET_LANG', load: (d) => d.target_lang || '简体中文', read: (el) => el.value, afterLoad: () => syncSubtitleModeLabels(targetLangSel.value) },
     { el: styleInput, key: 'TRANSLATION_STYLE', load: (d) => d.translation_style ?? '', afterLoad: () => { stylePresetSel.value = resolveStylePreset(styleInput.value); }, styleField: true },
@@ -452,7 +450,9 @@ export function initSettingsController() {
           port: proxyPort.value.trim(),
         },
       });
-      proxyEnabled.checked = true;
+      if (data.ok) {
+        proxyEnabled.checked = true;
+      }
       proxyResult.textContent = data.message;
       proxyResult.className = `test-feedback ${data.ok ? 'ok' : 'err'}`;
     } catch (err) {

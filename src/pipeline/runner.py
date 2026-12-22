@@ -29,7 +29,6 @@ from core.media import (
     compute_media_fingerprint,
     extract_audio_16k_wav,
     get_wav_duration,
-    probe_media_duration as _core_probe_media_duration,
     probe_media_info,
 )
 from core.paths import WorkspacePaths
@@ -46,8 +45,6 @@ from pipeline.publisher import (
 from subtitles.planner import plan_source_cues
 from subtitles.srt import load_srt_file
 
-probe_media_duration = _core_probe_media_duration
-
 logger = logging.getLogger(__name__)
 
 
@@ -55,7 +52,7 @@ logger = logging.getLogger(__name__)
 class JobRunResult:
     job_id: str
     run_id: str
-    status: str  # done | export_failed | failed | cancelled
+    status: str  # done | export_failed | failed | cancelled | paused
     srt_path: str
     cue_count: int
     duration_s: float
@@ -200,7 +197,6 @@ class PipelineRunner:
 
         job_tmp_dir = self.paths.jobs_tmp_dir / job_id
         audio_tmp_dir = job_tmp_dir / "audio"
-        chunks_tmp_dir = job_tmp_dir / "chunks"
 
         try:
             if run_log_path is not None:
@@ -311,25 +307,15 @@ class PipelineRunner:
 
                 media_fp = compute_media_fingerprint(video_path)
                 probe_timeout_s = float(snapshot.get("FFPROBE_TIMEOUT_S", 60.0))
-                if probe_media_duration is _core_probe_media_duration:
-                    media_info = probe_media_info(
-                        video_path,
-                        paths=self.paths,
-                        timeout_s=probe_timeout_s,
-                        cancel_event=cancel_event,
-                    )
-                    duration_s = media_info.duration_s
-                    audio_streams = media_info.audio_streams
-                    selected_audio = media_info.selected_audio
-                else:
-                    duration_s = probe_media_duration(
-                        video_path,
-                        paths=self.paths,
-                        timeout_s=probe_timeout_s,
-                        cancel_event=cancel_event,
-                    )
-                    audio_streams = ()
-                    selected_audio = None
+                media_info = probe_media_info(
+                    video_path,
+                    paths=self.paths,
+                    timeout_s=probe_timeout_s,
+                    cancel_event=cancel_event,
+                )
+                duration_s = media_info.duration_s
+                audio_streams = media_info.audio_streams
+                selected_audio = media_info.selected_audio
 
                 selected_ordinal: int | None = None
                 if len(audio_streams) > 1 and selected_audio is not None:
@@ -495,7 +481,6 @@ class PipelineRunner:
             )
 
         except JobCancelledError:
-            shutil.rmtree(chunks_tmp_dir, ignore_errors=True)
             elapsed = round(time.perf_counter() - started_t, 2)
             pause_intent = bool(is_pause_requested is not None and is_pause_requested())
             rec = self.store.finish_run(
@@ -523,9 +508,7 @@ class PipelineRunner:
                 error_message="" if final_status == "paused" else "任务已取消",
             )
         except BaseException as exc:
-            # Remove transient chunk slices on failure while preserving `tmp/jobs/<id>/audio/`
-            # so failed runs can be retried or reproduced without re-extracting audio.
-            shutil.rmtree(chunks_tmp_dir, ignore_errors=True)
+            # Preserve `tmp/jobs/<id>/audio/` so failed runs can retry without re-extracting audio.
             code, user_msg = classify_job_error(exc)
             elapsed = round(time.perf_counter() - started_t, 2)
             _log(f"任务失败 [{code}]：{user_msg}", level="stage-error")

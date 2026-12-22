@@ -111,6 +111,7 @@ class LlamaServerManager:
             snapshot.get("LLAMACPP_CTX_SIZE"),
             snapshot.get("LLAMACPP_PARALLEL"),
             snapshot.get("LLAMACPP_N_GPU_LAYERS"),
+            int(snapshot.get("LLAMACPP_TRANSLATION_BATCH_SIZE", 12)) <= 1,
         )
 
         with self._lock:

@@ -124,7 +124,7 @@ export function initThemeToggle() {
   });
 }
 
-export function createModelCombobox(inputEl, listEl, onSelect) {
+export function createModelCombobox(inputEl, listEl) {
   let allModels = [];
 
   function renderFiltered(filterText) {
@@ -143,7 +143,6 @@ export function createModelCombobox(inputEl, listEl, onSelect) {
         inputEl.value = modelId;
         inputEl.dispatchEvent(new Event('input', { bubbles: true }));
         listEl.hidden = true;
-        if (onSelect) onSelect(modelId);
       });
       listEl.appendChild(li);
     }
@@ -167,11 +166,10 @@ export function createModelCombobox(inputEl, listEl, onSelect) {
       allModels = Array.isArray(models) ? models.slice() : [];
       inputEl.disabled = allModels.length === 0 && !inputEl.value;
     },
-    hasModel(modelId) {
-      return allModels.length === 0 || allModels.includes(modelId);
-    },
   };
 }
+
+const TEXT_INPUT_TYPES = new Set(['text', 'password', 'search', 'url', 'tel', 'email']);
 
 export function initInputPasteContextMenu() {
   let activeMenu = null;
@@ -187,7 +185,10 @@ export function initInputPasteContextMenu() {
   });
   document.addEventListener('contextmenu', (ev) => {
     const target = ev.target;
-    if (!(target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) || target.disabled || target.readOnly) {
+    const isEditableText =
+      target instanceof HTMLTextAreaElement ||
+      (target instanceof HTMLInputElement && TEXT_INPUT_TYPES.has((target.type || 'text').toLowerCase()));
+    if (!isEditableText || target.disabled || target.readOnly) {
       return;
     }
     ev.preventDefault();

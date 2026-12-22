@@ -66,7 +66,11 @@ class WebRuntime:
         self.settings = settings or SettingsManager(self.paths)
         self.instance_lock = instance_lock
         self.event_bus = EventBus()
-        self.gpu = GpuCoordinator()
+        self.gpu = GpuCoordinator(
+            on_change=lambda snap: self.event_bus.publish(
+                AppEvent(kind="gpu", extra={"gpu": snap})
+            )
+        )
         peer_probe = instance_lock if instance_lock is not None else WorkspaceInstanceLock(self.paths)
         self.store = JobStore(
             self.paths.web_db_path,
@@ -498,11 +502,7 @@ class WebRuntime:
                     )
 
             gen_id = str(job.get("generation_id") or gen_dir.name)
-            has_translation = (
-                bool(manifest.get("has_translation"))
-                if "has_translation" in manifest
-                else any(bool(c["translation"].strip()) for c in cues)
-            )
+            has_translation = bool(manifest.get("has_translation"))
             payload: dict[str, Any] = {
                 "schema_version": 1,
                 "job_id": str(job["job_id"]),
@@ -615,14 +615,15 @@ class WebRuntime:
         mode: str = "",
     ) -> dict[str, Any]:
         """Enqueue a translation-only job from a finished job's verified archive using current settings."""
-        job, _, _, _ = self.store.get_job(job_id)
-        if job is None:
-            raise KeyError(job_id)
-        if job["status"] != "done":
-            raise AppError("JOB_NOT_DONE", "仅已完成的任务支持从归档重新翻译。")
-        gen_str = str(job.get("generation_dir") or "").strip()
-        if not gen_str or verify_generation_dir(Path(gen_str)) is None:
-            raise AppError("CORRUPT_GENERATION", "该任务内部归档已被清理或校验失败，无法重新翻译。")
+        with self._archive_read_guard("正在清理存储空间，请等待完成后再重新翻译。"):
+            job, _, _, _ = self.store.get_job(job_id)
+            if job is None:
+                raise KeyError(job_id)
+            if job["status"] != "done":
+                raise AppError("JOB_NOT_DONE", "仅已完成的任务支持从归档重新翻译。")
+            gen_str = str(job.get("generation_dir") or "").strip()
+            if not gen_str or verify_generation_dir(Path(gen_str)) is None:
+                raise AppError("CORRUPT_GENERATION", "该任务内部归档已被清理或校验失败，无法重新翻译。")
 
         orig_mode = str(job["mode"])
         eff_mode = str(mode or "").strip()
@@ -956,6 +957,8 @@ class WebRuntime:
                     categories=categories,
                     model_item_ids=model_item_ids,
                 )
+                if "llm_cache" in categories:
+                    self.runner.translator.ceiling_store.clear()
         except Exception as exc:
             logger.warning("Storage cleanup failed: %s", exc)
             result = {

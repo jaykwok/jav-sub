@@ -18,6 +18,16 @@ from web.security import build_player_launch_command, scan_video_folder, validat
 def test_loopback_security_guard_rules() -> None:
     assert validate_local_request("GET", "/api/jobs", [(b"host", b"127.0.0.1:2233")]) is None
     assert validate_local_request("GET", "/api/jobs", [(b"host", b"evil.example.com")]) is not None
+    assert validate_local_request("GET", "/api/jobs", [(b"host", b"evil.com@127.0.0.1:2233")]) is not None
+    assert validate_local_request("GET", "/api/jobs", [(b"host", b"[invalid")]) is not None
+    assert (
+        validate_local_request(
+            "POST",
+            "/api/settings",
+            [(b"host", b"127.0.0.1:2233"), (b"origin", b"http://[invalid")],
+        )
+        is not None
+    )
     assert (
         validate_local_request(
             "POST",
@@ -120,6 +130,38 @@ def test_web_api_settings_readiness_and_job_routes_over_asgi(tmp_path: Path) -> 
             assert saved["term_male"] == "肉棒"
             assert saved["term_female"] == "小穴"
             assert saved["custom_glossary"] == ""
+            assert "reasoning_effort" not in saved
+
+            retired_effort = await client.post("/api/settings", json={"LLM_REASONING_EFFORT": "high"})
+            assert retired_effort.status_code == 422
+
+            # PROXY_PROTOCOL-only update persists instead of being silently dropped.
+            r_proto = await client.post("/api/settings", json={"PROXY_PROTOCOL": "socks5"})
+            assert r_proto.status_code == 200
+            assert r_proto.json()["proxy_protocol"] == "socks5"
+
+            # Failed proxy test must NOT persist or enable the broken proxy.
+            r_bad_proxy = await client.post(
+                "/api/proxy/test",
+                json={"protocol": "http", "host": "127.0.0.1", "port": "1"},
+            )
+            assert r_bad_proxy.status_code == 200
+            assert r_bad_proxy.json()["ok"] is False
+            after_bad = (await client.get("/api/settings")).json()
+            assert after_bad["proxy_enabled"] is False
+            assert after_bad["proxy_host"] == ""
+
+            # GPU coordinator state change emits a real-time `gpu` event on EventBus.
+            seen_gpu: list[dict[str, Any]] = []
+            unsub_gpu = app.state.runtime.event_bus.subscribe_sync(
+                lambda ev: seen_gpu.append(ev.to_dict()) if ev.kind == "gpu" else None
+            )
+            try:
+                app.state.runtime.gpu.set_llm_draining(True)
+                app.state.runtime.gpu.set_llm_draining(False)
+            finally:
+                unsub_gpu()
+            assert len(seen_gpu) == 2 and seen_gpu[0]["gpu"]["draining"] is True and seen_gpu[1]["gpu"]["draining"] is False
 
             # Inject a legacy key on disk: unknown-key payload is rejected (422) without clobbering disk,
             # empty payload is a no-op, and a valid save enforces bounds and prunes the obsolete key.

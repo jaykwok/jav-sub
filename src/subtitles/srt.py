@@ -24,7 +24,7 @@ def parse_srt_timestamp(hours: str, mins: str, secs: str, millis: str) -> float:
 
 
 def parse_srt_text(content: str) -> list[dict[str, Any]]:
-    """Parse standard SRT text into planner-compatible cue dicts (`start`, `end`, `speaker`, `text`)."""
+    """Parse standard SRT text into translator-ready cue dicts (`id`, `start`, `end`, `speaker`, `text`, continuation flags)."""
     cleaned = str(content or "").lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     raw_blocks = re.split(r"\n[ \t]*\n(?:[ \t]*\n)*", cleaned.strip()) if cleaned.strip() else []
     parsed: list[dict[str, Any]] = []
@@ -108,10 +108,13 @@ def load_srt_file(path: Path) -> list[dict[str, Any]]:
         encodings = ["utf-16"]
     elif raw_bytes.startswith(b"\xef\xbb\xbf"):
         encodings = ["utf-8-sig"]
+    elif b"\x00" in raw_bytes and len(raw_bytes) % 2 == 0:
+        even_zeros = raw_bytes[0::2].count(0)
+        odd_zeros = raw_bytes[1::2].count(0)
+        utf16_order = ["utf-16-be", "utf-16-le"] if even_zeros > odd_zeros else ["utf-16-le", "utf-16-be"]
+        encodings = [*utf16_order, "utf-8", "cp932"]
     else:
         encodings = ["utf-8", "cp932"]
-        if b"\x00" in raw_bytes:
-            encodings.extend(["utf-16-le", "utf-16-be"])
 
     text: str | None = None
     for enc in encodings:

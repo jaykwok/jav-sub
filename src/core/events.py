@@ -96,7 +96,7 @@ def compute_overall_percent(
 
 @dataclass(frozen=True)
 class AppEvent:
-    kind: str  # "job" | "log" | "gpu" | "update" | "config"
+    kind: str  # "job" | "log" | "gpu" | "update" | "model_update" | "storage"
     job_id: str = ""
     run_id: str = ""
     stage: str = ""
@@ -180,10 +180,6 @@ class EventBus:
     def recent_logs(self) -> list[dict[str, Any]]:
         with self._lock:
             return list(self._recent_logs)
-
-    def clear_logs(self) -> None:
-        with self._lock:
-            self._recent_logs.clear()
 
     def publish(self, event: AppEvent) -> None:
         serialized = event.to_dict()

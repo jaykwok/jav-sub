@@ -73,7 +73,6 @@ class SettingsUpdateBody(BaseModel):
     API_KEY: str | None = None
     OPENAI_COMPATIBILITY_BASE_URL: str | None = None
     LLM_MODEL_NAME: str | None = None
-    LLM_REASONING_EFFORT: str | None = None
     TRANSLATION_MAX_WORKERS: int | None = Field(default=None, ge=1, le=64)
     TARGET_LANG: str | None = None
     TRANSLATION_STYLE: str | None = None
@@ -168,13 +167,18 @@ def create_app(
         status_map = {
             "UPDATE_IN_PROGRESS": 409,
             "UPDATE_CONFLICT": 409,
+            "NO_UPDATE_AVAILABLE": 409,
+            "MISSING_RELEASE_ASSETS": 409,
             "MODEL_UPDATE_IN_PROGRESS": 409,
             "MODEL_UPDATE_BLOCKED": 409,
+            "MODEL_CUSTOM_CONFIG": 409,
             "STORAGE_CLEANUP_IN_PROGRESS": 409,
             "STORAGE_CLEANUP_BLOCKED": 409,
             "GIT_WORKTREE": 409,
             "API_KEY_MISSING": 400,
             "MODEL_NAME_MISSING": 400,
+            "MODELS_FETCH_FAILED": 502,
+            "MODELS_INVALID_RESPONSE": 502,
             "INVALID_MODE": 400,
             "INVALID_SRT": 400,
             "NO_TRANSLATION_IN_ARCHIVE": 400,
@@ -220,7 +224,6 @@ def create_app(
             "api_key_preview": mask_secret(api_key),
             "base_url": snap.raw("OPENAI_COMPATIBILITY_BASE_URL") or "https://openrouter.ai/api/v1",
             "model": snap.raw("LLM_MODEL_NAME"),
-            "reasoning_effort": snap.get("LLM_REASONING_EFFORT", "low"),
             "max_workers": int(snap.get("TRANSLATION_MAX_WORKERS", 4)),
             "target_lang": snap.target_lang,
             "translation_style": snap.translation_style,
@@ -241,12 +244,10 @@ def create_app(
         prev_snap = r.settings.current()
         updates: dict[str, Any] = {}
 
-        for key, label in (("TRANSLATION_BACKEND", "翻译后端"), ("LLM_REASONING_EFFORT", "推理强度")):
-            val = getattr(body, key)
-            if val is not None:
-                if val not in SPEC_BY_KEY[key].choices:
-                    raise HTTPException(400, f"不支持的{label}：{val}")
-                updates[key] = val
+        if body.TRANSLATION_BACKEND is not None:
+            if body.TRANSLATION_BACKEND not in SPEC_BY_KEY["TRANSLATION_BACKEND"].choices:
+                raise HTTPException(400, f"不支持的翻译后端：{body.TRANSLATION_BACKEND}")
+            updates["TRANSLATION_BACKEND"] = body.TRANSLATION_BACKEND
         for key in ("API_KEY", "LLM_MODEL_NAME", "TARGET_LANG"):
             val = getattr(body, key)
             if val is not None and val.strip():
@@ -282,7 +283,12 @@ def create_app(
         if body.PROXY_ENABLED is False:
             updates["PROXY_HOST"] = ""
             updates["PROXY_PORT"] = ""
-        elif body.PROXY_ENABLED is True or body.PROXY_HOST is not None or body.PROXY_PORT is not None:
+        elif (
+            body.PROXY_ENABLED is True
+            or body.PROXY_PROTOCOL is not None
+            or body.PROXY_HOST is not None
+            or body.PROXY_PORT is not None
+        ):
             proto = (body.PROXY_PROTOCOL or prev_snap.get("PROXY_PROTOCOL", "http")).strip().lower()
             if proto not in VALID_PROXY_PROTOCOLS:
                 raise HTTPException(400, f"不支持的代理协议：{proto}")
@@ -313,7 +319,9 @@ def create_app(
             raise HTTPException(400, str(exc)) from exc
 
         if prev_snap.translation_backend == "llamacpp" and new_snap.translation_backend != "llamacpp":
-            await asyncio.to_thread(r.runner.llama_server.shutdown)
+            gpu_snap = r.gpu.status_snapshot()
+            if not (gpu_snap["busy"] and gpu_snap["owner"] == "llm"):
+                await asyncio.to_thread(r.runner.llama_server.shutdown)
         elif new_snap.translation_backend == "llamacpp":
             start_llama_runtime_prefetch(r.paths, new_snap, r.event_bus)
 
@@ -338,14 +346,12 @@ def create_app(
         if not host or not port:
             raise HTTPException(400, "请先完整填写代理地址与端口")
 
-        try:
-            snap = r.settings.save(
-                {"PROXY_PROTOCOL": proto, "PROXY_HOST": host, "PROXY_PORT": port}
-            )
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
-
-        probe_url = normalize_hf_endpoint(snap.raw("HF_ENDPOINT")) + "/api/whoami-v2"
+        probe_snap = r.settings.current().with_overrides(
+            PROXY_PROTOCOL=proto,
+            PROXY_HOST=host,
+            PROXY_PORT=port,
+        )
+        probe_url = normalize_hf_endpoint(probe_snap.raw("HF_ENDPOINT")) + "/api/whoami-v2"
         proxy_url = build_proxy_url(proto, host, port)
 
         def _probe() -> tuple[bool, str]:
@@ -353,7 +359,7 @@ def create_app(
 
             t0 = time.perf_counter()
             try:
-                with build_sync_http_client(snap, timeout_s=12.0) as client:
+                with build_sync_http_client(probe_snap, timeout_s=12.0) as client:
                     resp = client.get(probe_url)
                     # 200 or 401 on /api/whoami-v2 both prove TLS + HTTP reachability to HuggingFace.
                     if resp.status_code in (200, 401):
@@ -364,16 +370,26 @@ def create_app(
                 return (False, redact_url_credentials(str(exc))[:180])
 
         ok, detail = await asyncio.to_thread(_probe)
+        if ok:
+            try:
+                r.settings.save(
+                    {"PROXY_PROTOCOL": proto, "PROXY_HOST": host, "PROXY_PORT": port}
+                )
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
         return {"ok": ok, "proxy": proxy_url, "message": detail}
 
     @app.get("/api/models")
     async def get_models(base_url: str = Query(default="")) -> dict[str, Any]:
         snap = rt().settings.current()
-        models = await asyncio.to_thread(
-            fetch_available_models,
-            snap,
-            base_url_override=base_url,
-        )
+        try:
+            models = await asyncio.to_thread(
+                fetch_available_models,
+                snap,
+                base_url_override=base_url,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
         return {"models": models}
 
     @app.get("/api/model-requirements")
@@ -551,7 +567,7 @@ def create_app(
             raise HTTPException(400, f"重新翻译仅支持译文或双语模式：{body.mode}")
         r = rt()
         try:
-            res = r.retranslate_job(job_id, mode=body.mode)
+            res = await asyncio.to_thread(r.retranslate_job, job_id, mode=body.mode)
         except KeyError as exc:
             raise HTTPException(404, "找不到该任务") from exc
         except ValueError as exc:
@@ -639,7 +655,10 @@ def create_app(
     @app.post("/api/update/auto-check")
     async def api_update_auto_check(body: AutoUpdateBody) -> dict[str, Any]:
         r = rt()
-        r.settings.save({"JAV_SUB_DISABLE_UPDATE_CHECK": "0" if body.enabled else "1"})
+        try:
+            r.settings.save({"JAV_SUB_DISABLE_UPDATE_CHECK": "0" if body.enabled else "1"})
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
         return r.updater.status()
 
     # --- Opt-in ASR Model Update Routes --------------------------------------

@@ -170,22 +170,37 @@ class StuckProcessRecord:
 class GpuCoordinator:
     """Single mutex/condition coordinator arbitrating ASR worker vs llama-server VRAM."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, on_change: Callable[[dict[str, Any]], None] | None = None) -> None:
         self._cond = threading.Condition(threading.Lock())
         self._active_kind: str | None = None  # "asr" | "llm" | None
         self._active_leases: int = 0
         self._evict_hooks: dict[str, Callable[[], bool]] = {}
         self._stuck: dict[str, StuckProcessRecord] = {}
         self._draining_llm: bool = False
+        self._on_change = on_change
+
+    def _emit_change(self) -> None:
+        cb = self._on_change
+        if cb is not None:
+            try:
+                cb(self.status_snapshot())
+            except Exception:
+                pass
 
     def register_evict_hook(self, kind: str, hook: Callable[[], bool]) -> None:
         with self._cond:
             self._evict_hooks[kind] = hook
 
     def set_llm_draining(self, draining: bool) -> None:
+        changed = False
         with self._cond:
-            self._draining_llm = bool(draining)
+            next_val = bool(draining)
+            if self._draining_llm != next_val:
+                self._draining_llm = next_val
+                changed = True
             self._cond.notify_all()
+        if changed:
+            self._emit_change()
 
     def record_stuck_process(
         self,
@@ -204,6 +219,7 @@ class GpuCoordinator:
                 stop_fn=stop_fn,
             )
             self._cond.notify_all()
+        self._emit_change()
 
     def status_snapshot(self) -> dict[str, Any]:
         with self._cond:
@@ -249,7 +265,9 @@ class GpuCoordinator:
                 with self._cond:
                     self._stuck.pop(rec.resource_id, None)
                     self._cond.notify_all()
-        return self.status_snapshot()
+        snap = self.status_snapshot()
+        self._emit_change()
+        return snap
 
     @contextlib.contextmanager
     def lease(

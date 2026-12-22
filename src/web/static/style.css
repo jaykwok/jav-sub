@@ -21,10 +21,8 @@
   --accent-ink: #0058b0;
   --switch-on: #34c759;
   --switch-off: #d8d8de;
-  --success: #248a3d;
   --success-soft: rgba(52, 199, 89, 0.13);
   --success-ink: #186e2e;
-  --warn: #c96a00;
   --warn-soft: rgba(255, 149, 0, 0.13);
   --warn-ink: #944d00;
   --danger: #d70015;
@@ -61,10 +59,8 @@
   --accent-ink: #64b5ff;
   --switch-on: #30d158;
   --switch-off: #3a3a3c;
-  --success: #30d158;
   --success-soft: rgba(48, 209, 88, 0.16);
   --success-ink: #5de37d;
-  --warn: #ff9f0a;
   --warn-soft: rgba(255, 159, 10, 0.16);
   --warn-ink: #ffd479;
   --danger: #ff453a;
@@ -647,10 +643,6 @@ textarea {
   background: var(--accent);
 }
 
-.tune-dot[hidden] {
-  display: none;
-}
-
 .tune-panel {
   display: flex;
   flex-direction: column;
@@ -659,11 +651,6 @@ textarea {
   border-radius: var(--radius-md);
   background: var(--bg-grouped);
   border: 1px solid var(--border-hairline);
-}
-
-.tune-panel[hidden],
-.field[hidden] {
-  display: none;
 }
 
 .tune-panel .field {
@@ -703,10 +690,6 @@ textarea {
 
 .link-reset-btn:hover {
   text-decoration: underline;
-}
-
-.link-reset-btn[hidden] {
-  display: none;
 }
 
 .term-pair-grid {
@@ -1026,8 +1009,7 @@ textarea {
   cursor: pointer;
 }
 
-.combobox-list li:hover,
-.combobox-list li.active {
+.combobox-list li:hover {
   background: var(--accent-soft);
   color: var(--accent-ink);
 }

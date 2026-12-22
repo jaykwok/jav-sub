@@ -17,7 +17,6 @@ from core.errors import OutputConflictError
 from pipeline.publisher import peek_generation_archive
 
 ACTIVE_STATUSES = frozenset({"queued", "running", "cancelling", "paused"})
-INFLIGHT_STATUSES = frozenset({"queued", "running", "cancelling"})
 REORDERABLE_STATUSES = frozenset({"queued", "paused"})
 TERMINAL_STATUSES = frozenset({"done", "failed", "cancelled", "export_failed"})
 VALID_ON_EXISTS = frozenset({"overwrite", "skip", "rename"})
@@ -440,10 +439,6 @@ class JobStore:
             is not None
         )
         return not has_live
-
-    def is_queue_paused(self) -> bool:
-        with self._lock:
-            return self._is_queue_paused_in_tx()
 
     def _recover_interrupted_jobs(self) -> None:
         with self._tx():

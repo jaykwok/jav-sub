@@ -346,7 +346,7 @@ class UpdateManager:
 
     def check_for_updates(self) -> dict[str, Any]:
         with self._lock:
-            if self._state["state"] == "downloading":
+            if self._state["state"] in ("downloading", "ready"):
                 return dict(self._state)
             self._state["state"] = "checking"
             self._state["message"] = "正在检查新版本..."
@@ -474,7 +474,7 @@ class UpdateManager:
             raise AppError("UPDATE_CONFLICT", reason)
 
         with self._lock:
-            if self._state["state"] == "downloading":
+            if self._state["state"] in ("downloading", "ready"):
                 return dict(self._state)
             if not self._state.get("update_available"):
                 raise AppError("NO_UPDATE_AVAILABLE", "请先检查并确认存在可用的新版本。")

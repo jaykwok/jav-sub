@@ -23,16 +23,6 @@ _BREAK_AFTER_BAD = frozenset("「『（【《〈“‘(")
 _LINE_OVERFLOW_WEIGHT = 100.0
 
 
-def ja_display_units(text: str) -> float:
-    eaw = unicodedata.east_asian_width
-    units = 0.0
-    for ch in str(text or ""):
-        if ch == "\n":
-            continue
-        units += 1.0 if eaw(ch) in _FULLWIDTH_EAW else 0.5
-    return units
-
-
 def _collapse_spaces(line: str) -> str:
     def _replace(match: re.Match[str]) -> str:
         return FULLWIDTH_SPACE if FULLWIDTH_SPACE in match.group(0) else HALFWIDTH_SPACE

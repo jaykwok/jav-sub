@@ -19,7 +19,6 @@ from core.paths import WorkspacePaths, default_paths, write_json_atomic
 logger = logging.getLogger(__name__)
 
 _KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-VALID_REASONING_EFFORTS = ("none", "low", "high")
 VALID_TRANSLATION_BACKENDS = ("llamacpp", "openai")
 VALID_PROXY_PROTOCOLS = ("http", "https", "socks5")
 VALID_SUBTITLE_MODES = ("zh", "bilingual", "ja_only")
@@ -141,14 +140,7 @@ SETTINGS_SPECS: tuple[SettingSpec, ...] = (
         "https://openrouter.ai/api/v1",
         ui_writable=True,
     ),
-    SettingSpec("LLM_MODEL_NAME", "text", "deepseek/deepseek-v4-flash", ui_writable=True),
-    SettingSpec(
-        "LLM_REASONING_EFFORT",
-        "choice",
-        "low",
-        choices=VALID_REASONING_EFFORTS,
-        ui_writable=True,
-    ),
+    SettingSpec("LLM_MODEL_NAME", "text", "deepseek/deepseek-v4.1-flash-1214", ui_writable=True),
     SettingSpec("LLM_TEMPERATURE", "float", "0.6", minimum=0.0, maximum=2.0),
     SettingSpec(
         "LLM_STRUCTURED_OUTPUT",
@@ -189,9 +181,9 @@ SETTINGS_SPECS: tuple[SettingSpec, ...] = (
     SettingSpec("LLAMACPP_MODEL_REPO", "text", "tencent/Hy-MT3-7B-GGUF"),
     SettingSpec("LLAMACPP_MODEL_FILE", "text", "Hy-MT3-7B-Q4_K_M.gguf"),
     SettingSpec("LLAMACPP_GGUF_PATH", "text", ""),
-    SettingSpec("LLAMACPP_TRANSLATION_BATCH_SIZE", "int", "32", minimum=4, maximum=128),
-    SettingSpec("LLAMACPP_BATCH_MAX_SOURCE_CHARS", "int", "2400", minimum=200, maximum=12000),
-    SettingSpec("LLAMACPP_CTX_SIZE", "auto_or_int", "auto", minimum=2048, maximum=131072),
+    SettingSpec("LLAMACPP_TRANSLATION_BATCH_SIZE", "int", "12", minimum=1, maximum=128),
+    SettingSpec("LLAMACPP_BATCH_MAX_SOURCE_CHARS", "int", "1200", minimum=200, maximum=12000),
+    SettingSpec("LLAMACPP_CTX_SIZE", "auto_or_int", "auto", minimum=512, maximum=131072),
     SettingSpec("LLAMACPP_PARALLEL", "auto_or_int", "auto", minimum=1, maximum=8),
     SettingSpec("LLAMACPP_N_GPU_LAYERS", "int", "999", minimum=1, maximum=999),
     SettingSpec("LLAMACPP_STARTUP_TIMEOUT_S", "float", "300.0", minimum=10.0, maximum=1800.0),
@@ -256,25 +248,6 @@ def build_proxy_url(protocol: str, host: str, port: str) -> str:
     if ":" in h and not h.startswith("["):
         h = f"[{h}]"
     return f"{proto}://{h}:{p}"
-
-
-def parse_proxy_url(url: str) -> tuple[str, str, str]:
-    cleaned = (url or "").strip()
-    if not cleaned:
-        return ("http", "", "")
-    if "://" not in cleaned:
-        cleaned = f"http://{cleaned}"
-    parts = urlsplit(cleaned)
-    scheme = (parts.scheme or "http").lower()
-    if scheme in ("socks5h", "socks"):
-        scheme = "socks5"
-    if scheme not in VALID_PROXY_PROTOCOLS:
-        raise ValueError(f"不支持的代理协议：{parts.scheme}")
-    host = parts.hostname or ""
-    port = parts.port
-    if not host or port is None or not (1 <= port <= 65535):
-        raise ValueError(f"无效的代理地址：{url}")
-    return (scheme, host, str(port))
 
 
 def normalize_base_url(url: str) -> str:
@@ -463,13 +436,18 @@ def evaluate_settings(raw_values: dict[str, str]) -> tuple[dict[str, Any], tuple
             if not raw.strip():
                 val = None
             else:
-                val, issue_msg = _parse_int(
+                parsed_int, issue_msg = _parse_int(
                     raw,
-                    int(spec.minimum or 64),
+                    0,
                     minimum=spec.minimum,
                     maximum=spec.maximum,
                     clamp=spec.clamp,
                 )
+                if issue_msg and parsed_int == 0:
+                    val = None
+                    issue_msg = f"整数配置值 {raw!r} 无法解析，已忽略覆盖"
+                else:
+                    val = parsed_int
         elif spec.kind == "auto_or_int":
             cleaned = raw.strip().lower()
             if not cleaned or cleaned == "auto":
@@ -518,7 +496,6 @@ class SettingsManager:
             key for key in SPEC_BY_KEY if key in os.environ
         }
         self._file_error: str = ""
-        self._file_values: dict[str, str] = {}
         self._snapshot: ConfigSnapshot = self.reload()
 
     @property
@@ -533,7 +510,14 @@ class SettingsManager:
     def reload(self) -> ConfigSnapshot:
         with self._lock:
             file_values, err = self._read_config_file()
-            self._file_values = file_values
+            if not err and file_values:
+                cleaned = {k: v for k, v in file_values.items() if k in SPEC_BY_KEY}
+                if len(cleaned) != len(file_values):
+                    try:
+                        write_json_atomic(self.paths.config_file, cleaned)
+                    except OSError as exc:
+                        logger.warning("Failed to prune obsolete keys from config.json: %s", exc)
+                    file_values = cleaned
             self._file_error = err
 
             merged = dict(DEFAULT_SETTINGS)

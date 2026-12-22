@@ -195,7 +195,7 @@ def _decode_raw_tensor_f32(raw: bytes, ggml_type: int, shape: tuple[int, int]) -
 
 
 class _GgmlLlamaLibs:
-    """Singleton-cached loader for `ggml-org/llama.cpp` v1.1.1 (b12977) shared libs."""
+    """Loader for `ggml-org/llama.cpp` (b12977) shared libs (backends initialized once per dir)."""
 
     _backends_loaded_from: str = ""
 

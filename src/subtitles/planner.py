@@ -358,6 +358,19 @@ def plan_source_cues(
     if not planned:
         return []
 
+    # Multi-sentence/clause splits from an earlier overlapping speaker can extend past an
+    # interleaved speaker's onset; restore chronological order and break interrupted links.
+    if len(planned) > 1:
+        indexed = list(enumerate(planned))
+        indexed.sort(key=lambda pair: (float(pair[1]["start"]), float(pair[1]["end"]), pair[0]))
+        planned = [cue for _, cue in indexed]
+        orig_order = [orig_i for orig_i, _ in indexed]
+        for idx, cue in enumerate(planned):
+            if cue.get("continues_from_previous") and (idx == 0 or orig_order[idx - 1] != orig_order[idx] - 1):
+                cue["continues_from_previous"] = False
+            if cue.get("continues_into_next") and (idx + 1 >= len(planned) or orig_order[idx + 1] != orig_order[idx] + 1):
+                cue["continues_into_next"] = False
+
     # Normalize overlaps, apply reading linger, and assign sequential global IDs.
     n_cues = len(planned)
     for idx, cue in enumerate(planned):
@@ -368,7 +381,7 @@ def plan_source_cues(
         if idx + 1 < n_cues:
             next_start = float(planned[idx + 1]["start"])
             if next_start <= start + 0.12:
-                # Partition tight/equal onset fairly instead of creating a 50ms flash cue.
+                # Partition tight/equal onset fairly while keeping at least 120ms duration + MIN_CUE_GAP_S.
                 next_end = max(next_start + 0.24, float(planned[idx + 1]["end"]))
                 mid = round((start + next_end) * 0.5, 4)
                 end = max(start + 0.12, mid - MIN_CUE_GAP_S * 0.5)
@@ -376,6 +389,8 @@ def plan_source_cues(
             else:
                 ceiling = max(start + 0.12, next_start - MIN_CUE_GAP_S)
                 end = min(desired_end, ceiling)
+                if next_start < end + MIN_CUE_GAP_S:
+                    planned[idx + 1]["start"] = round(end + MIN_CUE_GAP_S, 4)
         else:
             end = desired_end
 
