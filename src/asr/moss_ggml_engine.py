@@ -1203,6 +1203,8 @@ class MossDecodeOutput:
 class MossGgmlEngine:
     """Self-owned GPU (CUDA / Vulkan) MOSS-Transcribe-Diarize engine (AudioEncoder + Qwen3-0.6B decoder)."""
 
+    supports_dynamic_enqueue: bool = True
+
     def __init__(
         self,
         *,
@@ -1780,15 +1782,29 @@ class MossGgmlEngine:
         self,
         items: list[MossBatchItem],
         *,
-        on_item_done: Callable[[int, MossDecodeOutput], None] | None = None,
+        on_item_done: Callable[[int, MossDecodeOutput], Any] | None = None,
     ) -> dict[int, MossDecodeOutput]:
-        """Decode multiple chunks concurrently in a unified F16 KV pool with dynamic slot refill."""
+        """Decode multiple chunks concurrently in a unified F16 KV pool with dynamic slot refill.
+
+        If `on_item_done(item_id, out)` returns an iterable of follow-up `MossBatchItem`s
+        (for example, bisected sub-chunks or enhanced leaf retries), those items are
+        prepended to the live pending queue so freed KV slots are refilled immediately
+        without draining the pool.
+        """
         if not items:
             return {}
 
+        def _enqueue_follow_ups(target: deque[MossBatchItem], extra: Any) -> None:
+            if not extra:
+                return
+            for follow_up in reversed(list(extra)):
+                target.appendleft(follow_up)
+
         results: dict[int, MossDecodeOutput] = {}
         if self.base_n_seq_max <= 1 or len(items) == 1:
-            for item in items:
+            serial_q: deque[MossBatchItem] = deque(items)
+            while serial_q:
+                item = serial_q.popleft()
                 audio = item.audio_16k if item.audio_16k is not None else item.audio_loader()  # type: ignore[misc]
                 out = self.transcribe(
                     audio,
@@ -1801,7 +1817,7 @@ class MossGgmlEngine:
                 )
                 results[item.item_id] = out
                 if on_item_done is not None:
-                    on_item_done(item.item_id, out)
+                    _enqueue_follow_ups(serial_q, on_item_done(item.item_id, out))
             return results
 
         if (self.n_seq_max, self.n_ctx, self.kv_unified) != (
@@ -1870,10 +1886,15 @@ class MossGgmlEngine:
         mem = self.l.llama_get_memory(self.ctx)
         self.l.llama_memory_clear(mem, True)
 
-        def _emit_done(item_id: int, out: MossDecodeOutput) -> None:
+        def _emit_done(
+            item_id: int,
+            out: MossDecodeOutput,
+            *,
+            follow_up_queue: deque[MossBatchItem] = pending,
+        ) -> None:
             results[item_id] = out
             if on_item_done is not None:
-                on_item_done(item_id, out)
+                _enqueue_follow_ups(follow_up_queue, on_item_done(item_id, out))
 
         def _prepare_next() -> _PreparedItem | None:
             nonlocal prepared_head
@@ -2131,7 +2152,9 @@ class MossGgmlEngine:
                 self.l.llama_memory_clear(self.l.llama_get_memory(self.ctx), True)
 
         # Decode any unusually long chunks serially after the shared pool has drained.
-        for item in oversized:
+        oversized_q: deque[MossBatchItem] = deque(oversized)
+        while oversized_q:
+            item = oversized_q.popleft()
             audio = item.audio_16k if item.audio_16k is not None else item.audio_loader()  # type: ignore[misc]
             out = self.transcribe(
                 audio,
@@ -2142,7 +2165,7 @@ class MossGgmlEngine:
                 recent_repeat_min_count=item.recent_repeat_min_count,
                 recent_repeat_penalty=item.recent_repeat_penalty,
             )
-            _emit_done(item.item_id, out)
+            _emit_done(item.item_id, out, follow_up_queue=oversized_q)
 
         return results
 

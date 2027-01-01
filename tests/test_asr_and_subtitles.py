@@ -3735,3 +3735,483 @@ def test_asr_worker_crash_diagnostics_ptx_oom_and_exit_code(tmp_path: Path) -> N
     assert isinstance(err_unknown, FatalCudaError)
     assert "暂未获取退出码" in err_unknown.user_message
     assert "running" not in err_unknown.user_message
+
+
+def test_moss_engine_transcribe_batch_dynamic_enqueue() -> None:
+    """`MossGgmlEngine.transcribe_batch` refills freed KV slots with follow-up items returned by `on_item_done`."""
+    import ctypes
+
+    from asr.moss_ggml_engine import MossBatchItem, MossDecodeOutput, MossGgmlEngine
+
+    assert MossGgmlEngine.supports_dynamic_enqueue is True
+
+    # 1. Concurrent pool path (`base_n_seq_max=2`, `kv_unified=True`) + oversized tail follow-up.
+    eog_tok = 99
+    logits_buf = (ctypes.c_float * 128)()
+
+    class _FakeLlama:
+        def __init__(self) -> None:
+            self.seq_steps: dict[int, int] = {}
+            self.batch_seq_ids: list[int] = []
+            self.decode_active_batches: list[list[int]] = []
+
+        def llama_get_memory(self, _ctx: object) -> object:
+            return object()
+
+        def llama_memory_clear(self, _mem: object, _data: bool) -> None:
+            self.seq_steps.clear()
+
+        def llama_memory_seq_rm(self, _mem: object, seq_id: int, _p0: int, _p1: int) -> bool:
+            self.seq_steps.pop(int(seq_id), None)
+            return True
+
+        def llama_batch_ext_clear(self, _batch: object) -> None:
+            self.batch_seq_ids.clear()
+
+        def llama_batch_ext_add_token(self, _batch: object, seq_id: int, _tok: int) -> int:
+            idx = len(self.batch_seq_ids)
+            self.batch_seq_ids.append(int(seq_id))
+            return idx
+
+        def llama_batch_ext_set_pos(self, _batch: object, _idx: int, _pos: object) -> None:
+            return None
+
+        def llama_batch_ext_set_output_logits(self, _batch: object, _idx: int, _flag: bool) -> None:
+            return None
+
+        def llama_process(self, _ctx: object, _ptype: int, _batch: object) -> int:
+            self.decode_active_batches.append(list(self.batch_seq_ids))
+            return 0
+
+        def llama_get_logits_ith(self, _ctx: object, idx: int) -> object:
+            seq_id = self.batch_seq_ids[idx]
+            step = self.seq_steps.get(seq_id, 0) + 1
+            self.seq_steps[seq_id] = step
+            arr = np.ctypeslib.as_array(logits_buf, shape=(128,))
+            arr.fill(-5.0)
+            # Slot finishing on step 1 vs step 2 forces staggered completion across slots.
+            arr[eog_tok if step >= 2 else (10 + seq_id)] = 5.0
+            return ctypes.cast(logits_buf, ctypes.POINTER(ctypes.c_float))
+
+        def llama_vocab_is_eog(self, _vocab: object, tok: int) -> bool:
+            return int(tok) == eog_tok
+
+    class _FakeEncoder:
+        def encode_audio(self, audio: np.ndarray) -> np.ndarray:
+            n_frames = max(1, int(len(audio) // 1600))
+            return np.zeros((n_frames, 4), dtype=np.float32)
+
+    engine = MossGgmlEngine.__new__(MossGgmlEngine)
+    fake_l = _FakeLlama()
+    engine.l = fake_l  # type: ignore[assignment]
+    engine.ctx = object()
+    engine.vocab = object()
+    engine.batch_ext = object()
+    engine.encoder = _FakeEncoder()  # type: ignore[assignment]
+    engine.n_vocab = 128
+    engine.base_n_seq_max = 2
+    engine.n_seq_max = 2
+    engine.base_n_ctx = 4096
+    engine.n_ctx = 4096
+    engine.max_n_ctx = 16384
+    engine.base_kv_unified = True
+    engine.kv_unified = True
+    engine.exempt_mask = np.zeros(128, dtype=bool)
+    engine._tokenize_prompt_wrapper = lambda _p: ([1, 2], [3])  # type: ignore[method-assign]
+    engine._interleave_audio_and_markers = lambda emb: (emb, [])  # type: ignore[method-assign]
+    engine._collect_prompt_seen = lambda _b, _a, _n: []  # type: ignore[method-assign]
+    engine.detokenize = lambda ids, skip_special=True: f"toks:{len(ids)}"  # type: ignore[method-assign]
+
+    prefilled_items: list[tuple[int, int]] = []
+    prefill_counter = {"n": 0}
+
+    def _fake_prefill(
+        seq_id: int,
+        before_ids: list[int],
+        after_ids: list[int],
+        merged_audio: np.ndarray | None,
+        _fallback: list[tuple[str, object]],
+        *,
+        clear_all: bool = False,
+    ) -> tuple[np.ndarray, int]:
+        del clear_all
+        prefill_counter["n"] += 1
+        n_tok = len(before_ids) + (int(merged_audio.shape[0]) if merged_audio is not None else 0) + len(after_ids)
+        prefilled_items.append((int(seq_id), n_tok))
+        # Make seq_id 0 finish 1 step earlier on first prefill so slot 0 refills while slot 1 is still active.
+        fake_l.seq_steps[int(seq_id)] = 1 if prefill_counter["n"] == 1 else 0
+        arr = np.full(128, -5.0, dtype=np.float32)
+        arr[20 + int(seq_id)] = 5.0
+        return arr, n_tok
+
+    engine._prefill_prepared_seq = _fake_prefill  # type: ignore[method-assign]
+
+    serial_oversized_calls: list[int] = []
+
+    def _fake_transcribe(audio: np.ndarray, prompt: str, **kw: object) -> MossDecodeOutput:
+        del prompt, kw
+        serial_oversized_calls.append(int(len(audio)))
+        return MossDecodeOutput(
+            text=f"serial:{len(audio)}",
+            token_ids=[1],
+            prompt_tokens=10,
+            generated_tokens=1,
+            truncated_at_cap=False,
+            encode_s=0.0,
+            prefill_s=0.0,
+            decode_s=0.0,
+            loop_detected=False,
+        )
+
+    engine.transcribe = _fake_transcribe  # type: ignore[method-assign]
+
+    done_order: list[int] = []
+    short_wav = np.zeros(1600 * 4, dtype=np.float32)
+    oversized_wav = np.zeros(16000 * 400, dtype=np.float32)
+
+    def _on_done(item_id: int, _out: MossDecodeOutput) -> list[MossBatchItem]:
+        done_order.append(item_id)
+        if item_id == 0:
+            # First active slot finishes while item 1 is still decoding -> push two follow-up halves.
+            return [
+                MossBatchItem(item_id=10, prompt="p", max_new_tokens=8, audio_16k=short_wav),
+                MossBatchItem(item_id=11, prompt="p", max_new_tokens=8, audio_16k=short_wav),
+            ]
+        if item_id == 11:
+            # Final active slot finishes -> push one more follow-up to prove `while active:` keeps running.
+            return [
+                MossBatchItem(item_id=12, prompt="p", max_new_tokens=8, audio_16k=short_wav),
+            ]
+        if item_id == 2:
+            # Oversized item decoded serially at the tail -> push follow-up into `oversized_q`.
+            return [
+                MossBatchItem(item_id=20, prompt="p", max_new_tokens=8, audio_16k=short_wav),
+            ]
+        return []
+
+    results = engine.transcribe_batch(
+        [
+            MossBatchItem(item_id=0, prompt="p", max_new_tokens=8, audio_16k=short_wav),
+            MossBatchItem(item_id=1, prompt="p", max_new_tokens=8, audio_16k=short_wav),
+            MossBatchItem(item_id=2, prompt="p", max_new_tokens=8, audio_16k=oversized_wav),
+        ],
+        on_item_done=_on_done,
+    )
+    assert set(results.keys()) == {0, 1, 2, 10, 11, 12, 20}
+    # Item 10 must start while item 1 is still active (two concurrent slots decoded together >= 2 steps).
+    assert sum(1 for batch in fake_l.decode_active_batches if len(batch) == 2) >= 2
+    # Item 20 (follow-up from oversized item 2) executed serially right after item 2.
+    assert serial_oversized_calls == [len(oversized_wav), len(short_wav)]
+    assert done_order[-2:] == [2, 20]
+
+    # 2. Serial branch (`base_n_seq_max=1`) also executes prepended follow-ups depth-first.
+    engine.base_n_seq_max = 1
+    serial_done: list[int] = []
+
+    def _on_serial_done(item_id: int, _out: MossDecodeOutput) -> list[MossBatchItem]:
+        serial_done.append(item_id)
+        if item_id == 0:
+            return [
+                MossBatchItem(item_id=100, prompt="p", max_new_tokens=8, audio_16k=short_wav),
+                MossBatchItem(item_id=101, prompt="p", max_new_tokens=8, audio_16k=short_wav),
+            ]
+        return []
+
+    serial_res = engine.transcribe_batch(
+        [MossBatchItem(item_id=0, prompt="p", max_new_tokens=8, audio_16k=short_wav)],
+        on_item_done=_on_serial_done,
+    )
+    assert serial_done == [0, 100, 101]
+    assert set(serial_res.keys()) == {0, 100, 101}
+
+
+def test_worker_stdio_concurrent_bisect_and_longest_first(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """`run_worker_stdio_loop` sorts longest-first, bisects concurrently inside `transcribe_batch`, and matches serial bisect."""
+    import io
+    import json
+    from collections import deque
+    from collections.abc import Callable
+    from types import SimpleNamespace
+
+    from asr import moss_ggml_engine as engine_mod
+    from asr import worker as worker_mod
+    from asr.moss_ggml_engine import MossBatchItem
+    from asr.worker import _ConcurrentBisectCoordinator, transcribe_audio_with_bisect
+    from core import media as media_mod
+
+    wav_by_dur: dict[str, np.ndarray] = {}
+    for dur in (15, 30, 60, 120):
+        p = tmp_path / f"chunk_{dur}s.wav"
+        p.write_bytes(b"RIFF")
+        # Plant low-energy quiet windows near 50% and 75% so level-1 & level-2 split points are deterministic.
+        arr = np.full(16000 * dur, 0.05, dtype=np.float32)
+        for frac in (0.5, 0.75):
+            center = int(len(arr) * frac)
+            arr[max(0, center - 2400) : min(len(arr), center + 2400)] = 0.0001
+        wav_by_dur[str(p)] = arr
+
+    monkeypatch.setattr(
+        media_mod,
+        "load_wav_16k_float32",
+        lambda path, **_kw: wav_by_dur[str(path)].copy(),
+    )
+
+    submitted_initial_ids: list[int] = []
+    batch_decoded_ids: list[int] = []
+    serial_transcribe_calls: list[dict[str, object]] = []
+
+    class _FakeDynamicBatchEngine:
+        supports_dynamic_enqueue: bool = True
+
+        def __init__(self, **kw: object) -> None:
+            self.base_n_seq_max = int(kw.get("n_seq_max", 4))  # type: ignore[arg-type]
+            self.base_n_ctx = int(kw.get("n_ctx", 24576))  # type: ignore[arg-type]
+            self.base_kv_unified = bool(kw.get("kv_unified", True))
+
+        def transcribe_batch(
+            self,
+            items: list[MossBatchItem],
+            *,
+            on_item_done: object = None,
+        ) -> dict[int, SimpleNamespace]:
+            assert callable(on_item_done)
+            submitted_initial_ids.extend(it.item_id for it in items)
+            pending: deque[MossBatchItem] = deque(items)
+            out_map: dict[int, SimpleNamespace] = {}
+
+            while pending:
+                it = pending.popleft()
+                batch_decoded_ids.append(it.item_id)
+                audio = it.audio_16k if it.audio_16k is not None else it.audio_loader()  # type: ignore[misc]
+                dur = len(audio) / 16000.0
+                if it.item_id == 0:
+                    out = SimpleNamespace(
+                        text="[1.00][S01]通常台詞[3.00]",
+                        truncated_at_cap=False,
+                        loop_detected=False,
+                        generated_tokens=12,
+                    )
+                elif it.item_id == 1:
+                    # 120s root hits loop -> bisects into two ~60s halves inside the live pool.
+                    out = SimpleNamespace(
+                        text="[0.10][S01][]",
+                        truncated_at_cap=False,
+                        loop_detected=True,
+                        generated_tokens=95,
+                    )
+                elif it.item_id == 2:
+                    # 60s clean empty output -> must still go through single-slot serial empty recheck!
+                    out = SimpleNamespace(
+                        text="",
+                        truncated_at_cap=False,
+                        loop_detected=False,
+                        generated_tokens=0,
+                    )
+                elif it.item_id == 3:
+                    # 15s root (<= 20s) hits empty loop -> concurrent enhanced leaf retry inside pool.
+                    out = SimpleNamespace(
+                        text="[0.10][S01][]",
+                        truncated_at_cap=False,
+                        loop_detected=True,
+                        generated_tokens=40,
+                    )
+                elif it.repetition_penalty >= worker_mod._LEAF_RETRY_MIN_REPETITION_PENALTY:
+                    assert it.recent_repeat_penalty >= worker_mod._LEAF_RETRY_MIN_RECENT_REPEAT_PENALTY
+                    out = SimpleNamespace(
+                        text="[0.50][S01]強化リトライ成功[2.00]",
+                        truncated_at_cap=False,
+                        loop_detected=False,
+                        generated_tokens=15,
+                    )
+                elif dur > 45.0:
+                    # First ~60s half succeeds; second ~60s half hits token cap and bisects again!
+                    if it.item_id == 4:
+                        out = SimpleNamespace(
+                            text="[2.00][S01]前半復旧[5.00]",
+                            truncated_at_cap=False,
+                            loop_detected=False,
+                            generated_tokens=18,
+                        )
+                    else:
+                        out = SimpleNamespace(
+                            text="[1.00][S01]後半途中[4.00]",
+                            truncated_at_cap=True,
+                            loop_detected=False,
+                            generated_tokens=30,
+                        )
+                else:
+                    out = SimpleNamespace(
+                        text=f"[1.00][S01]細分化{it.item_id}[2.50]",
+                        truncated_at_cap=False,
+                        loop_detected=False,
+                        generated_tokens=10,
+                    )
+                out_map[it.item_id] = out
+                extra = on_item_done(it.item_id, out)
+                if extra:
+                    # Deliberately deliver right child before left child on first split to verify order-independence.
+                    follow_ups = list(extra)
+                    if it.item_id == 1 and len(follow_ups) == 2:
+                        follow_ups = [follow_ups[1], follow_ups[0]]
+                    for nxt in reversed(follow_ups):
+                        pending.appendleft(nxt)
+            return out_map
+
+        def transcribe(self, arr: np.ndarray, prompt: str, **kw: object) -> SimpleNamespace:
+            serial_transcribe_calls.append({"len": len(arr), "prompt": prompt, **kw})
+            return SimpleNamespace(
+                text="[0.80][S01]単路空復核で救出[2.20]",
+                truncated_at_cap=False,
+                loop_detected=False,
+                generated_tokens=14,
+            )
+
+        def close(self) -> None:
+            return None
+
+    items_json = [
+        {"item_id": 0, "wav_path": str(tmp_path / "chunk_30s.wav"), "duration_s": 30.0, "max_new_tokens": 660},
+        {"item_id": 1, "wav_path": str(tmp_path / "chunk_120s.wav"), "duration_s": 120.0, "max_new_tokens": 2640},
+        {"item_id": 2, "wav_path": str(tmp_path / "chunk_60s.wav"), "duration_s": 60.0, "max_new_tokens": 1320},
+        {"item_id": 3, "wav_path": str(tmp_path / "chunk_15s.wav"), "duration_s": 15.0, "max_new_tokens": 330},
+    ]
+    stdin_lines = "\n".join(
+        [
+            json.dumps(
+                {
+                    "op": "load",
+                    "runtime_dir": str(tmp_path),
+                    "model_path": str(tmp_path / "chunk_30s.wav"),
+                    "mmproj_path": str(tmp_path / "chunk_30s.wav"),
+                    "n_seq_max": 4,
+                    "n_ctx": 24576,
+                    "kv_unified": True,
+                }
+            ),
+            json.dumps({"op": "transcribe_batch", "prompt": "test", "items": items_json}),
+            json.dumps({"op": "shutdown"}),
+        ]
+    ) + "\n"
+    out_buf = io.StringIO()
+    monkeypatch.setattr(engine_mod, "MossGgmlEngine", _FakeDynamicBatchEngine)
+    monkeypatch.setattr(worker_mod.sys, "stdin", io.StringIO(stdin_lines))
+    monkeypatch.setattr(worker_mod.sys, "stdout", out_buf)
+    assert worker_mod.run_worker_stdio_loop() == 0
+
+    # 1. Longest-duration-first initial dispatch: 120s (1) -> 60s (2) -> 30s (0) -> 15s (3).
+    assert submitted_initial_ids == [1, 2, 0, 3]
+    # 2. Only the clean empty chunk (item 2) hit serial `transcribe`; bisection & leaf retry ran inside `transcribe_batch`.
+    assert len(serial_transcribe_calls) == 1
+    assert serial_transcribe_calls[0]["len"] == 16000 * 60
+    assert any(iid >= 4 for iid in batch_decoded_ids)
+
+    events = [json.loads(ln) for ln in out_buf.getvalue().splitlines() if ln.strip()]
+    done_by_id = {ev["item_id"]: ev for ev in events if ev.get("event") == "chunk_done"}
+    assert set(done_by_id.keys()) == {0, 1, 2, 3}
+
+    assert done_by_id[0]["bisected"] is False
+    assert [s["text"] for s in done_by_id[0]["segments"]] == ["通常台詞"]
+
+    # Item 1: 120s -> left ~60s (1 seg) + right ~60s -> two ~30s leaves (2 segs), merged in chronological order!
+    assert done_by_id[1]["bisected"] is True
+    assert done_by_id[1]["initial_generated_tokens"] == 95
+    assert done_by_id[1]["generated_tokens"] == 18 + 10 + 10
+    assert done_by_id[1]["degraded_ranges"] == []
+    assert [s["text"] for s in done_by_id[1]["segments"]] == ["前半復旧", "細分化6", "細分化7"]
+    assert done_by_id[1]["segments"][0]["start"] == pytest.approx(2.0, abs=0.01)
+    assert done_by_id[1]["segments"][1]["start"] == pytest.approx(61.0, abs=0.5)
+    assert done_by_id[1]["segments"][2]["start"] == pytest.approx(91.0, abs=0.5)
+
+    # Item 2: preserved single-slot serial empty recheck.
+    assert done_by_id[2]["serial_empty_rechecked"] is True
+    assert done_by_id[2]["initial_generated_tokens"] == 0
+    assert [s["text"] for s in done_by_id[2]["segments"]] == ["単路空復核で救出"]
+
+    # Item 3: 15s looping root ran concurrent enhanced leaf retry cleanly.
+    assert done_by_id[3]["bisected"] is False
+    assert done_by_id[3]["used_enhanced_retry"] is True
+    assert done_by_id[3]["initial_generated_tokens"] == 40
+    assert done_by_id[3]["generated_tokens"] == 40 + 15
+    assert done_by_id[3]["degraded_ranges"] == []
+    assert [s["text"] for s in done_by_id[3]["segments"]] == ["強化リトライ成功"]
+
+    # 3. Bit-exact parity between `_ConcurrentBisectCoordinator` and `transcribe_audio_with_bisect`
+    #    across speech-collapse loss, exempt non-speech loops, and failing enhanced leaf retries.
+    audio_40 = wav_by_dur[str(tmp_path / "chunk_60s.wav")][: 16000 * 40].copy()
+    audio_15 = wav_by_dur[str(tmp_path / "chunk_15s.wav")].copy()
+    music_loop = "".join(f"[{i * 0.5:.2f}][音楽][{i * 0.5 + 0.4:.2f}]" for i in range(10))
+
+    parity_cases = [
+        (
+            "speech_collapse_to_empty",
+            audio_40,
+            40.0,
+            SimpleNamespace(text="[0.56][S01]録画頼んだよ[]", truncated_at_cap=False, loop_detected=True, generated_tokens=42),
+            lambda _arr, _rep: SimpleNamespace(text="", truncated_at_cap=False, loop_detected=False, generated_tokens=0),
+        ),
+        (
+            "exempt_music_loop_to_empty",
+            audio_40,
+            40.0,
+            SimpleNamespace(text=music_loop, truncated_at_cap=False, loop_detected=True, generated_tokens=80),
+            lambda _arr, _rep: SimpleNamespace(text="", truncated_at_cap=False, loop_detected=False, generated_tokens=0),
+        ),
+        (
+            "leaf_retry_fails_preserves_initial_loss",
+            audio_15,
+            15.0,
+            SimpleNamespace(text="[0.10][S01]録画[]", truncated_at_cap=False, loop_detected=True, generated_tokens=25),
+            lambda _arr, rep: SimpleNamespace(
+                text="" if rep >= 1.25 else "[0.10][S01]録画[]",
+                truncated_at_cap=False,
+                loop_detected=False if rep >= 1.25 else True,
+                generated_tokens=0 if rep >= 1.25 else 25,
+            ),
+        ),
+    ]
+
+    class _SerialParityEngine:
+        def __init__(self, fn: Callable[[np.ndarray, float], SimpleNamespace]) -> None:
+            self._fn = fn
+
+        def transcribe(self, sub_arr: np.ndarray, _prompt: str, **kw: object) -> SimpleNamespace:
+            return self._fn(sub_arr, float(kw["repetition_penalty"]))  # type: ignore[arg-type]
+
+    for case_name, arr, dur_s, initial_out, responder in parity_cases:
+        expected = transcribe_audio_with_bisect(
+            _SerialParityEngine(responder),
+            arr,
+            duration_s=dur_s,
+            prompt="test",
+            max_new_tokens=int(dur_s * 22),
+            initial_out=initial_out,
+        )
+        expected["initial_generated_tokens"] = int(initial_out.generated_tokens)
+
+        captured: dict[int, dict[str, object]] = {}
+        empty_cands: list[tuple[dict[str, object], object]] = []
+        meta = {0: {"item_id": 0, "wav_path": "mem", "duration_s": dur_s, "max_new_tokens": int(dur_s * 22)}}
+        coord = _ConcurrentBisectCoordinator(
+            meta_by_id=meta,
+            prompt="test",
+            tokens_per_second=22.0,
+            repetition_penalty=1.10,
+            recent_repeat_window=160,
+            recent_repeat_min_count=5,
+            recent_repeat_penalty=0.60,
+            load_audio=lambda _e, _a=arr: _a,
+            emit_chunk_progress=lambda _id: None,
+            emit_chunk_done=lambda iid, res, _cap=captured: _cap.__setitem__(iid, res),
+            empty_candidates=empty_cands,  # type: ignore[arg-type]
+            batch_item_cls=MossBatchItem,
+        )
+        q: deque[MossBatchItem] = deque(coord.on_item_done(0, initial_out))
+        while q:
+            sub_it = q.popleft()
+            sub_out = responder(sub_it.audio_16k, float(sub_it.repetition_penalty))
+            for nxt in reversed(list(coord.on_item_done(sub_it.item_id, sub_out))):
+                q.appendleft(nxt)
+        assert not coord.has_pending(), case_name
+        assert captured[0] == expected, case_name

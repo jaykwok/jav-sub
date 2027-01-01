@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
@@ -1751,6 +1752,175 @@ def _extract_segments_from_decode(
     return segments
 
 
+def _compute_bisect_sub_budget(
+    parent_max_new_tokens: int,
+    parent_duration_s: float,
+    sub_duration_s: float,
+    *,
+    tokens_per_second: float,
+) -> int:
+    scaled = max(
+        256,
+        int(round(parent_max_new_tokens * (sub_duration_s / max(1.0, parent_duration_s)))),
+    )
+    derived = compute_moss_max_new_tokens(sub_duration_s, tokens_per_second=tokens_per_second)
+    return min(scaled, derived)
+
+
+def _enhanced_leaf_retry_penalties(
+    repetition_penalty: float,
+    recent_repeat_penalty: float,
+) -> tuple[float, float] | None:
+    enh_rep = max(float(repetition_penalty), _LEAF_RETRY_MIN_REPETITION_PENALTY)
+    enh_rec = max(float(recent_repeat_penalty), _LEAF_RETRY_MIN_RECENT_REPEAT_PENALTY)
+    if enh_rep > float(repetition_penalty) or enh_rec > float(recent_repeat_penalty):
+        return (enh_rep, enh_rec)
+    return None
+
+
+def _merge_bisect_results(
+    left_res: dict[str, Any],
+    right_res: dict[str, Any],
+    *,
+    duration_s: float,
+    split_offset: float,
+    initial_loop_hit: bool,
+    initial_truncated_at_cap: bool,
+    initial_exempt_non_speech: bool,
+) -> dict[str, Any]:
+    merged: list[dict[str, Any]] = [dict(seg) for seg in left_res["segments"]]
+    for seg in right_res["segments"]:
+        s = round(max(0.0, min(duration_s, split_offset + float(seg["start"]))), 4)
+        e = round(max(s, min(duration_s, split_offset + float(seg["end"]))), 4)
+        merged.append(
+            {
+                "start": s,
+                "end": e,
+                "speaker": str(seg.get("speaker") or ""),
+                "text": str(seg.get("text") or ""),
+            }
+        )
+    merged.sort(key=lambda item: (item["start"], item["end"]))
+
+    merged_degraded: list[dict[str, Any]] = [
+        dict(r) for r in left_res.get("degraded_ranges") or ()
+    ]
+    for rng in right_res.get("degraded_ranges") or ():
+        s = round(max(0.0, min(duration_s, split_offset + float(rng["start"]))), 4)
+        e = round(max(s, min(duration_s, split_offset + float(rng["end"]))), 4)
+        merged_degraded.append(
+            {
+                "start": s,
+                "end": e,
+                "reason": str(rng["reason"]),
+                "empty": bool(rng.get("empty", False)),
+            }
+        )
+    merged_degraded.sort(key=lambda item: (item["start"], item["end"]))
+
+    unrecovered_speech_loss = (
+        not merged and not merged_degraded and not initial_exempt_non_speech
+    )
+    if unrecovered_speech_loss:
+        merged_degraded.append(
+            {
+                "start": 0.0,
+                "end": round(max(0.0, float(duration_s)), 4),
+                "reason": "loop_detected" if initial_loop_hit else "truncated_at_cap",
+                "empty": True,
+            }
+        )
+    return {
+        "raw_text": "\n".join(p for p in (left_res["raw_text"], right_res["raw_text"]) if p),
+        "segments": merged,
+        "truncated_at_cap": bool(
+            left_res["truncated_at_cap"]
+            or right_res["truncated_at_cap"]
+            or (
+                unrecovered_speech_loss
+                and bool(initial_truncated_at_cap)
+                and not initial_loop_hit
+            )
+        ),
+        "loop_detected": bool(
+            left_res["loop_detected"]
+            or right_res["loop_detected"]
+            or (unrecovered_speech_loss and initial_loop_hit)
+        ),
+        "generated_tokens": int(left_res["generated_tokens"]) + int(right_res["generated_tokens"]),
+        "bisected": True,
+        "degraded_ranges": merged_degraded,
+        "used_enhanced_retry": bool(
+            left_res.get("used_enhanced_retry") or right_res.get("used_enhanced_retry")
+        ),
+    }
+
+
+def _finalize_bisect_leaf(
+    initial_out: Any,
+    duration_s: float,
+    *,
+    initial_loop_hit: bool,
+    initial_trunc_hit: bool,
+    initial_exempt_non_speech: bool,
+    retry_out: Any | None = None,
+) -> dict[str, Any]:
+    if retry_out is not None:
+        used_enhanced_retry = True
+        loop_hit = bool(getattr(retry_out, "loop_detected", False)) or detect_moss_repetition_loop(
+            retry_out.text
+        )
+        trunc_hit = bool(retry_out.truncated_at_cap)
+        segments = _extract_segments_from_decode(retry_out, duration_s, loop_detected=loop_hit)
+        gen_tokens = int(initial_out.generated_tokens) + int(retry_out.generated_tokens)
+        raw_text = retry_out.text
+    else:
+        used_enhanced_retry = False
+        loop_hit = bool(initial_loop_hit)
+        trunc_hit = bool(initial_trunc_hit)
+        segments = _extract_segments_from_decode(initial_out, duration_s, loop_detected=loop_hit)
+        gen_tokens = int(initial_out.generated_tokens)
+        raw_text = initial_out.text
+
+    # If enhanced retry recovered 0 cues, never let retry output (e.g. empty EOG or music loop)
+    # erase non-exempt speech/collapse evidence from the initial pass.
+    preserved_initial_loss = (
+        used_enhanced_retry and len(segments) == 0 and not initial_exempt_non_speech
+    )
+    if preserved_initial_loss:
+        loop_hit = loop_hit or initial_loop_hit
+        trunc_hit = trunc_hit or (initial_trunc_hit and not loop_hit)
+        exempt_non_speech_leaf = False
+    else:
+        exempt_non_speech_leaf = (
+            bool(loop_hit)
+            and not bool(trunc_hit)
+            and len(segments) == 0
+            and is_high_confidence_non_speech_loop(raw_text)
+        )
+    degraded_ranges: list[dict[str, Any]] = []
+    if (loop_hit or trunc_hit) and not exempt_non_speech_leaf:
+        degraded_ranges.append(
+            {
+                "start": 0.0,
+                "end": round(max(0.0, float(duration_s)), 4),
+                "reason": "loop_detected" if loop_hit else "truncated_at_cap",
+                "empty": len(segments) == 0,
+            }
+        )
+
+    return {
+        "raw_text": raw_text,
+        "segments": segments,
+        "truncated_at_cap": trunc_hit,
+        "loop_detected": loop_hit,
+        "generated_tokens": gen_tokens,
+        "bisected": False,
+        "degraded_ranges": degraded_ranges,
+        "used_enhanced_retry": used_enhanced_retry,
+    }
+
+
 def transcribe_audio_with_bisect(
     engine: Any,
     audio: Any,
@@ -1795,17 +1965,17 @@ def transcribe_audio_with_bisect(
         left_dur = len(left_audio) / float(sample_rate)
         right_dur = len(right_audio) / float(sample_rate)
 
-        def _sub_budget(sub_dur: float) -> int:
-            scaled = max(256, int(round(max_new_tokens * (sub_dur / max(1.0, duration_s)))))
-            derived = compute_moss_max_new_tokens(sub_dur, tokens_per_second=tokens_per_second)
-            return min(scaled, derived)
-
         left_res = transcribe_audio_with_bisect(
             engine,
             left_audio,
             duration_s=left_dur,
             prompt=prompt,
-            max_new_tokens=_sub_budget(left_dur),
+            max_new_tokens=_compute_bisect_sub_budget(
+                max_new_tokens,
+                duration_s,
+                left_dur,
+                tokens_per_second=tokens_per_second,
+            ),
             tokens_per_second=tokens_per_second,
             repetition_penalty=repetition_penalty,
             recent_repeat_window=recent_repeat_window,
@@ -1821,7 +1991,12 @@ def transcribe_audio_with_bisect(
             right_audio,
             duration_s=right_dur,
             prompt=prompt,
-            max_new_tokens=_sub_budget(right_dur),
+            max_new_tokens=_compute_bisect_sub_budget(
+                max_new_tokens,
+                duration_s,
+                right_dur,
+                tokens_per_second=tokens_per_second,
+            ),
             tokens_per_second=tokens_per_second,
             repetition_penalty=repetition_penalty,
             recent_repeat_window=recent_repeat_window,
@@ -1833,84 +2008,31 @@ def transcribe_audio_with_bisect(
             _depth=_depth + 1,
         )
 
-        merged: list[dict[str, Any]] = []
-        for seg in left_res["segments"]:
-            merged.append(dict(seg))
-        for seg in right_res["segments"]:
-            s = round(max(0.0, min(duration_s, split_offset + float(seg["start"]))), 4)
-            e = round(max(s, min(duration_s, split_offset + float(seg["end"]))), 4)
-            merged.append(
-                {
-                    "start": s,
-                    "end": e,
-                    "speaker": str(seg.get("speaker") or ""),
-                    "text": str(seg.get("text") or ""),
-                }
-            )
-        merged.sort(key=lambda item: (item["start"], item["end"]))
-        merged_degraded: list[dict[str, Any]] = [dict(r) for r in left_res.get("degraded_ranges") or ()]
-        for rng in right_res.get("degraded_ranges") or ():
-            s = round(max(0.0, min(duration_s, split_offset + float(rng["start"]))), 4)
-            e = round(max(s, min(duration_s, split_offset + float(rng["end"]))), 4)
-            merged_degraded.append(
-                {
-                    "start": s,
-                    "end": e,
-                    "reason": str(rng["reason"]),
-                    "empty": bool(rng.get("empty", False)),
-                }
-            )
-        merged_degraded.sort(key=lambda item: (item["start"], item["end"]))
-        unrecovered_speech_loss = not merged and not merged_degraded and not initial_exempt_non_speech
-        if unrecovered_speech_loss:
-            merged_degraded.append(
-                {
-                    "start": 0.0,
-                    "end": round(max(0.0, float(duration_s)), 4),
-                    "reason": "loop_detected" if loop_hit else "truncated_at_cap",
-                    "empty": True,
-                }
-            )
-        return {
-            "raw_text": "\n".join(p for p in (left_res["raw_text"], right_res["raw_text"]) if p),
-            "segments": merged,
-            "truncated_at_cap": bool(
-                left_res["truncated_at_cap"]
-                or right_res["truncated_at_cap"]
-                or (unrecovered_speech_loss and bool(out.truncated_at_cap) and not loop_hit)
-            ),
-            "loop_detected": bool(
-                left_res["loop_detected"]
-                or right_res["loop_detected"]
-                or (unrecovered_speech_loss and loop_hit)
-            ),
-            "generated_tokens": int(left_res["generated_tokens"]) + int(right_res["generated_tokens"]),
-            "bisected": True,
-            "degraded_ranges": merged_degraded,
-            "used_enhanced_retry": bool(
-                left_res.get("used_enhanced_retry") or right_res.get("used_enhanced_retry")
-            ),
-        }
+        return _merge_bisect_results(
+            left_res,
+            right_res,
+            duration_s=duration_s,
+            split_offset=split_offset,
+            initial_loop_hit=bool(loop_hit),
+            initial_truncated_at_cap=bool(out.truncated_at_cap),
+            initial_exempt_non_speech=initial_exempt_non_speech,
+        )
 
     segments = _extract_segments_from_decode(out, duration_s, loop_detected=loop_hit)
-    trunc_hit = bool(out.truncated_at_cap)
     initial_loop_hit = bool(loop_hit)
-    initial_trunc_hit = trunc_hit
+    initial_trunc_hit = bool(out.truncated_at_cap)
     initial_exempt_non_speech = (
         initial_loop_hit
         and not initial_trunc_hit
         and is_high_confidence_non_speech_loop(out.text)
     )
-    raw_text = out.text
-    gen_tokens = int(out.generated_tokens)
-    used_enhanced_retry = False
+    retry_out: Any | None = None
 
     # Retry ONLY empty looping leaves with tightened penalties (skip if caller already set >= enhanced values).
     if loop_hit and not segments:
-        enh_rep = max(float(repetition_penalty), _LEAF_RETRY_MIN_REPETITION_PENALTY)
-        enh_rec = max(float(recent_repeat_penalty), _LEAF_RETRY_MIN_RECENT_REPEAT_PENALTY)
-        if enh_rep > float(repetition_penalty) or enh_rec > float(recent_repeat_penalty):
-            used_enhanced_retry = True
+        enh = _enhanced_leaf_retry_penalties(repetition_penalty, recent_repeat_penalty)
+        if enh is not None:
+            enh_rep, enh_rec = enh
             retry_out = engine.transcribe(
                 audio,
                 prompt,
@@ -1920,52 +2042,309 @@ def transcribe_audio_with_bisect(
                 recent_repeat_min_count=int(recent_repeat_min_count),
                 recent_repeat_penalty=enh_rec,
             )
-            retry_loop = bool(getattr(retry_out, "loop_detected", False)) or detect_moss_repetition_loop(
-                retry_out.text
+
+    return _finalize_bisect_leaf(
+        out,
+        duration_s,
+        initial_loop_hit=initial_loop_hit,
+        initial_trunc_hit=initial_trunc_hit,
+        initial_exempt_non_speech=initial_exempt_non_speech,
+        retry_out=retry_out,
+    )
+
+
+@dataclass
+class _BisectNode:
+    root_id: int
+    depth: int
+    duration_s: float
+    max_new_tokens: int
+    audio: Any | None
+    parent: _BisectNode | None = None
+    side: str | None = None
+    root_initial_generated_tokens: int | None = None
+    split_offset: float = 0.0
+    initial_loop_hit: bool = False
+    initial_truncated_at_cap: bool = False
+    initial_exempt_non_speech: bool = False
+    left_result: dict[str, Any] | None = None
+    right_result: dict[str, Any] | None = None
+    retry_initial_out: Any | None = None
+    retry_initial_loop_hit: bool = False
+    retry_initial_truncated_at_cap: bool = False
+    retry_initial_exempt_non_speech: bool = False
+
+
+class _ConcurrentBisectCoordinator:
+    """Schedules degraded-chunk bisections & enhanced leaf retries directly into a live `transcribe_batch` pool."""
+
+    def __init__(
+        self,
+        *,
+        meta_by_id: dict[int, dict[str, Any]],
+        prompt: str,
+        tokens_per_second: float,
+        repetition_penalty: float,
+        recent_repeat_window: int,
+        recent_repeat_min_count: int,
+        recent_repeat_penalty: float,
+        load_audio: Callable[[dict[str, Any]], Any],
+        emit_chunk_progress: Callable[[int], None],
+        emit_chunk_done: Callable[[int, dict[str, Any]], None],
+        empty_candidates: list[tuple[dict[str, Any], Any]],
+        batch_item_cls: type[Any],
+        sample_rate: int = _BISECT_SAMPLE_RATE,
+        min_split_duration_s: float = _BISECT_MIN_DURATION_S,
+        max_depth: int = _BISECT_MAX_DEPTH,
+    ) -> None:
+        self._meta_by_id = meta_by_id
+        self._prompt = prompt
+        self._tokens_per_second = float(tokens_per_second)
+        self._repetition_penalty = float(repetition_penalty)
+        self._recent_repeat_window = int(recent_repeat_window)
+        self._recent_repeat_min_count = int(recent_repeat_min_count)
+        self._recent_repeat_penalty = float(recent_repeat_penalty)
+        self._load_audio = load_audio
+        self._emit_chunk_progress = emit_chunk_progress
+        self._emit_chunk_done = emit_chunk_done
+        self._empty_candidates = empty_candidates
+        self._batch_item_cls = batch_item_cls
+        self._sample_rate = int(sample_rate)
+        self._min_split_duration_s = float(min_split_duration_s)
+        self._max_depth = int(max_depth)
+        self._next_item_id = max(meta_by_id, default=-1) + 1
+        self._pending_nodes: dict[int, _BisectNode] = {}
+
+    @property
+    def pending_count(self) -> int:
+        return len(self._pending_nodes)
+
+    def has_pending(self) -> bool:
+        return bool(self._pending_nodes)
+
+    def _alloc_item_id(self) -> int:
+        item_id = self._next_item_id
+        self._next_item_id += 1
+        return item_id
+
+    def on_item_done(self, item_id: int, out: Any) -> list[Any]:
+        node = self._pending_nodes.pop(item_id, None)
+        if node is not None:
+            if node.retry_initial_out is not None:
+                retry_initial_out = node.retry_initial_out
+                node.retry_initial_out = None
+                node.audio = None
+                res = _finalize_bisect_leaf(
+                    retry_initial_out,
+                    node.duration_s,
+                    initial_loop_hit=node.retry_initial_loop_hit,
+                    initial_trunc_hit=node.retry_initial_truncated_at_cap,
+                    initial_exempt_non_speech=node.retry_initial_exempt_non_speech,
+                    retry_out=out,
+                )
+                self._resolve_node(node, res)
+                return []
+            return self._process_node_output(node, out)
+
+        entry_ref = self._meta_by_id[item_id]
+        dur_s = float(entry_ref.get("duration_s") or 0.0)
+        loop_hit = bool(getattr(out, "loop_detected", False)) or detect_moss_repetition_loop(
+            out.text
+        )
+        if bool(out.truncated_at_cap) or loop_hit:
+            self._emit_chunk_progress(item_id)
+            audio = self._load_audio(entry_ref)
+            resolved_dur_s = float(
+                entry_ref.get("duration_s") or (len(audio) / float(self._sample_rate))
             )
-            retry_trunc = bool(retry_out.truncated_at_cap)
-            retry_segs = _extract_segments_from_decode(retry_out, duration_s, loop_detected=retry_loop)
-            gen_tokens += int(retry_out.generated_tokens)
-            raw_text = retry_out.text
-            segments = retry_segs
-            loop_hit = retry_loop
-            trunc_hit = retry_trunc
+            root_node = _BisectNode(
+                root_id=item_id,
+                depth=0,
+                duration_s=resolved_dur_s,
+                max_new_tokens=int(entry_ref["max_new_tokens"]),
+                audio=audio,
+                root_initial_generated_tokens=int(out.generated_tokens),
+            )
+            return self._process_node_output(root_node, out)
 
-    # If enhanced retry recovered 0 cues, never let retry output (e.g. empty EOG or music loop)
-    # erase non-exempt speech/collapse evidence from the initial pass.
-    preserved_initial_loss = used_enhanced_retry and len(segments) == 0 and not initial_exempt_non_speech
-    if preserved_initial_loss:
-        loop_hit = loop_hit or initial_loop_hit
-        trunc_hit = trunc_hit or (initial_trunc_hit and not loop_hit)
-        exempt_non_speech_leaf = False
-    else:
-        exempt_non_speech_leaf = (
-            bool(loop_hit)
-            and not bool(trunc_hit)
-            and len(segments) == 0
-            and is_high_confidence_non_speech_loop(raw_text)
-        )
-    degraded_ranges: list[dict[str, Any]] = []
-    if (loop_hit or trunc_hit) and not exempt_non_speech_leaf:
-        degraded_ranges.append(
+        segments = _extract_segments_from_decode(out, dur_s, loop_detected=False)
+        if not segments:
+            self._empty_candidates.append((entry_ref, out))
+            self._emit_chunk_progress(item_id)
+            return []
+
+        self._emit_chunk_done(
+            item_id,
             {
-                "start": 0.0,
-                "end": round(max(0.0, float(duration_s)), 4),
-                "reason": "loop_detected" if loop_hit else "truncated_at_cap",
-                "empty": len(segments) == 0,
-            }
+                "raw_text": out.text,
+                "segments": segments,
+                "truncated_at_cap": False,
+                "loop_detected": False,
+                "generated_tokens": int(out.generated_tokens),
+                "bisected": False,
+                "degraded_ranges": [],
+                "used_enhanced_retry": False,
+            },
         )
+        return []
 
-    return {
-        "raw_text": raw_text,
-        "segments": segments,
-        "truncated_at_cap": trunc_hit,
-        "loop_detected": loop_hit,
-        "generated_tokens": gen_tokens,
-        "bisected": False,
-        "degraded_ranges": degraded_ranges,
-        "used_enhanced_retry": used_enhanced_retry,
-    }
+    def _process_node_output(self, node: _BisectNode, out: Any) -> list[Any]:
+        loop_hit = bool(getattr(out, "loop_detected", False)) or detect_moss_repetition_loop(
+            out.text
+        )
+        degraded = bool(out.truncated_at_cap) or loop_hit
+        audio = node.audio
+
+        if (
+            degraded
+            and node.depth < self._max_depth
+            and node.duration_s > self._min_split_duration_s
+            and audio is not None
+            and len(audio) >= self._sample_rate * 4
+        ):
+            node.initial_loop_hit = bool(loop_hit)
+            node.initial_truncated_at_cap = bool(out.truncated_at_cap)
+            node.initial_exempt_non_speech = bool(loop_hit) and is_high_confidence_non_speech_loop(
+                out.text
+            )
+            split_idx = _pick_low_energy_split_index(audio, sr=self._sample_rate)
+            left_audio = audio[:split_idx]
+            right_audio = audio[split_idx:]
+            node.audio = None
+            node.split_offset = split_idx / float(self._sample_rate)
+            left_dur = len(left_audio) / float(self._sample_rate)
+            right_dur = len(right_audio) / float(self._sample_rate)
+            left_budget = _compute_bisect_sub_budget(
+                node.max_new_tokens,
+                node.duration_s,
+                left_dur,
+                tokens_per_second=self._tokens_per_second,
+            )
+            right_budget = _compute_bisect_sub_budget(
+                node.max_new_tokens,
+                node.duration_s,
+                right_dur,
+                tokens_per_second=self._tokens_per_second,
+            )
+            left_id = self._alloc_item_id()
+            right_id = self._alloc_item_id()
+            self._pending_nodes[left_id] = _BisectNode(
+                root_id=node.root_id,
+                depth=node.depth + 1,
+                duration_s=left_dur,
+                max_new_tokens=left_budget,
+                audio=left_audio,
+                parent=node,
+                side="left",
+            )
+            self._pending_nodes[right_id] = _BisectNode(
+                root_id=node.root_id,
+                depth=node.depth + 1,
+                duration_s=right_dur,
+                max_new_tokens=right_budget,
+                audio=right_audio,
+                parent=node,
+                side="right",
+            )
+            if node.parent is not None:
+                self._emit_chunk_progress(node.root_id)
+            return [
+                self._batch_item_cls(
+                    item_id=left_id,
+                    prompt=self._prompt,
+                    max_new_tokens=left_budget,
+                    audio_16k=left_audio,
+                    repetition_penalty=self._repetition_penalty,
+                    recent_repeat_window=self._recent_repeat_window,
+                    recent_repeat_min_count=self._recent_repeat_min_count,
+                    recent_repeat_penalty=self._recent_repeat_penalty,
+                ),
+                self._batch_item_cls(
+                    item_id=right_id,
+                    prompt=self._prompt,
+                    max_new_tokens=right_budget,
+                    audio_16k=right_audio,
+                    repetition_penalty=self._repetition_penalty,
+                    recent_repeat_window=self._recent_repeat_window,
+                    recent_repeat_min_count=self._recent_repeat_min_count,
+                    recent_repeat_penalty=self._recent_repeat_penalty,
+                ),
+            ]
+
+        segments = _extract_segments_from_decode(out, node.duration_s, loop_detected=loop_hit)
+        initial_loop_hit = bool(loop_hit)
+        initial_trunc_hit = bool(out.truncated_at_cap)
+        initial_exempt_non_speech = (
+            initial_loop_hit
+            and not initial_trunc_hit
+            and is_high_confidence_non_speech_loop(out.text)
+        )
+        if loop_hit and not segments and audio is not None:
+            enh = _enhanced_leaf_retry_penalties(
+                self._repetition_penalty, self._recent_repeat_penalty
+            )
+            if enh is not None:
+                enh_rep, enh_rec = enh
+                retry_id = self._alloc_item_id()
+                node.retry_initial_out = out
+                node.retry_initial_loop_hit = initial_loop_hit
+                node.retry_initial_truncated_at_cap = initial_trunc_hit
+                node.retry_initial_exempt_non_speech = initial_exempt_non_speech
+                node.audio = None
+                self._pending_nodes[retry_id] = node
+                if node.parent is not None:
+                    self._emit_chunk_progress(node.root_id)
+                return [
+                    self._batch_item_cls(
+                        item_id=retry_id,
+                        prompt=self._prompt,
+                        max_new_tokens=int(node.max_new_tokens),
+                        audio_16k=audio,
+                        repetition_penalty=enh_rep,
+                        recent_repeat_window=self._recent_repeat_window,
+                        recent_repeat_min_count=self._recent_repeat_min_count,
+                        recent_repeat_penalty=enh_rec,
+                    )
+                ]
+
+        node.audio = None
+        res = _finalize_bisect_leaf(
+            out,
+            node.duration_s,
+            initial_loop_hit=initial_loop_hit,
+            initial_trunc_hit=initial_trunc_hit,
+            initial_exempt_non_speech=initial_exempt_non_speech,
+            retry_out=None,
+        )
+        self._resolve_node(node, res)
+        return []
+
+    def _resolve_node(self, node: _BisectNode, res: dict[str, Any]) -> None:
+        while node.parent is not None:
+            parent = node.parent
+            if node.side == "left":
+                parent.left_result = res
+            else:
+                parent.right_result = res
+            if parent.left_result is None or parent.right_result is None:
+                self._emit_chunk_progress(node.root_id)
+                return
+            res = _merge_bisect_results(
+                parent.left_result,
+                parent.right_result,
+                duration_s=parent.duration_s,
+                split_offset=parent.split_offset,
+                initial_loop_hit=parent.initial_loop_hit,
+                initial_truncated_at_cap=parent.initial_truncated_at_cap,
+                initial_exempt_non_speech=parent.initial_exempt_non_speech,
+            )
+            parent.left_result = None
+            parent.right_result = None
+            node = parent
+
+        if node.root_initial_generated_tokens is not None:
+            res["initial_generated_tokens"] = int(node.root_initial_generated_tokens)
+        self._emit_chunk_done(node.root_id, res)
 
 
 def run_worker_stdio_loop() -> int:
@@ -2112,6 +2491,10 @@ def run_worker_stdio_loop() -> int:
                         int(getattr(engine, "base_n_seq_max", 1)) > 1
                         and len(batch_items) > 1
                     )
+                    use_dynamic_bisect = (
+                        is_concurrent_batch
+                        and bool(getattr(engine, "supports_dynamic_enqueue", False))
+                    )
 
                     def _emit_chunk_progress(item_id: int) -> None:
                         sys.stdout.write(
@@ -2146,67 +2529,107 @@ def run_worker_stdio_loop() -> int:
                         sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
                         sys.stdout.flush()
 
-                    def _on_first_pass_done(
-                        item_id: int,
-                        out: Any,
-                        *,
-                        _meta: dict[int, dict[str, Any]] = meta_by_id,
-                        _bisect: list[tuple[dict[str, Any], Any]] = needs_bisect,
-                        _empty_candidates: list[tuple[dict[str, Any], Any]] = empty_candidates,
-                        _concurrent: bool = is_concurrent_batch,
-                    ) -> None:
-                        entry_ref = _meta[item_id]
-                        dur_s = float(entry_ref.get("duration_s") or 0.0)
-                        loop_hit = bool(getattr(out, "loop_detected", False)) or detect_moss_repetition_loop(
-                            out.text
+                    if use_dynamic_bisect:
+                        # Longest-duration-first (LPT) scheduling: long chunks start immediately
+                        # and short chunks backfill tail slots while bisected sub-chunks are
+                        # pushed back into the live KV pool without draining first-pass slots.
+                        batch_items.sort(
+                            key=lambda bi: (
+                                -float(meta_by_id[bi.item_id].get("duration_s") or 0.0),
+                                -int(bi.max_new_tokens),
+                                int(bi.item_id),
+                            )
                         )
-                        if bool(out.truncated_at_cap) or loop_hit:
-                            _bisect.append((entry_ref, out))
-                            _emit_chunk_progress(item_id)
-                            return
-                        segments = _extract_segments_from_decode(out, dur_s, loop_detected=False)
-                        if not segments and _concurrent:
-                            _empty_candidates.append((entry_ref, out))
-                            _emit_chunk_progress(item_id)
-                            return
-                        _emit_chunk_done(
-                            item_id,
-                            {
-                                "raw_text": out.text,
-                                "segments": segments,
-                                "truncated_at_cap": False,
-                                "loop_detected": False,
-                                "generated_tokens": int(out.generated_tokens),
-                                "bisected": False,
-                                "degraded_ranges": [],
-                                "used_enhanced_retry": False,
-                            },
-                        )
-
-                    engine.transcribe_batch(batch_items, on_item_done=_on_first_pass_done)
-
-                    for entry_ref, initial_out in needs_bisect:
-                        audio = load_wav_16k_float32(
-                            entry_ref["wav_path"],
-                            start_frame=entry_ref.get("start_frame"),
-                            end_frame=entry_ref.get("end_frame"),
-                        )
-                        dur_s = float(entry_ref.get("duration_s") or (len(audio) / 16000.0))
-                        res = transcribe_audio_with_bisect(
-                            engine,
-                            audio,
-                            duration_s=dur_s,
+                        coordinator = _ConcurrentBisectCoordinator(
+                            meta_by_id=meta_by_id,
                             prompt=prompt_str,
-                            max_new_tokens=int(entry_ref["max_new_tokens"]),
                             tokens_per_second=tok_per_s,
                             repetition_penalty=rep_pen,
                             recent_repeat_window=rec_win,
                             recent_repeat_min_count=rec_min,
                             recent_repeat_penalty=rec_pen,
-                            initial_out=initial_out,
+                            load_audio=lambda entry_ref: load_wav_16k_float32(
+                                entry_ref["wav_path"],
+                                start_frame=entry_ref.get("start_frame"),
+                                end_frame=entry_ref.get("end_frame"),
+                            ),
+                            emit_chunk_progress=_emit_chunk_progress,
+                            emit_chunk_done=_emit_chunk_done,
+                            empty_candidates=empty_candidates,
+                            batch_item_cls=MossBatchItem,
                         )
-                        res["initial_generated_tokens"] = int(initial_out.generated_tokens)
-                        _emit_chunk_done(int(entry_ref["item_id"]), res)
+                        engine.transcribe_batch(
+                            batch_items,
+                            on_item_done=coordinator.on_item_done,
+                        )
+                        if coordinator.has_pending():
+                            raise RuntimeError(
+                                f"Concurrent bisect batch finished with {coordinator.pending_count} unresolved sub-items"
+                            )
+                    else:
+                        def _on_first_pass_done(
+                            item_id: int,
+                            out: Any,
+                            *,
+                            _meta: dict[int, dict[str, Any]] = meta_by_id,
+                            _bisect: list[tuple[dict[str, Any], Any]] = needs_bisect,
+                            _empty_candidates: list[tuple[dict[str, Any], Any]] = empty_candidates,
+                            _concurrent: bool = is_concurrent_batch,
+                        ) -> None:
+                            entry_ref = _meta[item_id]
+                            dur_s = float(entry_ref.get("duration_s") or 0.0)
+                            loop_hit = bool(
+                                getattr(out, "loop_detected", False)
+                            ) or detect_moss_repetition_loop(out.text)
+                            if bool(out.truncated_at_cap) or loop_hit:
+                                _bisect.append((entry_ref, out))
+                                _emit_chunk_progress(item_id)
+                                return
+                            segments = _extract_segments_from_decode(
+                                out, dur_s, loop_detected=False
+                            )
+                            if not segments and _concurrent:
+                                _empty_candidates.append((entry_ref, out))
+                                _emit_chunk_progress(item_id)
+                                return
+                            _emit_chunk_done(
+                                item_id,
+                                {
+                                    "raw_text": out.text,
+                                    "segments": segments,
+                                    "truncated_at_cap": False,
+                                    "loop_detected": False,
+                                    "generated_tokens": int(out.generated_tokens),
+                                    "bisected": False,
+                                    "degraded_ranges": [],
+                                    "used_enhanced_retry": False,
+                                },
+                            )
+
+                        engine.transcribe_batch(batch_items, on_item_done=_on_first_pass_done)
+
+                        for entry_ref, initial_out in needs_bisect:
+                            audio = load_wav_16k_float32(
+                                entry_ref["wav_path"],
+                                start_frame=entry_ref.get("start_frame"),
+                                end_frame=entry_ref.get("end_frame"),
+                            )
+                            dur_s = float(entry_ref.get("duration_s") or (len(audio) / 16000.0))
+                            res = transcribe_audio_with_bisect(
+                                engine,
+                                audio,
+                                duration_s=dur_s,
+                                prompt=prompt_str,
+                                max_new_tokens=int(entry_ref["max_new_tokens"]),
+                                tokens_per_second=tok_per_s,
+                                repetition_penalty=rep_pen,
+                                recent_repeat_window=rec_win,
+                                recent_repeat_min_count=rec_min,
+                                recent_repeat_penalty=rec_pen,
+                                initial_out=initial_out,
+                            )
+                            res["initial_generated_tokens"] = int(initial_out.generated_tokens)
+                            _emit_chunk_done(int(entry_ref["item_id"]), res)
 
                     if empty_candidates:
                         empty_candidates.sort(
